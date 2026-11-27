@@ -39,6 +39,7 @@ MONAD_NAMESPACE_BEGIN
 
 class State;
 class BlockState;
+class OriginalAccountState;
 
 namespace trace
 {
@@ -64,6 +65,9 @@ private:
     {
         return as.account_;
     }
+
+    friend bool is_account_modified(
+        AccountState const &, OriginalAccountState const &) noexcept;
 
 public:
     StorageMap storage_{};
@@ -211,5 +215,11 @@ private:
         }
     }
 };
+
+[[nodiscard]] inline bool is_account_modified(
+    AccountState const &curr, OriginalAccountState const &orig) noexcept
+{
+    return curr.account_ != orig.account_ || !curr.storage_.empty();
+}
 
 MONAD_NAMESPACE_END

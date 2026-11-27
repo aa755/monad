@@ -39,6 +39,7 @@
 #include <category/execution/ethereum/db/util.hpp>
 #include <category/execution/ethereum/event/exec_event_ctypes.h>
 #include <category/execution/ethereum/event/exec_event_recorder.hpp>
+#include <category/execution/ethereum/parallel_commit_system.hpp>
 #include <category/execution/ethereum/precompiles.hpp>
 #include <category/execution/ethereum/state2/block_state.hpp>
 #include <category/execution/ethereum/trace/call_tracer.hpp>
@@ -158,6 +159,9 @@ try {
     fs::path dump_snapshot;
     std::string statesync;
     fs::path chain_rlp_path;
+    bool parallel_commit = false;
+    fs::path ideal_footprints_path;
+    fs::path record_footprints_path;
     auto log_level = quill::LogLevel::Info;
 
     std::unordered_map<std::string, monad_chain_config> const CHAIN_CONFIG_MAP =
@@ -222,6 +226,18 @@ try {
            "timeout in seconds for reading blocks from blockdb (0 = no retry)")
         ->needs(as_eth_blocks_flag);
     cli.add_option("--chain-rlp", chain_rlp_path, "path to chain rlp file");
+    cli.add_flag(
+        "--parallel-commit,--parallel_commit",
+        parallel_commit,
+        "enable parallel out-of-order transaction commits");
+    cli.add_option(
+        "--ideal-footprints,--ideal_footprints",
+        ideal_footprints_path,
+        "path to recorded ideal (R_i, W_i) transaction footprints file");
+    cli.add_option(
+        "--record-footprints,--record_footprints",
+        record_footprints_path,
+        "record exact sequential (R_i, W_i) transaction footprints to file");
     auto *const group =
         cli.add_option_group("load", "methods to initialize the db");
     group
@@ -431,6 +447,36 @@ try {
 
     fiber::PriorityPool priority_pool{nthreads, nfibers};
 
+    if (parallel_commit && !record_footprints_path.empty()) {
+        LOG_ERROR(
+            "--parallel-commit and --record-footprints are mutually exclusive");
+        return EXIT_FAILURE;
+    }
+
+    std::unique_ptr<IdealFootprintReader> footprint_reader;
+    if (!ideal_footprints_path.empty()) {
+        LOG_INFO(
+            "Loading ideal footprints from {}...", ideal_footprints_path);
+        footprint_reader =
+            std::make_unique<IdealFootprintReader>(ideal_footprints_path);
+        LOG_INFO(
+            "Loaded ideal footprints: start_block = {}, num_blocks = {}",
+            footprint_reader->start_block(),
+            footprint_reader->num_blocks());
+    }
+
+    std::unique_ptr<IdealFootprintWriter> footprint_writer;
+    if (!record_footprints_path.empty()) {
+        LOG_INFO(
+            "Recording ideal footprints to {}...", record_footprints_path);
+        footprint_writer =
+            std::make_unique<IdealFootprintWriter>(record_footprints_path);
+    }
+
+    parallel_commit_runtime_config().reset_stats();
+    ScopedParallelCommitConfig const par_commit_scope{
+        parallel_commit, footprint_reader.get(), footprint_writer.get()};
+
     auto const start_time = std::chrono::steady_clock::now();
 
     BlockHashBufferFinalized block_hash_buffer;
@@ -553,26 +599,43 @@ try {
             result.assume_error().message().c_str());
     }
     else {
-        [[maybe_unused]] auto const elapsed =
-            std::chrono::duration_cast<std::chrono::seconds>(
+        auto const elapsed_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start_time);
+        [[maybe_unused]] auto const elapsed =
+            std::chrono::duration_cast<std::chrono::seconds>(elapsed_ns);
+        [[maybe_unused]] double const elapsed_sec =
+            std::max(1e-9, static_cast<double>(elapsed_ns.count()) * 1e-9);
+        [[maybe_unused]] double const exact_tps =
+            static_cast<double>(result.assume_value().first) / elapsed_sec;
+        [[maybe_unused]] double const exact_gps_m =
+            static_cast<double>(result.assume_value().second) /
+            (1e6 * elapsed_sec);
         LOG_INFO(
             "Finish running, finish(stopped) block number = {}, "
-            "number of blocks run = {}, time_elapsed = {}, num transactions = "
-            "{}, "
-            "tps = {}, gps = {} M"
-            "{}{}",
+            "number of blocks run = {}, time_elapsed = {} ({:.3f}s), "
+            "num transactions = {}, "
+            "tps = {} (exact {:.2f}), gps = {} M (exact {:.2f} M)"
+            "{}{}{}",
             block_num,
             nblocks,
             elapsed,
+            elapsed_sec,
             result.assume_value().first,
             result.assume_value().first /
                 std::max(1UL, static_cast<uint64_t>(elapsed.count())),
+            exact_tps,
             result.assume_value().second /
                 (1'000'000 *
                  std::max(1UL, static_cast<uint64_t>(elapsed.count()))),
+            exact_gps_m,
+            parallel_commit_runtime_config().format_stats(),
             vm.print_compiler_stats(),
             vm.print_total_counts());
+    }
+
+    if (footprint_writer != nullptr) {
+        footprint_writer->flush_header();
     }
 
     sync_server.reset();

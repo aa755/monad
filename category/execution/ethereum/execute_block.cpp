@@ -40,6 +40,7 @@
 #include <category/execution/ethereum/execute_block_header.hpp>
 #include <category/execution/ethereum/execute_transaction.hpp>
 #include <category/execution/ethereum/metrics/block_metrics.hpp>
+#include <category/execution/ethereum/parallel_commit_system.hpp>
 #include <category/execution/ethereum/process_requests.hpp>
 #include <category/execution/ethereum/state2/block_state.hpp>
 #include <category/execution/ethereum/state3/state.hpp>
@@ -48,6 +49,7 @@
 #include <category/execution/ethereum/trace/state_tracer.hpp>
 #include <category/execution/ethereum/validate_block.hpp>
 #include <category/execution/monad/staking/priority_fee.hpp>
+#include <category/execution/monad/staking/util/constants.hpp>
 #include <category/vm/evm/explicit_traits.hpp>
 #include <category/vm/evm/traits.hpp>
 
@@ -56,6 +58,7 @@
 
 #include <quill/std/Optional.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -64,11 +67,23 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <variant>
 #include <vector>
 
 MONAD_ANONYMOUS_NAMESPACE_BEGIN
 
 using namespace monad::literals;
+
+bool all_noop_state_tracers(
+    std::span<std::unique_ptr<trace::StateTracer>> const tracers) noexcept
+{
+    for (auto const &t : tracers) {
+        if (t != nullptr && !std::holds_alternative<std::monostate>(*t)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // EIP-4895
 void process_withdrawal(
@@ -168,98 +183,266 @@ Result<std::vector<Receipt>> execute_block_transactions(
     MONAD_ASSERT(senders.size() == call_tracers.size());
     MONAD_ASSERT(senders.size() == state_tracers.size());
 
-    std::shared_ptr<boost::fibers::promise<void>[]> promises{
-        new boost::fibers::promise<void>[transactions.size() + 1]};
-    std::shared_ptr<boost::fibers::future<void>[]> futures{
-        new boost::fibers::future<void>[transactions.size() + 1]};
-    for (auto i = 0u; i < transactions.size() + 1; ++i) {
-        futures[i] = promises[i].get_future();
+    size_t const txn_count = transactions.size();
+    Address const fee_recipient = traits::mip_11_active()
+                                      ? staking::PRIORITY_FEE_DIST_ADDRESS
+                                      : header.beneficiary;
+
+    auto &pcfg = parallel_commit_runtime_config();
+    IdealFootprintWriter *const fp_writer = pcfg.footprint_writer;
+
+    struct FootprintWriterScopeReset
+    {
+        BlockState &bs;
+        ~FootprintWriterScopeReset()
+        {
+            bs.set_footprint_writer(nullptr, Address{});
+        }
+    } const fw_reset{block_state};
+
+    if (fp_writer != nullptr) {
+        fp_writer->begin_block(header.number, static_cast<uint32_t>(txn_count));
+        block_state.set_footprint_writer(fp_writer, fee_recipient);
     }
-    promises[0].set_value();
 
     std::shared_ptr<std::optional<Result<Receipt>>[]> const results{
-        new std::optional<Result<Receipt>>[transactions.size()]};
-    size_t const txn_count = transactions.size();
+        new std::optional<Result<Receipt>>[txn_count]};
 
-    auto const tx_exec_begin = std::chrono::steady_clock::now();
-    for (unsigned i = 0; i < txn_count; ++i) {
-        priority_pool.submit(
-            i,
-            [&chain = chain,
-             i = i,
-             results = results,
-             promises = promises,
-             futures = futures,
-             &transaction = transactions[i],
-             &sender = senders[i],
-             &authorities = authorities[i],
-             &header = header,
-             &block_hash_buffer = block_hash_buffer,
-             &block_state,
-             &block_metrics,
-             &call_tracer = *call_tracers[i],
-             &state_tracer = *state_tracers[i],
-             &chain_ctx = chain_ctx,
-             exec_recorder = exec_recorder,
-             trace_transfers = trace_transfers] {
-                record_txn_marker_event(
-                    exec_recorder, MONAD_EXEC_TXN_PERF_EVM_ENTER, i);
-                std::exception_ptr current_exception = nullptr;
-                try {
-                    results[i] = dispatch_transaction<traits>(
-                        chain,
-                        i,
-                        transaction,
-                        sender,
-                        authorities,
-                        header,
-                        block_hash_buffer,
-                        block_state,
-                        block_metrics,
-                        futures[i],
-                        call_tracer,
-                        state_tracer,
-                        chain_ctx,
-                        exec_recorder,
-                        trace_transfers);
-                    if (results[i]->has_error()) {
-                        record_txn_error_event(
-                            exec_recorder, i, results[i]->error());
-                    }
+    bool const use_parallel_commit =
+        pcfg.enabled && fp_writer == nullptr && exec_recorder == nullptr &&
+        all_noop_state_tracers(state_tracers);
+
+    if (use_parallel_commit) {
+        if (txn_count == 0) {
+            block_metrics.tx_exec_time = std::chrono::microseconds{0};
+            pcfg.blocks_executed.fetch_add(1u, std::memory_order_relaxed);
+            return std::vector<Receipt>{};
+        }
+
+        auto const tx_exec_begin = std::chrono::steady_clock::now();
+
+        std::vector<TxFootprint> footprints;
+        if (pcfg.custom_provider) {
+            footprints = pcfg.custom_provider(
+                header, transactions, senders, authorities);
+        }
+        else if (
+            pcfg.footprint_reader == nullptr ||
+            !pcfg.footprint_reader->load_block(
+                header.number, static_cast<uint32_t>(txn_count), footprints)) {
+            footprints.assign(txn_count, TxFootprint{.infinite = true});
+        }
+        MONAD_ASSERT(footprints.size() == txn_count);
+
+        auto const dag_begin = std::chrono::steady_clock::now();
+        ParallelCommitSystem pcs{
+            static_cast<uint32_t>(txn_count), footprints};
+        auto const dag_ns =
+            static_cast<uint64_t>(std::chrono::duration_cast<
+                                      std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() -
+                                      dag_begin)
+                                      .count());
+
+        block_state.init_parallel_fee_recipient(
+            fee_recipient, header.number, txn_count);
+        block_state.set_parallel_commit_system(&pcs);
+
+        struct PcsScopeReset
+        {
+            BlockState &bs;
+            ~PcsScopeReset()
+            {
+                bs.set_parallel_commit_system(nullptr);
+            }
+        } const pcs_reset{block_state};
+
+        std::vector<std::exception_ptr> exceptions(txn_count, nullptr);
+        std::atomic<uint32_t> remaining_fibers{
+            static_cast<uint32_t>(txn_count)};
+        auto all_done_promise =
+            std::make_shared<boost::fibers::promise<void>>();
+        auto all_done_future = all_done_promise->get_future();
+
+        for (unsigned i = 0; i < txn_count; ++i) {
+            priority_pool.submit(
+                i,
+                [&chain = chain,
+                 i = i,
+                 results = results,
+                 pcs_ptr = &pcs,
+                 exceptions_ptr = exceptions.data(),
+                 remaining_ptr = &remaining_fibers,
+                 all_done_promise = all_done_promise,
+                 &transaction = transactions[i],
+                 &sender = senders[i],
+                 &authorities = authorities[i],
+                 &header = header,
+                 &block_hash_buffer = block_hash_buffer,
+                 &block_state,
+                 &block_metrics,
+                 &call_tracer = *call_tracers[i],
+                 &state_tracer = *state_tracers[i],
+                 &chain_ctx = chain_ctx,
+                 exec_recorder = exec_recorder,
+                 trace_transfers = trace_transfers] {
                     record_txn_marker_event(
-                        exec_recorder, MONAD_EXEC_TXN_PERF_EVM_EXIT, i);
-                }
-                catch (...) {
-                    current_exception = std::current_exception();
-                }
+                        exec_recorder, MONAD_EXEC_TXN_PERF_EVM_ENTER, i);
+                    std::exception_ptr current_exception = nullptr;
+                    try {
+                        results[i] = dispatch_transaction<traits>(
+                            chain,
+                            i,
+                            transaction,
+                            sender,
+                            authorities,
+                            header,
+                            block_hash_buffer,
+                            block_state,
+                            block_metrics,
+                            pcs_ptr->ready_future(i),
+                            call_tracer,
+                            state_tracer,
+                            chain_ctx,
+                            exec_recorder,
+                            trace_transfers);
+                        if (results[i]->has_error()) {
+                            record_txn_error_event(
+                                exec_recorder, i, results[i]->error());
+                        }
+                        record_txn_marker_event(
+                            exec_recorder, MONAD_EXEC_TXN_PERF_EVM_EXIT, i);
+                    }
+                    catch (...) {
+                        current_exception = std::current_exception();
+                    }
 
-                // Call `promises[i + 1].set_{exception,value}` as the last
-                // thing, signalling that this transaction has finished.
-                if (MONAD_UNLIKELY(current_exception)) {
-                    // An exception occurred during the execution of this
-                    // transaction. We must wait on the predecessor transaction
-                    // here to maintain the invariant that execution of every
-                    // transaction has finished before processing the results.
-                    // We wait here rather than inside the catch block, because
-                    // Boost Fiber does not support suspending within an
-                    // exception handler.
-                    futures[i].wait();
-                    promises[i + 1].set_exception(current_exception);
-                }
-                else {
-                    promises[i + 1].set_value();
-                }
-            });
+                    if (MONAD_UNLIKELY(current_exception)) {
+                        pcs_ptr->ready_future(i).wait();
+                        exceptions_ptr[i] = current_exception;
+                    }
+                    pcs_ptr->on_tx_committed(i);
+                    if (remaining_ptr->fetch_sub(
+                            1u, std::memory_order_acq_rel) == 1u) {
+                        all_done_promise->set_value();
+                    }
+                });
+        }
+
+        all_done_future.wait();
+        block_metrics.tx_exec_time =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - tx_exec_begin);
+
+        for (size_t i = 0; i < txn_count; ++i) {
+            if (MONAD_UNLIKELY(exceptions[i] != nullptr)) {
+                std::rethrow_exception(exceptions[i]);
+            }
+        }
+
+        block_state.flush_fee_entries_up_to(txn_count);
+
+        pcfg.blocks_executed.fetch_add(1u, std::memory_order_relaxed);
+        pcfg.txs_executed.fetch_add(txn_count, std::memory_order_relaxed);
+        pcfg.txs_immediately_unblocked.fetch_add(
+            pcs.immediately_unblocked(), std::memory_order_relaxed);
+        pcfg.total_dag_edges.fetch_add(
+            pcs.total_edges(), std::memory_order_relaxed);
+        pcfg.fee_sync_txs.fetch_add(
+            pcs.fee_sync_txs(), std::memory_order_relaxed);
+        pcfg.dag_build_ns.fetch_add(dag_ns, std::memory_order_relaxed);
+    }
+    else {
+        std::shared_ptr<boost::fibers::promise<void>[]> promises{
+            new boost::fibers::promise<void>[txn_count + 1]};
+        std::shared_ptr<boost::fibers::future<void>[]> futures{
+            new boost::fibers::future<void>[txn_count + 1]};
+        for (auto i = 0u; i < txn_count + 1; ++i) {
+            futures[i] = promises[i].get_future();
+        }
+        promises[0].set_value();
+
+        auto const tx_exec_begin = std::chrono::steady_clock::now();
+        for (unsigned i = 0; i < txn_count; ++i) {
+            priority_pool.submit(
+                i,
+                [&chain = chain,
+                 i = i,
+                 results = results,
+                 promises = promises,
+                 futures = futures,
+                 &transaction = transactions[i],
+                 &sender = senders[i],
+                 &authorities = authorities[i],
+                 &header = header,
+                 &block_hash_buffer = block_hash_buffer,
+                 &block_state,
+                 &block_metrics,
+                 &call_tracer = *call_tracers[i],
+                 &state_tracer = *state_tracers[i],
+                 &chain_ctx = chain_ctx,
+                 exec_recorder = exec_recorder,
+                 trace_transfers = trace_transfers] {
+                    record_txn_marker_event(
+                        exec_recorder, MONAD_EXEC_TXN_PERF_EVM_ENTER, i);
+                    std::exception_ptr current_exception = nullptr;
+                    try {
+                        results[i] = dispatch_transaction<traits>(
+                            chain,
+                            i,
+                            transaction,
+                            sender,
+                            authorities,
+                            header,
+                            block_hash_buffer,
+                            block_state,
+                            block_metrics,
+                            futures[i],
+                            call_tracer,
+                            state_tracer,
+                            chain_ctx,
+                            exec_recorder,
+                            trace_transfers);
+                        if (results[i]->has_error()) {
+                            record_txn_error_event(
+                                exec_recorder, i, results[i]->error());
+                        }
+                        record_txn_marker_event(
+                            exec_recorder, MONAD_EXEC_TXN_PERF_EVM_EXIT, i);
+                    }
+                    catch (...) {
+                        current_exception = std::current_exception();
+                    }
+
+                    // Call `promises[i + 1].set_{exception,value}` as the last
+                    // thing, signalling that this transaction has finished.
+                    if (MONAD_UNLIKELY(current_exception)) {
+                        // An exception occurred during the execution of this
+                        // transaction. We must wait on the predecessor
+                        // transaction here to maintain the invariant that
+                        // execution of every transaction has finished before
+                        // processing the results. We wait here rather than
+                        // inside the catch block, because Boost Fiber does not
+                        // support suspending within an exception handler.
+                        futures[i].wait();
+                        promises[i + 1].set_exception(current_exception);
+                    }
+                    else {
+                        promises[i + 1].set_value();
+                    }
+                });
+        }
+
+        auto const last = static_cast<ptrdiff_t>(txn_count);
+        futures[last].get();
+        block_metrics.tx_exec_time =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - tx_exec_begin);
     }
 
-    auto const last = static_cast<ptrdiff_t>(transactions.size());
-    futures[last].get();
-    block_metrics.tx_exec_time =
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - tx_exec_begin);
-
     std::vector<Receipt> retvals;
-    for (unsigned i = 0; i < transactions.size(); ++i) {
+    retvals.reserve(txn_count);
+    for (unsigned i = 0; i < txn_count; ++i) {
         MONAD_ASSERT_THROW(
             results[i].has_value(), "missing transaction result");
         if (MONAD_UNLIKELY(results[i].value().has_error())) {
@@ -271,6 +454,10 @@ Result<std::vector<Receipt>> execute_block_transactions(
         }
         BOOST_OUTCOME_TRY(auto retval, std::move(results[i].value()));
         retvals.push_back(std::move(retval));
+    }
+
+    if (fp_writer != nullptr) {
+        fp_writer->finish_block();
     }
 
     // YP eq. 22

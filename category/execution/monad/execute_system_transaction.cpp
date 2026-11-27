@@ -26,6 +26,7 @@
 #include <category/execution/ethereum/core/transaction.hpp>
 #include <category/execution/ethereum/event/record_txn_events.hpp>
 #include <category/execution/ethereum/metrics/block_metrics.hpp>
+#include <category/execution/ethereum/parallel_commit_system.hpp>
 #include <category/execution/ethereum/state2/block_state.hpp>
 #include <category/execution/ethereum/state3/state.hpp>
 #include <category/execution/ethereum/trace/call_tracer.hpp>
@@ -43,6 +44,7 @@
 #include <category/vm/evm/status_code.h>
 #include <category/vm/evm/traits.hpp>
 
+#include <atomic>
 #include <cstdint>
 
 #include <optional>
@@ -84,6 +86,11 @@ Result<Receipt> ExecuteSystemTransaction<traits>::operator()()
             static_validate_system_transaction<traits>(tx_, sender_);
         if (system_validation_result.has_error()) {
             prev_.wait();
+            if (auto *const fw = block_state_.footprint_writer();
+                fw != nullptr) {
+                fw->record_tx(
+                    static_cast<uint32_t>(i_), TxFootprint{.infinite = false});
+            }
             return std::move(system_validation_result).as_failure();
         }
         Transaction tx = tx_;
@@ -97,6 +104,11 @@ Result<Receipt> ExecuteSystemTransaction<traits>::operator()()
             chain_.get_blob_schedule(header_.timestamp));
         if (tx_validation_result.has_error()) {
             prev_.wait();
+            if (auto *const fw = block_state_.footprint_writer();
+                fw != nullptr) {
+                fw->record_tx(
+                    static_cast<uint32_t>(i_), TxFootprint{.infinite = false});
+            }
             return std::move(tx_validation_result).as_failure();
         }
     }
@@ -117,16 +129,49 @@ Result<Receipt> ExecuteSystemTransaction<traits>::operator()()
             prev_.wait();
         }
 
+        if (auto const *const pcs = block_state_.parallel_commit_system();
+            pcs != nullptr &&
+            pcs->must_sync_fee_recipient(static_cast<uint32_t>(i_))) {
+            block_state_.flush_fee_entries_up_to(i_);
+        }
+
         if (block_state_.can_merge(state)) {
             if (result.has_error()) {
+                if (auto *const fw = block_state_.footprint_writer();
+                    fw != nullptr) {
+                    fw->record_tx(
+                        static_cast<uint32_t>(i_),
+                        extract_tx_footprint(
+                            state,
+                            block_state_.footprint_fee_recipient(),
+                            state.original().contains(
+                                block_state_.footprint_fee_recipient()),
+                            /*merged=*/false));
+                }
                 return std::move(result.error());
             }
             auto const receipt = execute_final(state);
+            if (auto *const fw = block_state_.footprint_writer();
+                fw != nullptr) {
+                fw->record_tx(
+                    static_cast<uint32_t>(i_),
+                    extract_tx_footprint(
+                        state,
+                        block_state_.footprint_fee_recipient(),
+                        state.original().contains(
+                            block_state_.footprint_fee_recipient()),
+                        /*merged=*/true));
+            }
             block_state_.merge(state);
+            if (block_state_.parallel_fee_enabled() &&
+                state.original().contains(block_state_.fee_recipient())) {
+                block_state_.mark_fee_flushed_through(i_ + 1);
+            }
             return receipt;
         }
     }
-    ++block_metrics_.num_retries;
+    std::atomic_ref<uint32_t>(block_metrics_.num_retries)
+        .fetch_add(1u, std::memory_order_relaxed);
     {
         TRACE_TXN_EVENT(StartRetry);
 
@@ -139,10 +184,35 @@ Result<Receipt> ExecuteSystemTransaction<traits>::operator()()
 
         MONAD_ASSERT(block_state_.can_merge(state));
         if (result.has_error()) {
+            if (auto *const fw = block_state_.footprint_writer();
+                fw != nullptr) {
+                fw->record_tx(
+                    static_cast<uint32_t>(i_),
+                    extract_tx_footprint(
+                        state,
+                        block_state_.footprint_fee_recipient(),
+                        state.original().contains(
+                            block_state_.footprint_fee_recipient()),
+                        /*merged=*/false));
+            }
             return std::move(result.error());
         }
         auto const receipt = execute_final(state);
+        if (auto *const fw = block_state_.footprint_writer(); fw != nullptr) {
+            fw->record_tx(
+                static_cast<uint32_t>(i_),
+                extract_tx_footprint(
+                    state,
+                    block_state_.footprint_fee_recipient(),
+                    state.original().contains(
+                        block_state_.footprint_fee_recipient()),
+                    /*merged=*/true));
+        }
         block_state_.merge(state);
+        if (block_state_.parallel_fee_enabled() &&
+            state.original().contains(block_state_.fee_recipient())) {
+            block_state_.mark_fee_flushed_through(i_ + 1);
+        }
         return receipt;
     }
 }

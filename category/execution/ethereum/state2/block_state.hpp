@@ -28,18 +28,29 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 MONAD_NAMESPACE_BEGIN
 
 class State;
+class ParallelCommitSystem;
+class IdealFootprintWriter;
 
 using SelfDestructStorageReads = ankerl::unordered_dense::segmented_map<
     Address, ankerl::unordered_dense::segmented_set<bytes32_t>>;
 
 class BlockState final
 {
+    struct DeferredFeeEntry
+    {
+        uint256_t value{0};
+        bool active{false};
+    };
+
     Db &db_;
     vm::VM &vm_;
     std::unique_ptr<StateDeltas> state_;
@@ -55,6 +66,16 @@ class BlockState final
     /// incarnation (which, by definition, has no pre-state storage), so
     /// the slots they wipe are not pre-state reads and must not be added.
     SelfDestructStorageReads self_destruct_storage_reads_;
+    std::mutex self_destruct_mutex_{};
+
+    bool parallel_fee_enabled_{false};
+    Address fee_recipient_{};
+    uint64_t block_number_{0};
+    uint64_t flushed_up_to_{0};
+    std::vector<DeferredFeeEntry> fee_entries_{};
+    ParallelCommitSystem *pcs_{nullptr};
+    IdealFootprintWriter *footprint_writer_{nullptr};
+    Address footprint_fee_recipient_{};
 
 public:
     BlockState(Db &, vm::VM &);
@@ -73,6 +94,53 @@ public:
     bool can_merge(State &) const;
 
     void merge(State const &);
+
+    void init_parallel_fee_recipient(
+        Address const &fee_recipient, uint64_t block_number, size_t txn_count);
+
+    [[nodiscard]] bool parallel_fee_enabled() const noexcept
+    {
+        return parallel_fee_enabled_;
+    }
+
+    [[nodiscard]] Address const &fee_recipient() const noexcept
+    {
+        return fee_recipient_;
+    }
+
+    void record_deferred_fee(uint64_t tx_index, uint256_t const &reward) noexcept;
+
+    void flush_fee_entries_up_to(uint64_t limit);
+
+    void mark_fee_flushed_through(uint64_t next_index) noexcept;
+
+    void set_parallel_commit_system(ParallelCommitSystem *const pcs) noexcept
+    {
+        pcs_ = pcs;
+    }
+
+    [[nodiscard]] ParallelCommitSystem *parallel_commit_system() const noexcept
+    {
+        return pcs_;
+    }
+
+    void set_footprint_writer(
+        IdealFootprintWriter *const writer,
+        Address const &fee_recipient) noexcept
+    {
+        footprint_writer_ = writer;
+        footprint_fee_recipient_ = fee_recipient;
+    }
+
+    [[nodiscard]] IdealFootprintWriter *footprint_writer() const noexcept
+    {
+        return footprint_writer_;
+    }
+
+    [[nodiscard]] Address const &footprint_fee_recipient() const noexcept
+    {
+        return footprint_fee_recipient_;
+    }
 
     struct ReleasedState
     {

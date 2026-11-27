@@ -19,6 +19,7 @@
 #include <category/core/config.hpp>
 #include <category/core/likely.h>
 #include <category/core/log.hpp>
+#include <category/core/monad_exception.hpp>
 #include <category/execution/ethereum/core/account.hpp>
 #include <category/execution/ethereum/core/block.hpp>
 #include <category/execution/ethereum/core/fmt/bytes_fmt.hpp>
@@ -40,7 +41,9 @@
 
 #include <quill/std/Optional.h>
 
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -191,11 +194,17 @@ void BlockState::merge(State const &state)
 {
     ankerl::unordered_dense::segmented_set<bytes32_t> code_hashes;
 
+    auto const &original = state.original();
     auto const &current = state.current();
     for (auto const &[address, stack] : current) {
         MONAD_ASSERT(stack.size() == 1);
         MONAD_ASSERT(stack.version() == 0);
         auto const &account_state = stack.recent();
+        if (auto const orig_it = original.find(address);
+            orig_it != original.end() &&
+            !is_account_modified(account_state, orig_it->second)) {
+            continue;
+        }
         auto const &account = account_state.account_;
         if (account.has_value()) {
             code_hashes.insert(account.value().code_hash);
@@ -214,6 +223,11 @@ void BlockState::merge(State const &state)
     MONAD_ASSERT(state_);
     for (auto const &[address, stack] : current) {
         auto const &account_state = stack.recent();
+        if (auto const orig_it = original.find(address);
+            orig_it != original.end() &&
+            !is_account_modified(account_state, orig_it->second)) {
+            continue;
+        }
         auto const &account = account_state.account_;
         auto const &storage = account_state.storage_;
         StateDeltas::accessor it{};
@@ -233,6 +247,7 @@ void BlockState::merge(State const &state)
         }
         else {
             if (it->second.account.first.has_value()) {
+                std::lock_guard<std::mutex> const lock{self_destruct_mutex_};
                 auto const [iter, inserted] =
                     self_destruct_storage_reads_.try_emplace(address);
                 if (inserted) {
@@ -244,6 +259,83 @@ void BlockState::merge(State const &state)
             it->second.storage.clear();
         }
     }
+}
+
+void BlockState::init_parallel_fee_recipient(
+    Address const &fee_recipient, uint64_t const block_number,
+    size_t const txn_count)
+{
+    (void)read_account(fee_recipient);
+    parallel_fee_enabled_ = true;
+    fee_recipient_ = fee_recipient;
+    block_number_ = block_number;
+    flushed_up_to_ = 0;
+    fee_entries_.assign(txn_count, DeferredFeeEntry{});
+}
+
+void BlockState::record_deferred_fee(
+    uint64_t const tx_index, uint256_t const &reward) noexcept
+{
+    MONAD_ASSERT(tx_index < fee_entries_.size());
+    fee_entries_[tx_index] = DeferredFeeEntry{.value = reward, .active = true};
+}
+
+void BlockState::flush_fee_entries_up_to(uint64_t const limit)
+{
+    if (!parallel_fee_enabled_ || flushed_up_to_ >= limit) {
+        return;
+    }
+    MONAD_ASSERT(limit <= fee_entries_.size());
+
+    StateDeltas::accessor it{};
+    MONAD_ASSERT(state_->find(it, fee_recipient_));
+    std::optional<Account> acct = it->second.account.second;
+
+    for (uint64_t k = flushed_up_to_; k < limit; ++k) {
+        auto const &entry = fee_entries_[k];
+        if (!entry.active) {
+            continue;
+        }
+        if (!acct.has_value()) {
+            if (entry.value != 0) {
+                acct = Account{
+                    .balance = entry.value,
+                    .incarnation = Incarnation{block_number_, k + 1}};
+            }
+        }
+        else {
+            MONAD_ASSERT_THROW(
+                std::numeric_limits<uint256_t>::max() - entry.value >=
+                    acct->balance,
+                "balance overflow");
+            acct->balance += entry.value;
+            if (is_dead(acct)) {
+                if (it->second.account.first.has_value()) {
+                    std::lock_guard<std::mutex> const lock{
+                        self_destruct_mutex_};
+                    auto const [iter, inserted] =
+                        self_destruct_storage_reads_.try_emplace(
+                            fee_recipient_);
+                    if (inserted) {
+                        for (auto const &kv : it->second.storage) {
+                            iter->second.insert(kv.first);
+                        }
+                    }
+                }
+                it->second.storage.clear();
+                acct.reset();
+            }
+        }
+    }
+
+    it->second.account.second = acct;
+    flushed_up_to_ = limit;
+}
+
+void BlockState::mark_fee_flushed_through(uint64_t const next_index) noexcept
+{
+    MONAD_ASSERT(flushed_up_to_ + 1 == next_index);
+    flushed_up_to_ = next_index;
 }
 
 BlockState::ReleasedState BlockState::release() &&
