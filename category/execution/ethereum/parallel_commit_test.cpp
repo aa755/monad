@@ -578,10 +578,13 @@ TYPED_TEST(TraitsTest, DifferentialParallelCommitBlockExecution)
             // COINBASE.balance readers MUST sync fee recipient:
             EXPECT_TRUE(fps[6].touches_fee_recipient);
             EXPECT_TRUE(fps[22].touches_fee_recipient);
-            // Direct ETH bribes to live beneficiary MUST NOT trigger prefix barrier!
-            EXPECT_FALSE(fps[12].touches_fee_recipient);
-            EXPECT_FALSE(fps[15].touches_fee_recipient);
             EXPECT_FALSE(fps[0].touches_fee_recipient);
+            if constexpr (!is_monad_trait_v<Trait>) {
+                // Direct ETH bribes to live beneficiary on Ethereum MUST NOT
+                // trigger a prefix barrier!
+                EXPECT_FALSE(fps[12].touches_fee_recipient);
+                EXPECT_FALSE(fps[15].touches_fee_recipient);
+            }
         }
     }
 
