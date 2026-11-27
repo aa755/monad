@@ -400,7 +400,7 @@ TYPED_TEST(TraitsTest, DifferentialParallelCommitBlockExecution)
     for (size_t i = 0; i < NUM_TXS; ++i) {
         senders[i] = make_addr(0x5000 + i);
         Transaction tx{
-            .sc = {.signature = {.r = 1, .s = 2}},
+            .sc = {.signature = {.r = 1, .s = 2 + i}},
             .nonce = 0,
             .max_fee_per_gas =
                 (i % 5 == 0) ? BASE_FEE : (BASE_FEE + 1'000 + i),
