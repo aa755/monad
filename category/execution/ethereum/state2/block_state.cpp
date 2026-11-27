@@ -230,12 +230,12 @@ void BlockState::merge(State const &state)
         }
         auto const &account = account_state.account_;
         auto const &storage = account_state.storage_;
-        if (account.has_value()) {
+        if (account.has_value() && orig_it != original.end() &&
+            orig_it->second.account_ == account) {
             StateDeltas::const_accessor cit{};
             MONAD_ASSERT(state_->find(cit, address));
-            if (cit->second.account.second == account) {
+            if (MONAD_LIKELY(cit->second.account.second == account)) {
                 bool const same_incarnation =
-                    orig_it != original.end() &&
                     orig_it->second.account_.has_value() &&
                     orig_it->second.account_->incarnation ==
                         account->incarnation;

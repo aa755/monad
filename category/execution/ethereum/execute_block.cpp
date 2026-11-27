@@ -221,23 +221,38 @@ Result<std::vector<Receipt>> execute_block_transactions(
 
         auto const tx_exec_begin = std::chrono::steady_clock::now();
 
-        std::vector<TxFootprint> footprints;
+        thread_local std::vector<TxFootprintView> footprint_views;
+        std::vector<TxFootprint> owned_footprints;
         if (pcfg.custom_provider) {
-            footprints = pcfg.custom_provider(
+            owned_footprints = pcfg.custom_provider(
                 header, transactions, senders, authorities);
+            MONAD_ASSERT(owned_footprints.size() == txn_count);
+            footprint_views.resize(txn_count);
+            for (size_t i = 0; i < txn_count; ++i) {
+                footprint_views[i] = TxFootprintView{
+                    .infinite = owned_footprints[i].infinite,
+                    .touches_fee_recipient =
+                        owned_footprints[i].touches_fee_recipient,
+                    .reads = owned_footprints[i].reads,
+                    .writes = owned_footprints[i].writes,
+                    .exec_reads = owned_footprints[i].exec_reads,
+                    .exec_writes = owned_footprints[i].exec_writes};
+            }
         }
         else if (
             pcfg.footprint_reader == nullptr ||
-            !pcfg.footprint_reader->load_block(
-                header.number, static_cast<uint32_t>(txn_count), footprints)) {
-            footprints.assign(txn_count, TxFootprint{.infinite = true});
+            !pcfg.footprint_reader->load_block_views(
+                header.number,
+                static_cast<uint32_t>(txn_count),
+                footprint_views)) {
+            footprint_views.assign(txn_count, TxFootprintView{.infinite = true});
         }
-        MONAD_ASSERT(footprints.size() == txn_count);
+        MONAD_ASSERT(footprint_views.size() == txn_count);
 
         auto const dag_begin = std::chrono::steady_clock::now();
         ParallelCommitSystem pcs{
             static_cast<uint32_t>(txn_count),
-            footprints,
+            std::span<TxFootprintView const>{footprint_views.data(), txn_count},
             fee_recipient,
             pcfg.exec_gate,
             /*strict_account_exec_gate=*/false};
@@ -268,9 +283,9 @@ Result<std::vector<Receipt>> execute_block_transactions(
             std::make_shared<boost::fibers::promise<void>>();
         auto all_done_future = all_done_promise->get_future();
 
-        for (uint32_t const i : pcs.execution_order()) {
+        for (unsigned i = 0; i < txn_count; ++i) {
             priority_pool.submit(
-                pcs.task_priority(i),
+                i,
                 [&chain = chain,
                  i = i,
                  results = results,
@@ -359,8 +374,6 @@ Result<std::vector<Receipt>> execute_block_transactions(
             pcs.total_edges(), std::memory_order_relaxed);
         pcfg.total_exec_dag_edges.fetch_add(
             pcs.total_exec_edges(), std::memory_order_relaxed);
-        pcfg.total_critical_path.fetch_add(
-            pcs.max_critical_path(), std::memory_order_relaxed);
         pcfg.fee_sync_txs.fetch_add(
             pcs.fee_sync_txs(), std::memory_order_relaxed);
         pcfg.dag_build_ns.fetch_add(dag_ns, std::memory_order_relaxed);

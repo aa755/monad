@@ -29,7 +29,6 @@
 #include <cstring>
 #include <fcntl.h>
 #include <format>
-#include <numeric>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -41,11 +40,12 @@ MONAD_NAMESPACE_BEGIN
 
 namespace
 {
+    // 8-byte aligned binary layout for zero-copy std::span<uint64_t const>
     constexpr char FOOTPRINT_FILE_MAGIC[8] = {
-        'M', 'F', 'P', '_', 'R', 'W', '0', '2'};
+        'M', 'F', 'P', '_', 'R', 'W', '0', '3'};
 
-    constexpr uint8_t FP_FLAG_TOUCHES_FEE = 1u << 0;
-    constexpr uint8_t FP_FLAG_INFINITE = 1u << 1;
+    constexpr uint64_t FP_FLAG_TOUCHES_FEE = 1ULL << 0;
+    constexpr uint64_t FP_FLAG_INFINITE = 1ULL << 1;
 
     struct FileHeader
     {
@@ -55,6 +55,62 @@ namespace
         uint64_t reserved;
     };
     static_assert(sizeof(FileHeader) == 32);
+
+    struct DiskBlockHeader
+    {
+        uint64_t block_number;
+        uint64_t txn_count;
+    };
+    static_assert(sizeof(DiskBlockHeader) == 16);
+
+    struct DiskTxHeader
+    {
+        uint64_t flags;
+        uint32_t n_reads;
+        uint32_t n_writes;
+    };
+    static_assert(sizeof(DiskTxHeader) == 16);
+
+    struct IdentityHash
+    {
+        using is_avalanching = void;
+        [[nodiscard]] constexpr uint64_t operator()(uint64_t const k) const noexcept
+        {
+            return fp_mix64(k);
+        }
+    };
+
+    struct KeyAccessTrack
+    {
+        int32_t last_writer{-1};
+        int32_t readers_head{-1};
+        int32_t last_reader{-1};
+    };
+
+    struct ReaderNode
+    {
+        uint32_t tx;
+        int32_t next;
+    };
+
+    struct DagScratch
+    {
+        ankerl::unordered_dense::map<uint64_t, KeyAccessTrack, IdentityHash>
+            key_map{};
+        ankerl::unordered_dense::map<uint64_t, uint32_t, IdentityHash>
+            hard_last_writer{};
+        std::vector<ReaderNode> reader_nodes{};
+        std::vector<uint32_t> visited_stamp{};
+        std::vector<uint32_t> deps_buf{};
+        std::vector<uint32_t> out_degree{};
+        std::vector<uint32_t> cursor{};
+        std::vector<std::pair<uint32_t, uint32_t>> edges_buf{};
+
+        std::vector<uint32_t> exec_visited_stamp{};
+        std::vector<uint32_t> exec_deps_buf{};
+        std::vector<uint32_t> exec_out_degree{};
+        std::vector<std::pair<uint32_t, uint32_t>> exec_edges_buf{};
+    };
 
     void write_all(int const fd, void const *const buf, size_t count)
     {
@@ -100,21 +156,6 @@ namespace
         std::memcpy(&val, base + offset, sizeof(T));
         offset += sizeof(T);
         return val;
-    }
-
-    void read_u64_vec(
-        uint8_t const *const base, size_t const limit, size_t &offset,
-        uint16_t const count, std::vector<uint64_t> &out)
-    {
-        if (count == 0) {
-            return;
-        }
-        size_t const bytes = static_cast<size_t>(count) * sizeof(uint64_t);
-        MONAD_ASSERT_THROW(
-            offset + bytes <= limit, "truncated key array in footprint file");
-        out.resize(count);
-        std::memcpy(out.data(), base + offset, bytes);
-        offset += bytes;
     }
 } // namespace
 
@@ -166,9 +207,9 @@ FeeSinkDeferralInfo evaluate_fee_sink_before_reward(
 }
 
 TxFootprint extract_tx_footprint(
-    State const &state, Address const &sender, Address const &fee_recipient,
-    FeeSinkDeferralInfo const fee_info, bool const had_fee_recipient_before_fee,
-    bool const merged)
+    State const &state, [[maybe_unused]] Address const &sender,
+    Address const &fee_recipient, FeeSinkDeferralInfo const fee_info,
+    bool const had_fee_recipient_before_fee, bool const merged)
 {
     TxFootprint fp{};
     fp.infinite = false;
@@ -178,10 +219,8 @@ TxFootprint extract_tx_footprint(
     auto const &current = state.current();
 
     fp.reads.reserve(original.size() * 2u);
-    fp.exec_reads.reserve(original.size() * 3u);
     if (merged) {
         fp.writes.reserve(current.size() * 2u);
-        fp.exec_writes.reserve(current.size() * 2u);
     }
 
     for (auto const &[addr, orig_state] : original) {
@@ -193,7 +232,6 @@ TxFootprint extract_tx_footprint(
                 uint64_t const acct_k = hash_account_key(addr);
                 if (merged && fee_info.modified_before_fee) {
                     fp.writes.push_back(acct_k);
-                    fp.exec_writes.push_back(hash_acct_exact_bal_key(addr));
                 }
                 else {
                     fp.reads.push_back(acct_k);
@@ -216,30 +254,6 @@ TxFootprint extract_tx_footprint(
         }
         else {
             fp.reads.push_back(acct_k);
-        }
-
-        fp.exec_reads.push_back(hash_acct_struct_key(addr));
-        if (addr != sender) {
-            fp.exec_reads.push_back(hash_acct_nonce_key(addr));
-        }
-        if (orig_state.exact_balance_read()) {
-            fp.exec_reads.push_back(hash_acct_exact_bal_key(addr));
-        }
-
-        if (acct_modified) {
-            auto const &curr_acct = curr_it->second.recent().account();
-            fp.exec_writes.push_back(hash_acct_exact_bal_key(addr));
-            bool const struct_changed =
-                is_dead(orig_acct) != is_dead(curr_acct) ||
-                orig_acct->code_hash != curr_acct->code_hash ||
-                orig_acct->incarnation != curr_acct->incarnation;
-            if (struct_changed) {
-                fp.exec_writes.push_back(hash_acct_struct_key(addr));
-                fp.exec_writes.push_back(hash_acct_nonce_key(addr));
-            }
-            else if (orig_acct->nonce != curr_acct->nonce) {
-                fp.exec_writes.push_back(hash_acct_nonce_key(addr));
-            }
         }
 
         for (auto const &[slot, orig_val] : orig_state.storage_) {
@@ -266,10 +280,8 @@ TxFootprint extract_tx_footprint(
             }
 
             uint64_t const sk = hash_slot_key(addr, slot);
-            fp.exec_reads.push_back(sk);
             if (slot_modified) {
                 fp.writes.push_back(sk);
-                fp.exec_writes.push_back(sk);
             }
             else {
                 fp.reads.push_back(sk);
@@ -281,15 +293,31 @@ TxFootprint extract_tx_footprint(
             for (auto const &[slot, curr_val] : curr_state.storage_) {
                 if (orig_state.storage_.find(slot) == nullptr &&
                     curr_val != bytes32_t{}) {
-                    uint64_t const sk = hash_slot_key(addr, slot);
-                    fp.writes.push_back(sk);
-                    fp.exec_writes.push_back(sk);
+                    fp.writes.push_back(hash_slot_key(addr, slot));
                 }
             }
         }
     }
 
     return fp;
+}
+
+ParallelCommitSystem::ParallelCommitSystem(
+    uint32_t const txn_count,
+    std::span<TxFootprintView const> const footprints,
+    Address const &fee_recipient, bool const enable_exec_gate,
+    bool const strict_account_exec_gate)
+    : txn_count_{txn_count}
+    , enable_exec_gate_{enable_exec_gate}
+    , ready_promises_{std::make_unique<boost::fibers::promise<void>[]>(
+          txn_count)}
+    , ready_futures_{std::make_unique<boost::fibers::future<void>[]>(txn_count)}
+    , pending_deps_{std::make_unique<std::atomic<uint32_t>[]>(txn_count)}
+    , dependents_offset_{std::make_unique<uint32_t[]>(
+          static_cast<size_t>(txn_count) + 1u)}
+    , must_sync_fee_recipient_{std::make_unique<uint8_t[]>(txn_count)}
+{
+    init_from_views(footprints, fee_recipient, strict_account_exec_gate);
 }
 
 ParallelCommitSystem::ParallelCommitSystem(
@@ -302,13 +330,32 @@ ParallelCommitSystem::ParallelCommitSystem(
           txn_count)}
     , ready_futures_{std::make_unique<boost::fibers::future<void>[]>(txn_count)}
     , pending_deps_{std::make_unique<std::atomic<uint32_t>[]>(txn_count)}
-    , dependents_(txn_count)
-    , must_sync_fee_recipient_(txn_count, 0u)
-    , task_priorities_(txn_count, 0u)
-    , execution_order_(txn_count, 0u)
+    , dependents_offset_{std::make_unique<uint32_t[]>(
+          static_cast<size_t>(txn_count) + 1u)}
+    , must_sync_fee_recipient_{std::make_unique<uint8_t[]>(txn_count)}
 {
     MONAD_ASSERT(footprints.size() == txn_count);
+    std::vector<TxFootprintView> views(txn_count);
+    for (uint32_t i = 0; i < txn_count; ++i) {
+        views[i] = TxFootprintView{
+            .infinite = footprints[i].infinite,
+            .touches_fee_recipient = footprints[i].touches_fee_recipient,
+            .reads = footprints[i].reads,
+            .writes = footprints[i].writes,
+            .exec_reads = footprints[i].exec_reads,
+            .exec_writes = footprints[i].exec_writes};
+    }
+    init_from_views(views, fee_recipient, strict_account_exec_gate);
+}
 
+void ParallelCommitSystem::init_from_views(
+    std::span<TxFootprintView const> const footprints,
+    Address const &fee_recipient, bool const strict_account_exec_gate)
+{
+    uint32_t const txn_count = txn_count_;
+    MONAD_ASSERT(footprints.size() == txn_count);
+
+    std::memset(must_sync_fee_recipient_.get(), 0, txn_count);
     for (uint32_t i = 0; i < txn_count; ++i) {
         ready_futures_[i] = ready_promises_[i].get_future();
     }
@@ -320,62 +367,74 @@ ParallelCommitSystem::ParallelCommitSystem(
             std::make_unique<boost::fibers::future<void>[]>(txn_count);
         pending_exec_deps_ =
             std::make_unique<std::atomic<uint32_t>[]>(txn_count);
-        exec_dependents_.resize(txn_count);
+        exec_dependents_offset_ =
+            std::make_unique<uint32_t[]>(static_cast<size_t>(txn_count) + 1u);
         for (uint32_t i = 0; i < txn_count; ++i) {
             exec_ready_futures_[i] = exec_ready_promises_[i].get_future();
         }
     }
 
-    struct KeyAccessTrack
-    {
-        int64_t last_writer{-1};
-        std::vector<uint32_t> readers_since_write{};
-    };
+    thread_local DagScratch sc{};
+    sc.key_map.clear();
+    if (sc.key_map.bucket_count() < static_cast<size_t>(txn_count) * 8u) {
+        sc.key_map.reserve(static_cast<size_t>(txn_count) * 8u);
+    }
+    sc.reader_nodes.clear();
+    sc.visited_stamp.assign(txn_count, 0u);
+    sc.out_degree.assign(txn_count, 0u);
+    sc.edges_buf.clear();
 
-    ankerl::unordered_dense::map<uint64_t, KeyAccessTrack> key_map;
-    key_map.reserve(static_cast<size_t>(txn_count) * 8u);
-
-    ankerl::unordered_dense::map<uint64_t, uint32_t> hard_last_writer;
     if (enable_exec_gate_) {
-        hard_last_writer.reserve(static_cast<size_t>(txn_count) * 6u);
+        sc.hard_last_writer.clear();
+        sc.exec_visited_stamp.assign(txn_count, 0u);
+        sc.exec_out_degree.assign(txn_count, 0u);
+        sc.exec_edges_buf.clear();
     }
 
     uint64_t const fee_acct_key = hash_account_key(fee_recipient);
     uint64_t const fee_bal_key = hash_acct_exact_bal_key(fee_recipient);
 
-    std::vector<uint32_t> visited_stamp(txn_count, 0u);
-    std::vector<uint32_t> deps_buf;
-    deps_buf.reserve(64);
+    auto const push_reader = [&](KeyAccessTrack &entry, uint32_t const tx) {
+        auto const tx_i32 = static_cast<int32_t>(tx);
+        if (entry.last_writer != tx_i32 && entry.last_reader != tx_i32) {
+            auto const node_idx = static_cast<int32_t>(sc.reader_nodes.size());
+            sc.reader_nodes.push_back(
+                ReaderNode{.tx = tx, .next = entry.readers_head});
+            entry.readers_head = node_idx;
+            entry.last_reader = tx_i32;
+        }
+    };
 
-    std::vector<uint32_t> exec_visited_stamp;
-    std::vector<uint32_t> exec_deps_buf;
-    if (enable_exec_gate_) {
-        exec_visited_stamp.assign(txn_count, 0u);
-        exec_deps_buf.reserve(32);
-    }
+    auto const set_writer = [&](KeyAccessTrack &entry, uint32_t const tx) {
+        entry.last_writer = static_cast<int32_t>(tx);
+        entry.readers_head = -1;
+        entry.last_reader = -1;
+    };
 
-    int64_t last_inf = -1;
-    int64_t last_prefix_barrier = -1;
+    int32_t last_inf = -1;
+    int32_t last_prefix_barrier = -1;
 
     for (uint32_t i = 0; i < txn_count; ++i) {
         auto const &fp = footprints[i];
         uint32_t const stamp = i + 1u;
-        deps_buf.clear();
-        exec_deps_buf.clear();
+        sc.deps_buf.clear();
+        if (enable_exec_gate_) {
+            sc.exec_deps_buf.clear();
+        }
 
         auto const add_dep = [&](uint32_t const dep) {
             MONAD_DEBUG_ASSERT(dep < i);
-            if (visited_stamp[dep] != stamp) {
-                visited_stamp[dep] = stamp;
-                deps_buf.push_back(dep);
+            if (sc.visited_stamp[dep] != stamp) {
+                sc.visited_stamp[dep] = stamp;
+                sc.deps_buf.push_back(dep);
             }
         };
 
         auto const add_exec_dep = [&](uint32_t const dep) {
             MONAD_DEBUG_ASSERT(dep < i);
-            if (exec_visited_stamp[dep] != stamp) {
-                exec_visited_stamp[dep] = stamp;
-                exec_deps_buf.push_back(dep);
+            if (sc.exec_visited_stamp[dep] != stamp) {
+                sc.exec_visited_stamp[dep] = stamp;
+                sc.exec_deps_buf.push_back(dep);
             }
         };
 
@@ -394,45 +453,39 @@ ParallelCommitSystem::ParallelCommitSystem(
                     add_exec_dep(j);
                 }
             }
-            last_prefix_barrier = static_cast<int64_t>(i);
+            last_prefix_barrier = static_cast<int32_t>(i);
 
             if (fp.infinite) {
-                last_inf = static_cast<int64_t>(i);
-                key_map.clear();
+                last_inf = static_cast<int32_t>(i);
+                sc.key_map.clear();
+                sc.reader_nodes.clear();
                 if (enable_exec_gate_) {
-                    hard_last_writer.clear();
+                    sc.hard_last_writer.clear();
                 }
             }
             else {
                 for (uint64_t const k : fp.reads) {
-                    auto &entry = key_map[k];
-                    if (entry.last_writer != static_cast<int64_t>(i) &&
-                        (entry.readers_since_write.empty() ||
-                         entry.readers_since_write.back() != i)) {
-                        entry.readers_since_write.push_back(i);
-                    }
+                    push_reader(sc.key_map[k], i);
                 }
                 for (uint64_t const k : fp.writes) {
-                    auto &entry = key_map[k];
-                    entry.last_writer = static_cast<int64_t>(i);
-                    entry.readers_since_write.clear();
+                    set_writer(sc.key_map[k], i);
                 }
-                {
-                    auto &fee_entry = key_map[fee_acct_key];
-                    fee_entry.last_writer = static_cast<int64_t>(i);
-                    fee_entry.readers_since_write.clear();
-                }
+                set_writer(sc.key_map[fee_acct_key], i);
+
                 if (enable_exec_gate_) {
                     for (uint64_t const k : fp.exec_writes) {
-                        hard_last_writer[k] = i;
+                        sc.hard_last_writer[k] = i;
                     }
-                    hard_last_writer[fee_bal_key] = i;
-                    if (strict_account_exec_gate ||
-                        (fp.exec_reads.empty() && fp.exec_writes.empty())) {
-                        for (uint64_t const k : fp.writes) {
-                            hard_last_writer[k] = i;
+                    sc.hard_last_writer[fee_bal_key] = i;
+                    for (uint64_t const k : fp.writes) {
+                        if (!is_account_conflict_key(k) ||
+                            strict_account_exec_gate ||
+                            (fp.exec_reads.empty() && fp.exec_writes.empty())) {
+                            sc.hard_last_writer[k] = i;
                         }
-                        hard_last_writer[fee_acct_key] = i;
+                    }
+                    if (strict_account_exec_gate) {
+                        sc.hard_last_writer[fee_acct_key] = i;
                     }
                 }
             }
@@ -446,17 +499,17 @@ ParallelCommitSystem::ParallelCommitSystem(
             }
 
             for (uint64_t const k : fp.reads) {
-                if (auto const it = key_map.find(k); it != key_map.end()) {
-                    if (it->second.last_writer >= 0) {
-                        add_dep(static_cast<uint32_t>(it->second.last_writer));
-                    }
+                if (auto const it = sc.key_map.find(k);
+                    it != sc.key_map.end() && it->second.last_writer >= 0) {
+                    add_dep(static_cast<uint32_t>(it->second.last_writer));
                 }
             }
 
             for (uint64_t const k : fp.writes) {
-                if (auto const it = key_map.find(k); it != key_map.end()) {
-                    for (uint32_t const r : it->second.readers_since_write) {
-                        add_dep(r);
+                if (auto const it = sc.key_map.find(k); it != sc.key_map.end()) {
+                    for (int32_t cur = it->second.readers_head; cur >= 0;
+                         cur = sc.reader_nodes[static_cast<size_t>(cur)].next) {
+                        add_dep(sc.reader_nodes[static_cast<size_t>(cur)].tx);
                     }
                     if (it->second.last_writer >= 0) {
                         add_dep(static_cast<uint32_t>(it->second.last_writer));
@@ -465,44 +518,28 @@ ParallelCommitSystem::ParallelCommitSystem(
             }
 
             if (enable_exec_gate_) {
-                if (!fp.exec_reads.empty() || !fp.exec_writes.empty()) {
-                    for (uint64_t const k : fp.exec_reads) {
-                        if (auto const it = hard_last_writer.find(k);
-                            it != hard_last_writer.end()) {
-                            add_exec_dep(it->second);
-                        }
+                for (uint64_t const k : fp.exec_reads) {
+                    if (auto const it = sc.hard_last_writer.find(k);
+                        it != sc.hard_last_writer.end()) {
+                        add_exec_dep(it->second);
                     }
-                    if (strict_account_exec_gate) {
-                        for (uint64_t const k : fp.reads) {
-                            if (is_account_conflict_key(k)) {
-                                if (auto const it = hard_last_writer.find(k);
-                                    it != hard_last_writer.end()) {
-                                    add_exec_dep(it->second);
-                                }
-                            }
-                        }
-                        for (uint64_t const k : fp.writes) {
-                            if (is_account_conflict_key(k)) {
-                                if (auto const it = hard_last_writer.find(k);
-                                    it != hard_last_writer.end()) {
-                                    add_exec_dep(it->second);
-                                }
-                            }
+                }
+                for (uint64_t const k : fp.reads) {
+                    if (!is_account_conflict_key(k) ||
+                        strict_account_exec_gate ||
+                        (fp.exec_reads.empty() && fp.exec_writes.empty())) {
+                        if (auto const it = sc.hard_last_writer.find(k);
+                            it != sc.hard_last_writer.end()) {
+                            add_exec_dep(it->second);
                         }
                     }
                 }
-                else {
-                    // Synthetic/unit-test footprints without explicit exec_*
-                    // sets: treat commit RAW/WAW edges as exec edges.
-                    for (uint64_t const k : fp.reads) {
-                        if (auto const it = hard_last_writer.find(k);
-                            it != hard_last_writer.end()) {
-                            add_exec_dep(it->second);
-                        }
-                    }
-                    for (uint64_t const k : fp.writes) {
-                        if (auto const it = hard_last_writer.find(k);
-                            it != hard_last_writer.end()) {
+                for (uint64_t const k : fp.writes) {
+                    if (!is_account_conflict_key(k) ||
+                        strict_account_exec_gate ||
+                        (fp.exec_reads.empty() && fp.exec_writes.empty())) {
+                        if (auto const it = sc.hard_last_writer.find(k);
+                            it != sc.hard_last_writer.end()) {
                             add_exec_dep(it->second);
                         }
                     }
@@ -510,33 +547,27 @@ ParallelCommitSystem::ParallelCommitSystem(
             }
 
             for (uint64_t const k : fp.reads) {
-                auto &entry = key_map[k];
-                if (entry.last_writer != static_cast<int64_t>(i) &&
-                    (entry.readers_since_write.empty() ||
-                     entry.readers_since_write.back() != i)) {
-                    entry.readers_since_write.push_back(i);
-                }
+                push_reader(sc.key_map[k], i);
             }
             for (uint64_t const k : fp.writes) {
-                auto &entry = key_map[k];
-                entry.last_writer = static_cast<int64_t>(i);
-                entry.readers_since_write.clear();
+                set_writer(sc.key_map[k], i);
             }
 
             if (enable_exec_gate_) {
                 for (uint64_t const k : fp.exec_writes) {
-                    hard_last_writer[k] = i;
+                    sc.hard_last_writer[k] = i;
                 }
-                if (strict_account_exec_gate ||
-                    (fp.exec_reads.empty() && fp.exec_writes.empty())) {
-                    for (uint64_t const k : fp.writes) {
-                        hard_last_writer[k] = i;
+                for (uint64_t const k : fp.writes) {
+                    if (!is_account_conflict_key(k) ||
+                        strict_account_exec_gate ||
+                        (fp.exec_reads.empty() && fp.exec_writes.empty())) {
+                        sc.hard_last_writer[k] = i;
                     }
                 }
             }
         }
 
-        auto const num_deps = static_cast<uint32_t>(deps_buf.size());
+        auto const num_deps = static_cast<uint32_t>(sc.deps_buf.size());
         pending_deps_[i].store(num_deps, std::memory_order_relaxed);
         total_edges_ += num_deps;
 
@@ -545,14 +576,15 @@ ParallelCommitSystem::ParallelCommitSystem(
             ready_promises_[i].set_value();
         }
         else {
-            for (uint32_t const d : deps_buf) {
-                dependents_[d].push_back(i);
+            for (uint32_t const d : sc.deps_buf) {
+                ++sc.out_degree[d];
+                sc.edges_buf.emplace_back(d, i);
             }
         }
 
         if (enable_exec_gate_) {
             auto const num_exec_deps =
-                static_cast<uint32_t>(exec_deps_buf.size());
+                static_cast<uint32_t>(sc.exec_deps_buf.size());
             pending_exec_deps_[i].store(
                 num_exec_deps, std::memory_order_relaxed);
             total_exec_edges_ += num_exec_deps;
@@ -561,8 +593,9 @@ ParallelCommitSystem::ParallelCommitSystem(
                 exec_ready_promises_[i].set_value();
             }
             else {
-                for (uint32_t const d : exec_deps_buf) {
-                    exec_dependents_[d].push_back(i);
+                for (uint32_t const d : sc.exec_deps_buf) {
+                    ++sc.exec_out_degree[d];
+                    sc.exec_edges_buf.emplace_back(d, i);
                 }
             }
         }
@@ -571,48 +604,54 @@ ParallelCommitSystem::ParallelCommitSystem(
         }
     }
 
-    if (txn_count > 0) {
-        std::vector<uint32_t> heights(txn_count, 1u);
-        for (uint32_t idx = txn_count; idx-- > 0;) {
-            uint32_t h = 1u;
-            for (uint32_t const dep : dependents_[idx]) {
-                h = std::max(h, heights[dep] + 1u);
-            }
-            if (enable_exec_gate_) {
-                for (uint32_t const dep : exec_dependents_[idx]) {
-                    h = std::max(h, heights[dep] + 1u);
-                }
-            }
-            heights[idx] = h;
-            max_critical_path_ = std::max(max_critical_path_, h);
+    dependents_offset_[0] = 0u;
+    for (uint32_t i = 0; i < txn_count; ++i) {
+        dependents_offset_[i + 1u] = dependents_offset_[i] + sc.out_degree[i];
+    }
+    if (!sc.edges_buf.empty()) {
+        dependents_data_ = std::make_unique<uint32_t[]>(sc.edges_buf.size());
+        sc.cursor.assign(
+            dependents_offset_.get(), dependents_offset_.get() + txn_count);
+        for (auto const [src, dst] : sc.edges_buf) {
+            dependents_data_[sc.cursor[src]++] = dst;
         }
+    }
 
+    if (enable_exec_gate_) {
+        exec_dependents_offset_[0] = 0u;
         for (uint32_t i = 0; i < txn_count; ++i) {
-            task_priorities_[i] =
-                (static_cast<uint64_t>(max_critical_path_ - heights[i]) << 32) |
-                static_cast<uint64_t>(i);
+            exec_dependents_offset_[i + 1u] =
+                exec_dependents_offset_[i] + sc.exec_out_degree[i];
         }
-
-        std::iota(execution_order_.begin(), execution_order_.end(), 0u);
-        std::sort(
-            execution_order_.begin(),
-            execution_order_.end(),
-            [this](uint32_t const a, uint32_t const b) noexcept {
-                return task_priorities_[a] < task_priorities_[b];
-            });
+        if (!sc.exec_edges_buf.empty()) {
+            exec_dependents_data_ =
+                std::make_unique<uint32_t[]>(sc.exec_edges_buf.size());
+            sc.cursor.assign(
+                exec_dependents_offset_.get(),
+                exec_dependents_offset_.get() + txn_count);
+            for (auto const [src, dst] : sc.exec_edges_buf) {
+                exec_dependents_data_[sc.cursor[src]++] = dst;
+            }
+        }
     }
 }
 
 void ParallelCommitSystem::on_tx_committed(uint32_t const i) noexcept
 {
     MONAD_DEBUG_ASSERT(i < txn_count_);
-    for (uint32_t const dep : dependents_[i]) {
+    uint32_t const beg = dependents_offset_[i];
+    uint32_t const end = dependents_offset_[i + 1u];
+    for (uint32_t idx = beg; idx < end; ++idx) {
+        uint32_t const dep = dependents_data_[idx];
         if (pending_deps_[dep].fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
             ready_promises_[dep].set_value();
         }
     }
     if (enable_exec_gate_) {
-        for (uint32_t const dep : exec_dependents_[i]) {
+        uint32_t const ebeg = exec_dependents_offset_[i];
+        uint32_t const eend = exec_dependents_offset_[i + 1u];
+        for (uint32_t idx = ebeg; idx < eend; ++idx) {
+            uint32_t const dep = exec_dependents_data_[idx];
             if (pending_exec_deps_[dep].fetch_sub(
                     1u, std::memory_order_acq_rel) == 1u) {
                 exec_ready_promises_[dep].set_value();
@@ -687,41 +726,30 @@ void IdealFootprintWriter::record_tx(uint32_t const tx_index, TxFootprint &&fp)
 void IdealFootprintWriter::finish_block()
 {
     io_buf_.clear();
-    auto const txn_count = static_cast<uint32_t>(current_txs_.size());
-    append_pod(io_buf_, current_block_);
-    append_pod(io_buf_, txn_count);
+    DiskBlockHeader const bhdr{
+        .block_number = current_block_, .txn_count = current_txs_.size()};
+    append_pod(io_buf_, bhdr);
 
     for (auto const &fp : current_txs_) {
-        uint8_t flags = 0;
+        uint64_t flags = 0;
         if (fp.touches_fee_recipient) {
             flags |= FP_FLAG_TOUCHES_FEE;
         }
-        if (fp.infinite || fp.reads.size() > UINT16_MAX ||
-            fp.writes.size() > UINT16_MAX ||
-            fp.exec_reads.size() > UINT16_MAX ||
-            fp.exec_writes.size() > UINT16_MAX) {
+        if (fp.infinite || fp.reads.size() > UINT32_MAX ||
+            fp.writes.size() > UINT32_MAX) {
             flags |= FP_FLAG_INFINITE;
-            append_pod(io_buf_, flags);
-            uint16_t const zero = 0;
-            append_pod(io_buf_, zero);
-            append_pod(io_buf_, zero);
-            append_pod(io_buf_, zero);
-            append_pod(io_buf_, zero);
+            DiskTxHeader const thdr{
+                .flags = flags, .n_reads = 0u, .n_writes = 0u};
+            append_pod(io_buf_, thdr);
             continue;
         }
-        append_pod(io_buf_, flags);
-        auto const n_reads = static_cast<uint16_t>(fp.reads.size());
-        auto const n_writes = static_cast<uint16_t>(fp.writes.size());
-        auto const n_exec_reads = static_cast<uint16_t>(fp.exec_reads.size());
-        auto const n_exec_writes = static_cast<uint16_t>(fp.exec_writes.size());
-        append_pod(io_buf_, n_reads);
-        append_pod(io_buf_, n_writes);
-        append_pod(io_buf_, n_exec_reads);
-        append_pod(io_buf_, n_exec_writes);
+        DiskTxHeader const thdr{
+            .flags = flags,
+            .n_reads = static_cast<uint32_t>(fp.reads.size()),
+            .n_writes = static_cast<uint32_t>(fp.writes.size())};
+        append_pod(io_buf_, thdr);
         append_u64_vec(io_buf_, fp.reads);
         append_u64_vec(io_buf_, fp.writes);
-        append_u64_vec(io_buf_, fp.exec_reads);
-        append_u64_vec(io_buf_, fp.exec_writes);
     }
 
     write_all(fd_, io_buf_.data(), io_buf_.size());
@@ -759,6 +787,7 @@ IdealFootprintReader::IdealFootprintReader(std::filesystem::path const &path)
         }
     }
     mapped_ = static_cast<uint8_t const *>(ptr);
+    MONAD_ASSERT((reinterpret_cast<uintptr_t>(mapped_) & 7u) == 0u);
 
     size_t offset = 0;
     auto const hdr = read_pod<FileHeader>(mapped_, mapped_size_, offset);
@@ -776,25 +805,17 @@ IdealFootprintReader::IdealFootprintReader(std::filesystem::path const &path)
             break;
         }
         block_offsets_.push_back(offset);
-        auto const blk_num = read_pod<uint64_t>(mapped_, mapped_size_, offset);
+        auto const bhdr =
+            read_pod<DiskBlockHeader>(mapped_, mapped_size_, offset);
         MONAD_ASSERT_THROW(
-            blk_num == start_block_ + b, "non-contiguous block in footprint file");
-        auto const txn_count =
-            read_pod<uint32_t>(mapped_, mapped_size_, offset);
-        for (uint32_t i = 0; i < txn_count; ++i) {
-            (void)read_pod<uint8_t>(mapped_, mapped_size_, offset);
-            auto const n_reads =
-                read_pod<uint16_t>(mapped_, mapped_size_, offset);
-            auto const n_writes =
-                read_pod<uint16_t>(mapped_, mapped_size_, offset);
-            auto const n_exec_reads =
-                read_pod<uint16_t>(mapped_, mapped_size_, offset);
-            auto const n_exec_writes =
-                read_pod<uint16_t>(mapped_, mapped_size_, offset);
+            bhdr.block_number == start_block_ + b,
+            "non-contiguous block in footprint file");
+        for (uint64_t i = 0; i < bhdr.txn_count; ++i) {
+            auto const thdr =
+                read_pod<DiskTxHeader>(mapped_, mapped_size_, offset);
             size_t const key_bytes =
-                (static_cast<size_t>(n_reads) + static_cast<size_t>(n_writes) +
-                 static_cast<size_t>(n_exec_reads) +
-                 static_cast<size_t>(n_exec_writes)) *
+                (static_cast<size_t>(thdr.n_reads) +
+                 static_cast<size_t>(thdr.n_writes)) *
                 sizeof(uint64_t);
             MONAD_ASSERT_THROW(
                 offset + key_bytes <= mapped_size_,
@@ -814,9 +835,9 @@ IdealFootprintReader::~IdealFootprintReader()
     }
 }
 
-bool IdealFootprintReader::load_block(
+bool IdealFootprintReader::load_block_views(
     uint64_t const block_number, uint32_t const expected_txn_count,
-    std::vector<TxFootprint> &out) const
+    std::vector<TxFootprintView> &out) const
 {
     if (block_number < start_block_ ||
         block_number >= start_block_ + block_offsets_.size()) {
@@ -824,32 +845,48 @@ bool IdealFootprintReader::load_block(
     }
     size_t offset =
         block_offsets_[static_cast<size_t>(block_number - start_block_)];
-    auto const blk_num = read_pod<uint64_t>(mapped_, mapped_size_, offset);
-    auto const txn_count = read_pod<uint32_t>(mapped_, mapped_size_, offset);
-    MONAD_ASSERT(blk_num == block_number);
+    auto const bhdr = read_pod<DiskBlockHeader>(mapped_, mapped_size_, offset);
+    MONAD_ASSERT(bhdr.block_number == block_number);
     MONAD_ASSERT_THROW(
-        txn_count == expected_txn_count,
+        bhdr.txn_count == expected_txn_count,
         "footprint file transaction count mismatch");
 
+    out.resize(expected_txn_count);
+    for (uint32_t i = 0; i < expected_txn_count; ++i) {
+        auto const thdr = read_pod<DiskTxHeader>(mapped_, mapped_size_, offset);
+        auto const *const r_ptr =
+            reinterpret_cast<uint64_t const *>(mapped_ + offset);
+        offset += static_cast<size_t>(thdr.n_reads) * sizeof(uint64_t);
+        auto const *const w_ptr =
+            reinterpret_cast<uint64_t const *>(mapped_ + offset);
+        offset += static_cast<size_t>(thdr.n_writes) * sizeof(uint64_t);
+
+        out[i] = TxFootprintView{
+            .infinite = (thdr.flags & FP_FLAG_INFINITE) != 0,
+            .touches_fee_recipient = (thdr.flags & FP_FLAG_TOUCHES_FEE) != 0,
+            .reads = {r_ptr, thdr.n_reads},
+            .writes = {w_ptr, thdr.n_writes},
+            .exec_reads = {},
+            .exec_writes = {}};
+    }
+    return true;
+}
+
+bool IdealFootprintReader::load_block(
+    uint64_t const block_number, uint32_t const expected_txn_count,
+    std::vector<TxFootprint> &out) const
+{
+    std::vector<TxFootprintView> views;
+    if (!load_block_views(block_number, expected_txn_count, views)) {
+        return false;
+    }
     out.clear();
-    out.resize(txn_count);
-    for (uint32_t i = 0; i < txn_count; ++i) {
-        auto &fp = out[i];
-        auto const flags = read_pod<uint8_t>(mapped_, mapped_size_, offset);
-        auto const n_reads = read_pod<uint16_t>(mapped_, mapped_size_, offset);
-        auto const n_writes = read_pod<uint16_t>(mapped_, mapped_size_, offset);
-        auto const n_exec_reads =
-            read_pod<uint16_t>(mapped_, mapped_size_, offset);
-        auto const n_exec_writes =
-            read_pod<uint16_t>(mapped_, mapped_size_, offset);
-        fp.touches_fee_recipient = (flags & FP_FLAG_TOUCHES_FEE) != 0;
-        fp.infinite = (flags & FP_FLAG_INFINITE) != 0;
-        read_u64_vec(mapped_, mapped_size_, offset, n_reads, fp.reads);
-        read_u64_vec(mapped_, mapped_size_, offset, n_writes, fp.writes);
-        read_u64_vec(
-            mapped_, mapped_size_, offset, n_exec_reads, fp.exec_reads);
-        read_u64_vec(
-            mapped_, mapped_size_, offset, n_exec_writes, fp.exec_writes);
+    out.resize(expected_txn_count);
+    for (uint32_t i = 0; i < expected_txn_count; ++i) {
+        out[i].infinite = views[i].infinite;
+        out[i].touches_fee_recipient = views[i].touches_fee_recipient;
+        out[i].reads.assign(views[i].reads.begin(), views[i].reads.end());
+        out[i].writes.assign(views[i].writes.begin(), views[i].writes.end());
     }
     return true;
 }
@@ -868,8 +905,6 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
     uint64_t const edges = total_dag_edges.load(std::memory_order_relaxed);
     uint64_t const exec_edges =
         total_exec_dag_edges.load(std::memory_order_relaxed);
-    uint64_t const crit_sum =
-        total_critical_path.load(std::memory_order_relaxed);
     uint64_t const fee_sync = fee_sync_txs.load(std::memory_order_relaxed);
     uint64_t const build_us =
         dag_build_ns.load(std::memory_order_relaxed) / 1'000u;
@@ -881,12 +916,9 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
         txs > 0 ? (100.0 * static_cast<double>(exec_unblocked) /
                    static_cast<double>(txs))
                 : 0.0;
-    double const avg_crit =
-        blks > 0 ? (static_cast<double>(crit_sum) / static_cast<double>(blks))
-                 : 0.0;
     return std::format(
         ", par_commit={{blks={}, txs={}, imm_unblocked={} ({:.2f}%), "
-        "exec_imm={} ({:.2f}%), edges={}, exec_edges={}, avg_crit={:.2f}, "
+        "exec_imm={} ({:.2f}%), edges={}, exec_edges={}, "
         "fee_sync={}, dag_build={}us}}",
         blks,
         txs,
@@ -896,7 +928,6 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
         exec_unblocked_pct,
         edges,
         exec_edges,
-        avg_crit,
         fee_sync,
         build_us);
 }

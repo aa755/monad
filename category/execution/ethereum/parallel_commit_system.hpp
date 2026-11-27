@@ -125,9 +125,19 @@ struct TxFootprint
     std::vector<uint64_t> reads{};
     // 64-bit conflict keys mutated at commit (W_i), implicitly also read
     std::vector<uint64_t> writes{};
-    // Hard execution-gating keys (RAW hazards that force retries if violated)
+    // Optional execution-gating keys (used only when --exec-gate is active)
     std::vector<uint64_t> exec_reads{};
     std::vector<uint64_t> exec_writes{};
+};
+
+struct TxFootprintView
+{
+    bool infinite{true};
+    bool touches_fee_recipient{false};
+    std::span<uint64_t const> reads{};
+    std::span<uint64_t const> writes{};
+    std::span<uint64_t const> exec_reads{};
+    std::span<uint64_t const> exec_writes{};
 };
 
 struct FeeSinkDeferralInfo
@@ -152,25 +162,34 @@ class ParallelCommitSystem final
     uint32_t immediately_unblocked_{0};
     uint32_t exec_immediately_unblocked_{0};
     uint32_t fee_sync_txs_{0};
-    uint32_t max_critical_path_{0};
     uint64_t total_edges_{0};
     uint64_t total_exec_edges_{0};
 
     std::unique_ptr<boost::fibers::promise<void>[]> ready_promises_{};
     std::unique_ptr<boost::fibers::future<void>[]> ready_futures_{};
     std::unique_ptr<std::atomic<uint32_t>[]> pending_deps_{};
-    std::vector<std::vector<uint32_t>> dependents_{};
+    std::unique_ptr<uint32_t[]> dependents_offset_{};
+    std::unique_ptr<uint32_t[]> dependents_data_{};
 
     std::unique_ptr<boost::fibers::promise<void>[]> exec_ready_promises_{};
     std::unique_ptr<boost::fibers::future<void>[]> exec_ready_futures_{};
     std::unique_ptr<std::atomic<uint32_t>[]> pending_exec_deps_{};
-    std::vector<std::vector<uint32_t>> exec_dependents_{};
+    std::unique_ptr<uint32_t[]> exec_dependents_offset_{};
+    std::unique_ptr<uint32_t[]> exec_dependents_data_{};
 
-    std::vector<uint8_t> must_sync_fee_recipient_{};
-    std::vector<uint64_t> task_priorities_{};
-    std::vector<uint32_t> execution_order_{};
+    std::unique_ptr<uint8_t[]> must_sync_fee_recipient_{};
+
+    void init_from_views(
+        std::span<TxFootprintView const> footprints,
+        Address const &fee_recipient, bool strict_account_exec_gate);
 
 public:
+    ParallelCommitSystem(
+        uint32_t txn_count, std::span<TxFootprintView const> footprints,
+        Address const &fee_recipient = Address{},
+        bool enable_exec_gate = false,
+        bool strict_account_exec_gate = false);
+
     ParallelCommitSystem(
         uint32_t txn_count, std::span<TxFootprint const> footprints,
         Address const &fee_recipient = Address{},
@@ -213,16 +232,6 @@ public:
         return must_sync_fee_recipient_[i] != 0;
     }
 
-    [[nodiscard]] uint64_t task_priority(uint32_t const i) const noexcept
-    {
-        return task_priorities_[i];
-    }
-
-    [[nodiscard]] std::span<uint32_t const> execution_order() const noexcept
-    {
-        return execution_order_;
-    }
-
     void on_tx_committed(uint32_t i) noexcept;
 
     [[nodiscard]] uint32_t txn_count() const noexcept
@@ -243,11 +252,6 @@ public:
     [[nodiscard]] uint32_t fee_sync_txs() const noexcept
     {
         return fee_sync_txs_;
-    }
-
-    [[nodiscard]] uint32_t max_critical_path() const noexcept
-    {
-        return max_critical_path_;
     }
 
     [[nodiscard]] uint64_t total_edges() const noexcept
@@ -311,6 +315,11 @@ public:
         return num_blocks_;
     }
 
+    // Zero-copy view directly into mmap'd footprint file
+    bool load_block_views(
+        uint64_t block_number, uint32_t expected_txn_count,
+        std::vector<TxFootprintView> &out) const;
+
     bool load_block(
         uint64_t block_number, uint32_t expected_txn_count,
         std::vector<TxFootprint> &out) const;
@@ -335,7 +344,6 @@ struct ParallelCommitRuntimeConfig
     std::atomic<uint64_t> txs_exec_immediately_unblocked{0};
     std::atomic<uint64_t> total_dag_edges{0};
     std::atomic<uint64_t> total_exec_dag_edges{0};
-    std::atomic<uint64_t> total_critical_path{0};
     std::atomic<uint64_t> fee_sync_txs{0};
     std::atomic<uint64_t> dag_build_ns{0};
 
@@ -347,7 +355,6 @@ struct ParallelCommitRuntimeConfig
         txs_exec_immediately_unblocked.store(0, std::memory_order_relaxed);
         total_dag_edges.store(0, std::memory_order_relaxed);
         total_exec_dag_edges.store(0, std::memory_order_relaxed);
-        total_critical_path.store(0, std::memory_order_relaxed);
         fee_sync_txs.store(0, std::memory_order_relaxed);
         dag_build_ns.store(0, std::memory_order_relaxed);
     }

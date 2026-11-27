@@ -142,40 +142,29 @@ TEST(ParallelCommitSystemTest, DisjointSlotsSameContractHaveZeroEdges)
     EXPECT_EQ(pcs.immediately_unblocked(), 4u);
     EXPECT_EQ(pcs.total_edges(), 0u);
     EXPECT_EQ(pcs.fee_sync_txs(), 0u);
-    EXPECT_EQ(pcs.max_critical_path(), 1u);
     for (uint32_t i = 0; i < 4; ++i) {
         EXPECT_TRUE(pcs.is_ready(i));
         pcs.ready_future(i).wait();
     }
 }
 
-TEST(ParallelCommitSystemTest, RawWarWawAndCriticalPathPriority)
+TEST(ParallelCommitSystemTest, RawWarWawAndExecGate)
 {
     uint64_t const shared = hash_slot_key(make_addr(0xdead), make_slot(1));
     std::vector<TxFootprint> fps(5);
     for (auto &fp : fps) {
         fp.infinite = false;
     }
-    // tx0 independent (height 1)
     fps[0].writes = {hash_account_key(make_addr(10))};
-    // tx1 writes shared (chain 1 -> {2,3} -> 4, height 3!)
     fps[1].writes = {hash_account_key(make_addr(1)), shared};
-    // tx2 reads shared (RAW on tx1, height 2)
     fps[2].reads = {shared};
     fps[2].writes = {hash_account_key(make_addr(2))};
-    // tx3 reads shared (RAW on tx1, parallel with tx2, height 2)
     fps[3].reads = {shared};
     fps[3].writes = {hash_account_key(make_addr(3))};
-    // tx4 writes shared (WAR on tx2 & tx3, WAW on tx1, height 1)
     fps[4].writes = {hash_account_key(make_addr(4)), shared};
 
     ParallelCommitSystem pcs{5, fps, Address{}, /*enable_exec_gate=*/true};
     EXPECT_EQ(pcs.immediately_unblocked(), 2u); // tx0 and tx1
-    EXPECT_EQ(pcs.max_critical_path(), 3u);
-    // Critical-path root tx1 (height 3) must have higher priority (smaller uint64)
-    // than independent tx0 (height 1)!
-    EXPECT_LT(pcs.task_priority(1), pcs.task_priority(0));
-    EXPECT_EQ(pcs.execution_order()[0], 1u);
 
     EXPECT_TRUE(pcs.is_ready(0));
     EXPECT_TRUE(pcs.is_ready(1));
@@ -264,8 +253,6 @@ TEST(ParallelCommitSystemTest, FootprintSerializationRoundTrip)
         EXPECT_EQ(out[0].reads[1], hash_slot_key(make_addr(2), make_slot(7)));
         ASSERT_EQ(out[0].writes.size(), 1u);
         EXPECT_EQ(out[0].writes[0], hash_account_key(make_addr(3)));
-        ASSERT_EQ(out[0].exec_reads.size(), 1u);
-        ASSERT_EQ(out[0].exec_writes.size(), 1u);
 
         EXPECT_TRUE(out[1].infinite);
         EXPECT_FALSE(reader.load_block(102, 0, out));
