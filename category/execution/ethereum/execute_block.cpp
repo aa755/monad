@@ -234,9 +234,7 @@ Result<std::vector<Receipt>> execute_block_transactions(
                     .touches_fee_recipient =
                         owned_footprints[i].touches_fee_recipient,
                     .reads = owned_footprints[i].reads,
-                    .writes = owned_footprints[i].writes,
-                    .exec_reads = owned_footprints[i].exec_reads,
-                    .exec_writes = owned_footprints[i].exec_writes};
+                    .writes = owned_footprints[i].writes};
             }
         }
         else if (
@@ -276,82 +274,158 @@ Result<std::vector<Receipt>> execute_block_transactions(
             }
         } const pcs_reset{block_state};
 
+        // Dummy already-satisfied future passed to ExecuteTransaction signature;
+        // actual commit barrier uses pcs.wait_for_commit_ready(i) lock-freely.
+        boost::fibers::promise<void> dummy_ready_promise{};
+        dummy_ready_promise.set_value();
+        boost::fibers::future<void> dummy_ready_future =
+            dummy_ready_promise.get_future();
+
         std::vector<std::exception_ptr> exceptions(txn_count, nullptr);
-        std::atomic<uint32_t> remaining_fibers{
-            static_cast<uint32_t>(txn_count)};
-        auto all_done_promise =
-            std::make_shared<boost::fibers::promise<void>>();
-        auto all_done_future = all_done_promise->get_future();
+        static constexpr uint32_t LATCH_WAIT_BIT = 0x8000'0000u;
+        static constexpr uint32_t LATCH_COUNT_MASK = ~LATCH_WAIT_BIT;
+        struct BlockCompletionLatch
+        {
+            std::atomic<uint32_t> remaining;
+            boost::fibers::mutex mtx{};
+            boost::fibers::condition_variable cv{};
 
-        for (unsigned i = 0; i < txn_count; ++i) {
-            priority_pool.submit(
-                i,
-                [&chain = chain,
-                 i = i,
-                 results = results,
-                 pcs_ptr = &pcs,
-                 exceptions_ptr = exceptions.data(),
-                 remaining_ptr = &remaining_fibers,
-                 all_done_promise = all_done_promise,
-                 &transaction = transactions[i],
-                 &sender = senders[i],
-                 &authorities = authorities[i],
-                 &header = header,
-                 &block_hash_buffer = block_hash_buffer,
-                 &block_state,
-                 &block_metrics,
-                 &call_tracer = *call_tracers[i],
-                 &state_tracer = *state_tracers[i],
-                 &chain_ctx = chain_ctx,
-                 exec_recorder = exec_recorder,
-                 trace_transfers = trace_transfers] {
-                    std::exception_ptr current_exception = nullptr;
-                    try {
-                        if (!pcs_ptr->is_exec_ready(i)) {
-                            pcs_ptr->exec_ready_future(i).wait();
-                        }
-                        record_txn_marker_event(
-                            exec_recorder, MONAD_EXEC_TXN_PERF_EVM_ENTER, i);
-                        results[i] = dispatch_transaction<traits>(
-                            chain,
-                            i,
-                            transaction,
-                            sender,
-                            authorities,
-                            header,
-                            block_hash_buffer,
-                            block_state,
-                            block_metrics,
-                            pcs_ptr->ready_future(i),
-                            call_tracer,
-                            state_tracer,
-                            chain_ctx,
-                            exec_recorder,
-                            trace_transfers);
-                        if (results[i]->has_error()) {
-                            record_txn_error_event(
-                                exec_recorder, i, results[i]->error());
-                        }
-                        record_txn_marker_event(
-                            exec_recorder, MONAD_EXEC_TXN_PERF_EVM_EXIT, i);
+            void count_down() noexcept
+            {
+                uint32_t const prev =
+                    remaining.fetch_sub(1u, std::memory_order_acq_rel);
+                if (MONAD_UNLIKELY(prev == (LATCH_WAIT_BIT | 1u))) {
+                    {
+                        std::lock_guard<boost::fibers::mutex> const lk{mtx};
                     }
-                    catch (...) {
-                        current_exception = std::current_exception();
-                    }
+                    cv.notify_one();
+                }
+            }
 
-                    if (MONAD_UNLIKELY(current_exception)) {
-                        pcs_ptr->ready_future(i).wait();
-                        exceptions_ptr[i] = current_exception;
+            void wait() noexcept
+            {
+                if ((remaining.load(std::memory_order_acquire) &
+                     LATCH_COUNT_MASK) == 0u) {
+                    return;
+                }
+                std::unique_lock<boost::fibers::mutex> lk{mtx};
+                uint32_t const prev =
+                    remaining.fetch_or(LATCH_WAIT_BIT, std::memory_order_acq_rel);
+                if ((prev & LATCH_COUNT_MASK) != 0u) {
+                    cv.wait(lk, [this] {
+                        return (remaining.load(std::memory_order_acquire) &
+                                LATCH_COUNT_MASK) == 0u;
+                    });
+                }
+            }
+        } completion_latch{.remaining = static_cast<uint32_t>(txn_count)};
+
+        struct ParallelExecCtx
+        {
+            Chain const &chain;
+            BlockHeader const &header;
+            std::span<Transaction const> transactions;
+            std::span<Address const> senders;
+            std::span<std::vector<std::optional<Address>> const> authorities;
+            BlockState &block_state;
+            BlockHashBuffer const &block_hash_buffer;
+            BlockMetrics &block_metrics;
+            std::span<std::unique_ptr<CallTracerBase>> call_tracers;
+            std::span<std::unique_ptr<trace::StateTracer>> state_tracers;
+            ChainContext<traits> const &chain_ctx;
+            ExecutionEventRecorder *exec_recorder;
+            bool trace_transfers;
+            std::optional<Result<Receipt>> *results;
+            std::exception_ptr *exceptions;
+            ParallelCommitSystem *pcs;
+            boost::fibers::future<void> *dummy_future;
+            BlockCompletionLatch *latch;
+        } const exec_ctx{
+            .chain = chain,
+            .header = header,
+            .transactions = transactions,
+            .senders = senders,
+            .authorities = authorities,
+            .block_state = block_state,
+            .block_hash_buffer = block_hash_buffer,
+            .block_metrics = block_metrics,
+            .call_tracers = call_tracers,
+            .state_tracers = state_tracers,
+            .chain_ctx = chain_ctx,
+            .exec_recorder = exec_recorder,
+            .trace_transfers = trace_transfers,
+            .results = results.get(),
+            .exceptions = exceptions.data(),
+            .pcs = &pcs,
+            .dummy_future = &dummy_ready_future,
+            .latch = &completion_latch};
+
+        for (uint32_t i = 0; i < txn_count; ++i) {
+            auto task = [ctx = &exec_ctx, i]() {
+                std::exception_ptr current_exception = nullptr;
+                try {
+                    if (!ctx->pcs->is_exec_ready(i)) {
+                        // Pre-warm cold sender / recipient / EIP-2930 access
+                        // list over io_uring in parallel while waiting on RAW
+                        // predecessors!
+                        auto const &tx = ctx->transactions[i];
+                        (void)ctx->block_state.read_account(ctx->senders[i]);
+                        if (tx.to.has_value()) {
+                            (void)ctx->block_state.read_account(*tx.to);
+                        }
+                        for (auto const &ae : tx.access_list) {
+                            auto const acct =
+                                ctx->block_state.read_account(ae.a);
+                            if (acct.has_value()) {
+                                for (auto const &k : ae.keys) {
+                                    (void)ctx->block_state.read_storage(
+                                        ae.a, acct->incarnation, k);
+                                }
+                            }
+                        }
+                        ctx->pcs->wait_for_exec_ready(i);
                     }
-                    pcs_ptr->on_tx_committed(i);
-                    if (remaining_ptr->fetch_sub(
-                            1u, std::memory_order_acq_rel) == 1u) {
-                        all_done_promise->set_value();
+                    record_txn_marker_event(
+                        ctx->exec_recorder, MONAD_EXEC_TXN_PERF_EVM_ENTER, i);
+                    ctx->results[i] = dispatch_transaction<traits>(
+                        ctx->chain,
+                        i,
+                        ctx->transactions[i],
+                        ctx->senders[i],
+                        ctx->authorities[i],
+                        ctx->header,
+                        ctx->block_hash_buffer,
+                        ctx->block_state,
+                        ctx->block_metrics,
+                        *ctx->dummy_future,
+                        *ctx->call_tracers[i],
+                        *ctx->state_tracers[i],
+                        ctx->chain_ctx,
+                        ctx->exec_recorder,
+                        ctx->trace_transfers);
+                    if (ctx->results[i]->has_error()) {
+                        record_txn_error_event(
+                            ctx->exec_recorder, i, ctx->results[i]->error());
                     }
-                });
+                    record_txn_marker_event(
+                        ctx->exec_recorder, MONAD_EXEC_TXN_PERF_EVM_EXIT, i);
+                }
+                catch (...) {
+                    current_exception = std::current_exception();
+                }
+
+                if (MONAD_UNLIKELY(current_exception)) {
+                    ctx->pcs->wait_for_commit_ready(i);
+                    ctx->exceptions[i] = current_exception;
+                }
+                ctx->pcs->on_tx_committed(i);
+                ctx->latch->count_down();
+            };
+            static_assert(sizeof(task) <= 2 * sizeof(void *));
+            priority_pool.submit(pcs.submit_priority(i), std::move(task));
         }
 
-        all_done_future.wait();
+        completion_latch.wait();
         block_metrics.tx_exec_time =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - tx_exec_begin);

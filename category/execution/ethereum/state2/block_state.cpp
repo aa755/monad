@@ -231,33 +231,35 @@ void BlockState::merge(State const &state)
         auto const &account = account_state.account_;
         auto const &storage = account_state.storage_;
         if (account.has_value() && orig_it != original.end() &&
-            orig_it->second.account_ == account) {
+            orig_it->second.account_ == account &&
+            !account_state.is_destructed() &&
+            !orig_it->second.is_destructed()) {
             StateDeltas::const_accessor cit{};
             MONAD_ASSERT(state_->find(cit, address));
-            if (MONAD_LIKELY(cit->second.account.second == account)) {
-                bool const same_incarnation =
-                    orig_it->second.account_.has_value() &&
-                    orig_it->second.account_->incarnation ==
-                        account->incarnation;
-                for (auto const &[key, value] : storage) {
-                    if (same_incarnation) {
-                        if (auto const *const orig_val =
-                                orig_it->second.storage_.find(key);
-                            orig_val != nullptr && *orig_val == value) {
-                            continue;
-                        }
-                    }
-                    StorageDeltas::accessor it2{};
-                    if (cit->second.storage.find(it2, key)) {
-                        it2->second.second = value;
-                    }
-                    else {
-                        cit->second.storage.emplace(
-                            key, std::make_pair(bytes32_t{}, value));
+            MONAD_ASSERT(
+                cit->second.account.second.has_value() &&
+                cit->second.account.second->incarnation == account->incarnation);
+            bool const same_incarnation =
+                orig_it->second.account_.has_value() &&
+                orig_it->second.account_->incarnation == account->incarnation;
+            for (auto const &[key, value] : storage) {
+                if (same_incarnation) {
+                    if (auto const *const orig_val =
+                            orig_it->second.storage_.find(key);
+                        orig_val != nullptr && *orig_val == value) {
+                        continue;
                     }
                 }
-                continue;
+                StorageDeltas::accessor it2{};
+                if (cit->second.storage.find(it2, key)) {
+                    it2->second.second = value;
+                }
+                else {
+                    cit->second.storage.emplace(
+                        key, std::make_pair(bytes32_t{}, value));
+                }
             }
+            continue;
         }
         StateDeltas::accessor it{};
         MONAD_ASSERT(state_->find(it, address));

@@ -85,7 +85,13 @@ Result<Receipt> ExecuteSystemTransaction<traits>::operator()()
         auto system_validation_result =
             static_validate_system_transaction<traits>(tx_, sender_);
         if (system_validation_result.has_error()) {
-            prev_.wait();
+            if (auto *const pcs = block_state_.parallel_commit_system();
+                pcs != nullptr) {
+                pcs->wait_for_commit_ready(static_cast<uint32_t>(i_));
+            }
+            else {
+                prev_.wait();
+            }
             if (auto *const fw = block_state_.footprint_writer();
                 fw != nullptr) {
                 fw->record_tx(
@@ -103,7 +109,13 @@ Result<Receipt> ExecuteSystemTransaction<traits>::operator()()
             chain_.get_chain_id(),
             chain_.get_blob_schedule(header_.timestamp));
         if (tx_validation_result.has_error()) {
-            prev_.wait();
+            if (auto *const pcs = block_state_.parallel_commit_system();
+                pcs != nullptr) {
+                pcs->wait_for_commit_ready(static_cast<uint32_t>(i_));
+            }
+            else {
+                prev_.wait();
+            }
             if (auto *const fw = block_state_.footprint_writer();
                 fw != nullptr) {
                 fw->record_tx(
@@ -126,7 +138,13 @@ Result<Receipt> ExecuteSystemTransaction<traits>::operator()()
 
         {
             TRACE_TXN_EVENT(StartStall);
-            prev_.wait();
+            if (auto *const pcs = block_state_.parallel_commit_system();
+                pcs != nullptr) {
+                pcs->wait_for_commit_ready(static_cast<uint32_t>(i_));
+            }
+            else {
+                prev_.wait();
+            }
         }
 
         if (auto const *const pcs = block_state_.parallel_commit_system();

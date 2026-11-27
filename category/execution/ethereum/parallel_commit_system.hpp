@@ -19,8 +19,8 @@
 #include <category/core/bytes.hpp>
 #include <category/core/config.hpp>
 
-#include <boost/fiber/future/future.hpp>
-#include <boost/fiber/future/promise.hpp>
+#include <boost/fiber/condition_variable.hpp>
+#include <boost/fiber/mutex.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -42,8 +42,8 @@ class State;
 
 inline constexpr uint64_t FP_KEY_TAG_SLOT = 0ULL << 62;
 inline constexpr uint64_t FP_KEY_TAG_ACCT = 1ULL << 62;
-inline constexpr uint64_t FP_KEY_TAG_HARD_BAL = 2ULL << 62;
-inline constexpr uint64_t FP_KEY_TAG_HARD_STRUCT = 3ULL << 62;
+inline constexpr uint64_t FP_KEY_TAG_ACCT_BAL_RELAXED = 2ULL << 62;
+inline constexpr uint64_t FP_KEY_TAG_ACCT_BAL_EXACT = 3ULL << 62;
 inline constexpr uint64_t FP_KEY_TAG_MASK = 3ULL << 62;
 inline constexpr uint64_t FP_KEY_PAYLOAD_MASK = (1ULL << 62) - 1ULL;
 
@@ -73,6 +73,7 @@ fp_hash_bytes(uint64_t seed, uint8_t const *const data, size_t const len) noexce
     return h;
 }
 
+// Account metadata key (existence / is_dead, nonce, code_hash, incarnation)
 [[nodiscard]] inline uint64_t hash_account_key(Address const &addr) noexcept
 {
     return FP_KEY_TAG_ACCT |
@@ -90,26 +91,33 @@ hash_slot_key(Address const &addr, bytes32_t const &slot) noexcept
             FP_KEY_PAYLOAD_MASK);
 }
 
+// Relaxed vs exact Account::balance keys share the same 62-bit payload so they
+// canonicalize to a single commit-DAG key while distinguishing hard RAW retry
+// hazards under --exec-gate.
 [[nodiscard]] inline uint64_t
-hash_acct_exact_bal_key(Address const &addr) noexcept
+hash_acct_bal_relaxed_key(Address const &addr) noexcept
 {
-    return FP_KEY_TAG_HARD_BAL |
+    return FP_KEY_TAG_ACCT_BAL_RELAXED |
            (fp_hash_bytes(0x2545f4914f6cdd1dULL, addr.bytes, sizeof(addr.bytes)) &
             FP_KEY_PAYLOAD_MASK);
 }
 
-[[nodiscard]] inline uint64_t hash_acct_struct_key(Address const &addr) noexcept
+[[nodiscard]] inline uint64_t
+hash_acct_bal_exact_key(Address const &addr) noexcept
 {
-    return FP_KEY_TAG_HARD_STRUCT |
-           (fp_hash_bytes(0xc2b2ae3527d4eb4fULL, addr.bytes, sizeof(addr.bytes)) &
+    return FP_KEY_TAG_ACCT_BAL_EXACT |
+           (fp_hash_bytes(0x2545f4914f6cdd1dULL, addr.bytes, sizeof(addr.bytes)) &
             FP_KEY_PAYLOAD_MASK);
 }
 
-[[nodiscard]] inline uint64_t hash_acct_nonce_key(Address const &addr) noexcept
+[[nodiscard]] constexpr uint64_t canonical_commit_key(uint64_t const key) noexcept
 {
-    return FP_KEY_TAG_HARD_STRUCT |
-           (fp_hash_bytes(0x85ebca6b9638fc3bULL, addr.bytes, sizeof(addr.bytes)) &
-            FP_KEY_PAYLOAD_MASK);
+    return (key & (1ULL << 63)) ? (key & ~(1ULL << 62)) : key;
+}
+
+[[nodiscard]] constexpr bool is_hard_retry_key(uint64_t const key) noexcept
+{
+    return (key & FP_KEY_TAG_MASK) != FP_KEY_TAG_ACCT_BAL_RELAXED;
 }
 
 [[nodiscard]] constexpr bool is_account_conflict_key(uint64_t const key) noexcept
@@ -125,9 +133,6 @@ struct TxFootprint
     std::vector<uint64_t> reads{};
     // 64-bit conflict keys mutated at commit (W_i), implicitly also read
     std::vector<uint64_t> writes{};
-    // Optional execution-gating keys (used only when --exec-gate is active)
-    std::vector<uint64_t> exec_reads{};
-    std::vector<uint64_t> exec_writes{};
 };
 
 struct TxFootprintView
@@ -136,8 +141,6 @@ struct TxFootprintView
     bool touches_fee_recipient{false};
     std::span<uint64_t const> reads{};
     std::span<uint64_t const> writes{};
-    std::span<uint64_t const> exec_reads{};
-    std::span<uint64_t const> exec_writes{};
 };
 
 struct FeeSinkDeferralInfo
@@ -157,6 +160,15 @@ TxFootprint extract_tx_footprint(
 
 class ParallelCommitSystem final
 {
+    static constexpr uint32_t WAIT_BIT = 0x8000'0000u;
+    static constexpr uint32_t COUNT_MASK = ~WAIT_BIT;
+
+    struct FiberWaitSlot
+    {
+        boost::fibers::mutex mtx{};
+        boost::fibers::condition_variable cv{};
+    };
+
     uint32_t txn_count_{0};
     bool enable_exec_gate_{false};
     uint32_t immediately_unblocked_{0};
@@ -165,17 +177,16 @@ class ParallelCommitSystem final
     uint64_t total_edges_{0};
     uint64_t total_exec_edges_{0};
 
-    std::unique_ptr<boost::fibers::promise<void>[]> ready_promises_{};
-    std::unique_ptr<boost::fibers::future<void>[]> ready_futures_{};
     std::unique_ptr<std::atomic<uint32_t>[]> pending_deps_{};
+    std::unique_ptr<FiberWaitSlot[]> commit_waiters_{};
     std::unique_ptr<uint32_t[]> dependents_offset_{};
     std::unique_ptr<uint32_t[]> dependents_data_{};
 
-    std::unique_ptr<boost::fibers::promise<void>[]> exec_ready_promises_{};
-    std::unique_ptr<boost::fibers::future<void>[]> exec_ready_futures_{};
     std::unique_ptr<std::atomic<uint32_t>[]> pending_exec_deps_{};
+    std::unique_ptr<FiberWaitSlot[]> exec_waiters_{};
     std::unique_ptr<uint32_t[]> exec_dependents_offset_{};
     std::unique_ptr<uint32_t[]> exec_dependents_data_{};
+    std::unique_ptr<uint64_t[]> submit_priorities_{};
 
     std::unique_ptr<uint8_t[]> must_sync_fee_recipient_{};
 
@@ -199,32 +210,32 @@ public:
     ParallelCommitSystem(ParallelCommitSystem const &) = delete;
     ParallelCommitSystem &operator=(ParallelCommitSystem const &) = delete;
 
-    [[nodiscard]] boost::fibers::future<void> &
-    ready_future(uint32_t const i) noexcept
-    {
-        return ready_futures_[i];
-    }
-
     [[nodiscard]] bool is_ready(uint32_t const i) const noexcept
     {
-        return pending_deps_[i].load(std::memory_order_acquire) == 0u;
+        return (pending_deps_[i].load(std::memory_order_acquire) & COUNT_MASK) ==
+               0u;
     }
+
+    void wait_for_commit_ready(uint32_t i) noexcept;
 
     [[nodiscard]] bool exec_gate_enabled() const noexcept
     {
         return enable_exec_gate_;
     }
 
-    [[nodiscard]] boost::fibers::future<void> &
-    exec_ready_future(uint32_t const i) noexcept
-    {
-        return exec_ready_futures_[i];
-    }
-
     [[nodiscard]] bool is_exec_ready(uint32_t const i) const noexcept
     {
         return !enable_exec_gate_ ||
-               pending_exec_deps_[i].load(std::memory_order_acquire) == 0u;
+               (pending_exec_deps_[i].load(std::memory_order_acquire) &
+                COUNT_MASK) == 0u;
+    }
+
+    void wait_for_exec_ready(uint32_t i) noexcept;
+
+    [[nodiscard]] uint64_t submit_priority(uint32_t const i) const noexcept
+    {
+        return submit_priorities_ ? submit_priorities_[i]
+                                  : static_cast<uint64_t>(i);
     }
 
     [[nodiscard]] bool must_sync_fee_recipient(uint32_t const i) const noexcept

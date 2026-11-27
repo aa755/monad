@@ -144,7 +144,7 @@ TEST(ParallelCommitSystemTest, DisjointSlotsSameContractHaveZeroEdges)
     EXPECT_EQ(pcs.fee_sync_txs(), 0u);
     for (uint32_t i = 0; i < 4; ++i) {
         EXPECT_TRUE(pcs.is_ready(i));
-        pcs.ready_future(i).wait();
+        pcs.wait_for_commit_ready(i);
     }
 }
 
@@ -178,13 +178,61 @@ TEST(ParallelCommitSystemTest, RawWarWawAndExecGate)
     EXPECT_FALSE(pcs.is_ready(4));
     EXPECT_TRUE(pcs.is_exec_ready(2));
     EXPECT_TRUE(pcs.is_exec_ready(3));
+    // WAR is NOT a retry hazard: once tx1 committed, tx4 (WAW on shared) is
+    // ALREADY exec-ready even before readers tx2/tx3 commit!
+    EXPECT_TRUE(pcs.is_exec_ready(4));
 
     pcs.on_tx_committed(2);
     EXPECT_FALSE(pcs.is_ready(4));
 
     pcs.on_tx_committed(3);
     EXPECT_TRUE(pcs.is_ready(4));
-    pcs.ready_future(4).wait();
+    pcs.wait_for_commit_ready(4);
+}
+
+TEST(ParallelCommitSystemTest, WethStyleMetaVsBalanceDecoupling)
+{
+    constexpr Address weth = make_addr(0xc02aaa);
+    std::vector<TxFootprint> fps(4);
+    for (auto &fp : fps) {
+        fp.infinite = false;
+    }
+    // tx0: WETH.deposit() -> reads META(weth), writes BAL_RELAXED(weth) + slot0
+    fps[0].reads = {hash_account_key(weth)};
+    fps[0].writes = {
+        hash_account_key(make_addr(1)),
+        hash_acct_bal_relaxed_key(weth),
+        hash_slot_key(weth, make_slot(10))};
+    // tx1: WETH.transferFrom() -> reads META(weth) ONLY, writes slot1
+    fps[1].reads = {hash_account_key(weth)};
+    fps[1].writes = {
+        hash_account_key(make_addr(2)), hash_slot_key(weth, make_slot(20))};
+    // tx2: WETH.withdraw() -> reads META(weth), writes BAL_RELAXED(weth) + slot2
+    fps[2].reads = {hash_account_key(weth)};
+    fps[2].writes = {
+        hash_account_key(make_addr(3)),
+        hash_acct_bal_relaxed_key(weth),
+        hash_slot_key(weth, make_slot(30))};
+    // tx3: BALANCE(weth) reader -> reads META(weth) + BAL_EXACT(weth)
+    fps[3].reads = {hash_account_key(weth), hash_acct_bal_exact_key(weth)};
+    fps[3].writes = {hash_account_key(make_addr(4))};
+
+    ParallelCommitSystem pcs{4, fps, Address{}, /*enable_exec_gate=*/true};
+    // tx0 and tx1 are BOTH immediately unblocked at commit!
+    EXPECT_TRUE(pcs.is_ready(0));
+    EXPECT_TRUE(pcs.is_ready(1));
+    // tx2 serializes commit behind tx0 (WAW on BAL), NOT behind tx1!
+    EXPECT_FALSE(pcs.is_ready(2));
+    // AND under --exec-gate, tx0, tx1, AND tx2 are ALL exec-ready at t=0
+    // (relaxed balance updates don't block execution!), while tx3 (exact
+    // BALANCE reader) waits for tx2!
+    EXPECT_TRUE(pcs.is_exec_ready(0));
+    EXPECT_TRUE(pcs.is_exec_ready(1));
+    EXPECT_TRUE(pcs.is_exec_ready(2));
+    EXPECT_FALSE(pcs.is_exec_ready(3));
+
+    pcs.on_tx_committed(0);
+    EXPECT_TRUE(pcs.is_ready(2)); // unblocked without waiting for tx1!
 }
 
 TEST(ParallelCommitSystemTest, LargeBlockAndFeeBarriers)
@@ -198,7 +246,7 @@ TEST(ParallelCommitSystemTest, LargeBlockAndFeeBarriers)
         fps[i].writes = {hash_account_key(make_addr(0x10000 + i))};
     }
     // Relaxed MEV bribe at tx 600 after sync_fee barrier at tx 500: must depend on 500!
-    fps[600].writes.push_back(hash_account_key(fee_sink));
+    fps[600].writes.push_back(hash_acct_bal_relaxed_key(fee_sink));
 
     ParallelCommitSystem pcs{N, fps, fee_sink};
     EXPECT_EQ(pcs.fee_sync_txs(), 2u);
@@ -227,9 +275,7 @@ TEST(ParallelCommitSystemTest, FootprintSerializationRoundTrip)
                 .infinite = false,
                 .touches_fee_recipient = true,
                 .reads = {hash_account_key(make_addr(1)), hash_slot_key(make_addr(2), make_slot(7))},
-                .writes = {hash_account_key(make_addr(3))},
-                .exec_reads = {hash_slot_key(make_addr(2), make_slot(7))},
-                .exec_writes = {hash_acct_nonce_key(make_addr(3))}});
+                .writes = {hash_account_key(make_addr(3))}});
         writer.record_tx(1, TxFootprint{.infinite = true});
         writer.finish_block();
         writer.flush_header();
@@ -417,8 +463,10 @@ TYPED_TEST(TraitsTest, DifferentialParallelCommitBlockExecution)
             tx.to = counter_addr;
         }
         else if (i % 4 == 3) {
-            // Disjoint storage-slot writes on the SAME contract (SLOT_MAP)
+            // Disjoint storage-slot writes on the SAME contract (SLOT_MAP),
+            // with alternating WETH-style ETH deposits (i % 8 == 3)!
             tx.to = slot_map_addr;
+            tx.value = (i % 8 == 3) ? (500u + i) : 0u;
             bytes32_t const s = make_slot(0x900 + i);
             tx.data = byte_string{s.bytes, s.bytes + 32};
         }
