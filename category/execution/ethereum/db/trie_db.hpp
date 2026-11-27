@@ -82,6 +82,15 @@ public:
     virtual storage_page_t read_storage_page(
         Address const &, Incarnation, bytes32_t const &page_key) override;
     virtual vm::SharedIntercode read_code(bytes32_t const &) override;
+    virtual vm::SharedIntercode
+    try_read_code_cached(bytes32_t const &) override;
+    virtual bool try_read_account_cached(
+        Address const &, std::optional<Account> &) override;
+    virtual bool try_read_storage_cached(
+        Address const &, Incarnation, bytes32_t const &key,
+        bytes32_t &out) override;
+    void traverse_all_code(
+        std::function<void(bytes32_t const &, byte_string_view)> const &fn);
     virtual void set_block_and_prefix(
         uint64_t block_number,
         bytes32_t const &block_id = bytes32_t{}) override;

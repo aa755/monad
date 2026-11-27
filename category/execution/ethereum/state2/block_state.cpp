@@ -152,6 +152,64 @@ vm::SharedVarcode BlockState::read_code(bytes32_t const &code_hash)
     }
 }
 
+bool BlockState::try_read_account_cached(
+    Address const &address, std::optional<Account> &out) const
+{
+    if (state_) {
+        StateDeltas::const_accessor it{};
+        if (state_->find(it, address)) {
+            out = it->second.account.second;
+            return true;
+        }
+    }
+    return db_.try_read_account_cached(address, out);
+}
+
+bool BlockState::try_read_storage_cached(
+    Address const &address, Incarnation const incarnation, bytes32_t const &key,
+    bytes32_t &out) const
+{
+    if (state_) {
+        StateDeltas::const_accessor it{};
+        if (state_->find(it, address)) {
+            auto const &account = it->second.account.second;
+            if (!account || incarnation != account->incarnation) {
+                out = {};
+                return true;
+            }
+            StorageDeltas::const_accessor it2{};
+            if (it->second.storage.find(it2, key)) {
+                out = it2->second.second;
+                return true;
+            }
+            auto const &orig_account = it->second.account.first;
+            if (!orig_account || incarnation != orig_account->incarnation) {
+                out = {};
+                return true;
+            }
+        }
+    }
+    return db_.try_read_storage_cached(address, incarnation, key, out);
+}
+
+vm::SharedIntercode
+BlockState::try_find_intercode_cached(bytes32_t const &code_hash) const
+{
+    if (code_hash == NULL_HASH) {
+        return vm::make_shared_intercode({});
+    }
+    if (auto vcode = vm_.find_varcode(code_hash)) {
+        return (*vcode)->intercode();
+    }
+    {
+        Code::const_accessor it{};
+        if (code_.find(it, code_hash)) {
+            return it->second;
+        }
+    }
+    return db_.try_read_code_cached(code_hash);
+}
+
 bool BlockState::can_merge(State &state) const
 {
     MONAD_ASSERT(state_);

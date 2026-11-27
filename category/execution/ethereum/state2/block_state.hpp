@@ -94,6 +94,16 @@ public:
 
     vm::SharedVarcode read_code(bytes32_t const &);
 
+    bool try_read_account_cached(
+        Address const &, std::optional<Account> &) const;
+
+    bool try_read_storage_cached(
+        Address const &, Incarnation, bytes32_t const &key,
+        bytes32_t &out) const;
+
+    vm::SharedIntercode
+    try_find_intercode_cached(bytes32_t const &code_hash) const;
+
     bool can_merge(State &) const;
 
     void merge(State const &);

@@ -51,6 +51,23 @@ struct Db
 
     virtual vm::SharedIntercode read_code(bytes32_t const &) = 0;
 
+    virtual vm::SharedIntercode try_read_code_cached(bytes32_t const &)
+    {
+        return nullptr;
+    }
+
+    virtual bool
+    try_read_account_cached(Address const &, std::optional<Account> &)
+    {
+        return false;
+    }
+
+    virtual bool try_read_storage_cached(
+        Address const &, Incarnation, bytes32_t const &, bytes32_t &)
+    {
+        return false;
+    }
+
     virtual BlockHeader read_eth_header() = 0;
     virtual bytes32_t state_root() = 0;
     virtual bytes32_t receipts_root() = 0;

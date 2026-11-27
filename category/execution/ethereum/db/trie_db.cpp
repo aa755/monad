@@ -208,6 +208,112 @@ vm::SharedIntercode TrieDb::read_code(bytes32_t const &code_hash)
     return vm::make_shared_intercode(res.value().node->value());
 }
 
+vm::SharedIntercode TrieDb::try_read_code_cached(bytes32_t const &code_hash)
+{
+    if (!db_.is_on_disk()) {
+        return read_code(code_hash);
+    }
+    return nullptr;
+}
+
+bool TrieDb::try_read_account_cached(
+    Address const &addr, std::optional<Account> &out)
+{
+    if (cache_) {
+        return cache_->try_read_account(addr, out) == CacheReadStatus::Hit;
+    }
+    if (!db_.is_on_disk()) {
+        out = read_account(addr);
+        return true;
+    }
+    return false;
+}
+
+bool TrieDb::try_read_storage_cached(
+    Address const &addr, Incarnation const incarnation, bytes32_t const &key,
+    bytes32_t &out)
+{
+    if (cache_) {
+        bytes32_t const lookup_key = storage_lookup_key(key);
+        uint8_t const lookup_offset =
+            page_encoded_ ? compute_slot_offset(key) : 0;
+        return cache_->try_read_storage(
+                   addr, incarnation, lookup_key, lookup_offset, out) ==
+               CacheReadStatus::Hit;
+    }
+    if (!db_.is_on_disk()) {
+        out = read_storage(addr, incarnation, key);
+        return true;
+    }
+    return false;
+}
+
+void TrieDb::traverse_all_code(
+    std::function<void(bytes32_t const &, byte_string_view)> const &fn)
+{
+    struct CodeTraverse final : public TraverseMachine
+    {
+        std::function<void(bytes32_t const &, byte_string_view)> const &cb;
+        Nibbles path{};
+
+        explicit CodeTraverse(
+            std::function<void(bytes32_t const &, byte_string_view)> const &f)
+            : cb{f}
+        {
+        }
+
+        virtual bool down(unsigned char const branch, Node const &node) override
+        {
+            if (branch == INVALID_BRANCH) {
+                return true;
+            }
+            path = concat(NibblesView{path}, branch, node.path_nibble_view());
+            if (path.nibble_size() == KECCAK256_SIZE * 2 && node.has_value()) {
+                Nibbles const compact =
+                    path.begin_nibble() ? path.substr(0) : path;
+                MONAD_ASSERT(compact.data_size() == sizeof(bytes32_t));
+                bytes32_t const ch = to_bytes(
+                    byte_string_view{compact.data(), compact.data_size()});
+                cb(ch, node.value());
+            }
+            return true;
+        }
+
+        virtual void up(unsigned char const branch, Node const &node) override
+        {
+            if (branch == INVALID_BRANCH) {
+                path = {};
+                return;
+            }
+            auto const pv = NibblesView{path};
+            int const rem =
+                pv.nibble_size() - 1 - node.path_nibble_view().nibble_size();
+            MONAD_ASSERT(rem >= 0);
+            path = pv.substr(0, static_cast<unsigned>(rem));
+        }
+
+        virtual std::unique_ptr<TraverseMachine> clone() const override
+        {
+            return std::make_unique<CodeTraverse>(*this);
+        }
+    };
+
+    auto res_cursor =
+        db_.find(curr_root_, concat(prefix_, CODE_NIBBLE), block_number_);
+    if (!res_cursor.has_value() || !res_cursor.value().is_valid()) {
+        return;
+    }
+    CodeTraverse machine{fn};
+    if (db_.is_on_disk() && !db_.is_read_only()) {
+        MONAD_ASSERT(
+            db_.traverse_blocking(res_cursor.value(), machine, block_number_));
+    }
+    else {
+        MONAD_ASSERT(
+            db_.traverse(res_cursor.value(), machine, block_number_, 4096));
+    }
+}
+
 void TrieDb::commit(
     bytes32_t const &block_id, CommitBuilder &builder,
     BlockHeader const &header, StateDeltas const & /*state_deltas*/,

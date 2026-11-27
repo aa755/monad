@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <category/execution/ethereum/parallel_commit_system.hpp>
+#include <category/execution/ethereum/static_footprint_analyzer.hpp>
 
 #include <category/core/assert.h>
 #include <category/core/likely.h>
@@ -991,7 +992,7 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
     uint64_t const blks = blocks_executed.load(std::memory_order_relaxed);
     uint64_t const txs = txs_executed.load(std::memory_order_relaxed);
     if (blks == 0) {
-        return "";
+        return static_stats != nullptr ? static_stats->format() : std::string{};
     }
     uint64_t const unblocked =
         txs_immediately_unblocked.load(std::memory_order_relaxed);
@@ -1014,7 +1015,7 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
     return std::format(
         ", par_commit={{blks={}, txs={}, imm_unblocked={} ({:.2f}%), "
         "exec_imm={} ({:.2f}%), edges={}, exec_edges={}, "
-        "fee_sync={}, dag_build={}us}}",
+        "fee_sync={}, dag_build={}us}}{}",
         blks,
         txs,
         unblocked,
@@ -1024,7 +1025,8 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
         edges,
         exec_edges,
         fee_sync,
-        build_us);
+        build_us,
+        static_stats != nullptr ? static_stats->format() : std::string{});
 }
 
 ParallelCommitRuntimeConfig &parallel_commit_runtime_config() noexcept
@@ -1036,7 +1038,9 @@ ParallelCommitRuntimeConfig &parallel_commit_runtime_config() noexcept
 ScopedParallelCommitConfig::ScopedParallelCommitConfig(
     bool const enabled, IdealFootprintReader const *const reader,
     IdealFootprintWriter *const writer, CustomFootprintProvider provider,
-    bool const exec_gate)
+    bool const exec_gate, StaticSummaryStore const *const static_summaries,
+    IdealFootprintReader const *const verify_ideal_reader,
+    StaticFootprintStats *const static_stats)
 {
     auto &cfg = parallel_commit_runtime_config();
     prev_enabled_ = cfg.enabled;
@@ -1044,12 +1048,18 @@ ScopedParallelCommitConfig::ScopedParallelCommitConfig(
     prev_reader_ = cfg.footprint_reader;
     prev_writer_ = cfg.footprint_writer;
     prev_provider_ = std::move(cfg.custom_provider);
+    prev_static_summaries_ = cfg.static_summaries;
+    prev_verify_ideal_reader_ = cfg.verify_ideal_reader;
+    prev_static_stats_ = cfg.static_stats;
 
     cfg.enabled = enabled;
     cfg.exec_gate = exec_gate;
     cfg.footprint_reader = reader;
     cfg.footprint_writer = writer;
     cfg.custom_provider = std::move(provider);
+    cfg.static_summaries = static_summaries;
+    cfg.verify_ideal_reader = verify_ideal_reader;
+    cfg.static_stats = static_stats;
 }
 
 ScopedParallelCommitConfig::~ScopedParallelCommitConfig()
@@ -1060,6 +1070,9 @@ ScopedParallelCommitConfig::~ScopedParallelCommitConfig()
     cfg.footprint_reader = prev_reader_;
     cfg.footprint_writer = prev_writer_;
     cfg.custom_provider = std::move(prev_provider_);
+    cfg.static_summaries = prev_static_summaries_;
+    cfg.verify_ideal_reader = prev_verify_ideal_reader_;
+    cfg.static_stats = prev_static_stats_;
 }
 
 MONAD_NAMESPACE_END

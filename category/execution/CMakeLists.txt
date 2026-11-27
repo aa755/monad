@@ -149,6 +149,8 @@ add_library(
   "ethereum/execute_transaction.hpp"
   "ethereum/parallel_commit_system.cpp"
   "ethereum/parallel_commit_system.hpp"
+  "ethereum/static_footprint_analyzer.cpp"
+  "ethereum/static_footprint_analyzer.hpp"
   "ethereum/fmt/event_trace_fmt.hpp"
   "ethereum/native_transfer_log.cpp"
   "ethereum/native_transfer_log.hpp"

@@ -39,6 +39,8 @@ MONAD_NAMESPACE_BEGIN
 struct BlockHeader;
 struct Transaction;
 class State;
+class StaticSummaryStore;
+struct StaticFootprintStats;
 
 inline constexpr uint64_t FP_KEY_TAG_SLOT = 0ULL << 62;
 inline constexpr uint64_t FP_KEY_TAG_ACCT = 1ULL << 62;
@@ -354,6 +356,9 @@ struct ParallelCommitRuntimeConfig
     IdealFootprintReader const *footprint_reader{nullptr};
     IdealFootprintWriter *footprint_writer{nullptr};
     CustomFootprintProvider custom_provider{};
+    StaticSummaryStore const *static_summaries{nullptr};
+    IdealFootprintReader const *verify_ideal_reader{nullptr};
+    StaticFootprintStats *static_stats{nullptr};
 
     std::atomic<uint64_t> blocks_executed{0};
     std::atomic<uint64_t> txs_executed{0};
@@ -388,12 +393,18 @@ class ScopedParallelCommitConfig final
     IdealFootprintReader const *prev_reader_;
     IdealFootprintWriter *prev_writer_;
     CustomFootprintProvider prev_provider_;
+    StaticSummaryStore const *prev_static_summaries_;
+    IdealFootprintReader const *prev_verify_ideal_reader_;
+    StaticFootprintStats *prev_static_stats_;
 
 public:
     ScopedParallelCommitConfig(
         bool enabled, IdealFootprintReader const *reader = nullptr,
         IdealFootprintWriter *writer = nullptr,
-        CustomFootprintProvider provider = {}, bool exec_gate = false);
+        CustomFootprintProvider provider = {}, bool exec_gate = false,
+        StaticSummaryStore const *static_summaries = nullptr,
+        IdealFootprintReader const *verify_ideal_reader = nullptr,
+        StaticFootprintStats *static_stats = nullptr);
     ~ScopedParallelCommitConfig();
 
     ScopedParallelCommitConfig(ScopedParallelCommitConfig const &) = delete;

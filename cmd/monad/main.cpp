@@ -42,6 +42,7 @@
 #include <category/execution/ethereum/parallel_commit_system.hpp>
 #include <category/execution/ethereum/precompiles.hpp>
 #include <category/execution/ethereum/state2/block_state.hpp>
+#include <category/execution/ethereum/static_footprint_analyzer.hpp>
 #include <category/execution/ethereum/trace/call_tracer.hpp>
 #include <category/execution/ethereum/trace/event_trace.hpp>
 #include <category/execution/monad/chain/chain_factory.hpp>
@@ -163,6 +164,10 @@ try {
     bool exec_gate = false;
     fs::path ideal_footprints_path;
     fs::path record_footprints_path;
+    fs::path build_static_summaries_path;
+    fs::path code_snapshot_path;
+    fs::path static_summaries_path;
+    fs::path verify_static_footprints_path;
     auto log_level = quill::LogLevel::Info;
 
     std::unordered_map<std::string, monad_chain_config> const CHAIN_CONFIG_MAP =
@@ -243,6 +248,23 @@ try {
         "--record-footprints,--record_footprints",
         record_footprints_path,
         "record exact sequential (R_i, W_i) transaction footprints to file");
+    cli.add_option(
+        "--build-static-summaries,--build_static_summaries",
+        build_static_summaries_path,
+        "offline mode: analyze contracts from --code-snapshot and/or --db and "
+        "write static summary file, then exit");
+    cli.add_option(
+        "--code-snapshot,--code_snapshot",
+        code_snapshot_path,
+        "path to binary snapshot `code` file for --build-static-summaries");
+    cli.add_option(
+        "--static-summaries,--static_summaries",
+        static_summaries_path,
+        "path to precomputed static contract summaries file");
+    cli.add_option(
+        "--verify-static-footprints,--verify_static_footprints",
+        verify_static_footprints_path,
+        "verify static footprints against ideal footprints file");
     auto *const group =
         cli.add_option_group("load", "methods to initialize the db");
     group
@@ -443,6 +465,15 @@ try {
 
     uint64_t const start_block_num = init_block_num + 1;
 
+    if (!build_static_summaries_path.empty()) {
+        (void)build_static_summary_file(
+            build_static_summaries_path,
+            code_snapshot_path,
+            db_in_memory ? nullptr : &triedb,
+            nthreads);
+        return EXIT_SUCCESS;
+    }
+
     LOG_INFO(
         "Running with block_db = {}, start block number = {}, "
         "number blocks = {}",
@@ -478,13 +509,39 @@ try {
             std::make_unique<IdealFootprintWriter>(record_footprints_path);
     }
 
+    std::unique_ptr<StaticSummaryStore> static_summary_store;
+    if (!static_summaries_path.empty()) {
+        LOG_INFO(
+            "Loading static contract summaries from {}...",
+            static_summaries_path);
+        static_summary_store =
+            std::make_unique<StaticSummaryStore>(static_summaries_path);
+        LOG_INFO(
+            "Loaded {} static contract summaries",
+            static_summary_store->size());
+    }
+
+    std::unique_ptr<IdealFootprintReader> verify_footprint_reader;
+    if (!verify_static_footprints_path.empty()) {
+        LOG_INFO(
+            "Loading ground-truth ideal footprints for soundness check from "
+            "{}...",
+            verify_static_footprints_path);
+        verify_footprint_reader =
+            std::make_unique<IdealFootprintReader>(verify_static_footprints_path);
+    }
+
+    StaticFootprintStats static_fp_stats{};
     parallel_commit_runtime_config().reset_stats();
     ScopedParallelCommitConfig const par_commit_scope{
         parallel_commit,
         footprint_reader.get(),
         footprint_writer.get(),
         {},
-        exec_gate};
+        exec_gate,
+        static_summary_store.get(),
+        verify_footprint_reader.get(),
+        static_summary_store != nullptr ? &static_fp_stats : nullptr};
 
     auto const start_time = std::chrono::steady_clock::now();
 

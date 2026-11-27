@@ -20,6 +20,7 @@
 #include <category/core/fiber/priority_pool.hpp>
 #include <category/core/int.hpp>
 #include <category/core/keccak.hpp>
+#include <category/core/monad_exception.hpp>
 #include <category/execution/ethereum/block_hash_buffer.hpp>
 #include <category/execution/ethereum/chain/chain.hpp>
 #include <category/execution/ethereum/chain/ethereum_mainnet.hpp>
@@ -35,8 +36,10 @@
 #include <category/execution/ethereum/execute_block.hpp>
 #include <category/execution/ethereum/metrics/block_metrics.hpp>
 #include <category/execution/ethereum/parallel_commit_system.hpp>
+#include <category/execution/ethereum/precompiles.hpp>
 #include <category/execution/ethereum/state2/block_state.hpp>
 #include <category/execution/ethereum/state2/state_deltas.hpp>
+#include <category/execution/ethereum/static_footprint_analyzer.hpp>
 #include <category/execution/ethereum/trace/call_frame.hpp>
 #include <category/execution/ethereum/trace/call_tracer.hpp>
 #include <category/execution/ethereum/trace/state_tracer.hpp>
@@ -867,4 +870,719 @@ TYPED_TEST(TraitsTest, EmptyDeadBeneficiaryZeroRewardDifferential)
     }
 
     EXPECT_EQ(tdb_par.state_root(), tdb_seq.state_root());
+
+    // Regression for mainnet block 18,012,644: initially-dead beneficiary
+    // receives non-zero priority fee in tx 0..1, then tx 2 sends ETH directly
+    // to beneficiary (must NOT pay +25,000 GAS_NEW_ACCOUNT in parallel mode!).
+    for (size_t i = 0; i < NUM_TXS; ++i) {
+        block.transactions[i].max_fee_per_gas = BASE_FEE + 1'000'000'000ULL;
+        block.transactions[i].max_priority_fee_per_gas = 1'000'000'000ULL;
+    }
+    block.transactions[2].to = beneficiary;
+    block.transactions[2].value = 500;
+
+    mpt::Db raw_seq2{std::make_unique<InMemoryMachine>()};
+    TrieDb tdb_seq2{raw_seq2};
+    init_db(tdb_seq2);
+    exec(tdb_seq2);
+
+    mpt::Db raw_par2{std::make_unique<InMemoryMachine>()};
+    TrieDb tdb_par2{raw_par2};
+    init_db(tdb_par2);
+    {
+        // Even if a pre-recorded footprint had touches_fee_recipient=false with
+        // only reads={META(beneficiary)}, writes={BAL_RELAXED(beneficiary)},
+        // ParallelCommitSystem upgrades it because beneficiary started dead!
+        auto const provider2 = [&](BlockHeader const &,
+                                   std::span<Transaction const> const txs,
+                                   std::span<Address const> const sdrs,
+                                   std::span<std::vector<
+                                       std::optional<Address>> const>) {
+            std::vector<TxFootprint> fps(txs.size());
+            for (size_t i = 0; i < txs.size(); ++i) {
+                fps[i].infinite = false;
+                fps[i].touches_fee_recipient = false;
+                fps[i].reads = {hash_account_key(*txs[i].to)};
+                fps[i].writes = {
+                    hash_account_key(sdrs[i]),
+                    hash_acct_bal_relaxed_key(*txs[i].to)};
+            }
+            return fps;
+        };
+        ScopedParallelCommitConfig const guard{
+            /*enabled=*/true, nullptr, nullptr, provider2};
+        exec(tdb_par2);
+    }
+    EXPECT_EQ(tdb_par2.state_root(), tdb_seq2.state_root());
+    EXPECT_EQ(tdb_par2.receipts_root(), tdb_seq2.receipts_root());
+}
+
+namespace
+{
+    // Minimal Solidity-0.8-style ERC-20 bytecode with 2 selectors:
+    // - 0xa9059cbb: transfer(address to, uint256 amount)
+    //     from_slot = keccak256(abi.encode(CALLER, 2))
+    //     to_slot   = keccak256(abi.encode(CALLDATALOAD(4) & ((1<<160)-1), 2))
+    //     SSTORE(from_slot, SLOAD(from_slot) - CALLDATALOAD(36))
+    //     SSTORE(to_slot,   SLOAD(to_slot)   + CALLDATALOAD(36))
+    // - 0x70a08231: balanceOf(address acct) -> SLOAD(keccak256(acct, 2))
+    byte_string build_erc20_impl_bytecode()
+    {
+        byte_string c{};
+        auto const push1 = [&](uint8_t v) {
+            c.push_back(0x60);
+            c.push_back(v);
+        };
+        auto const push4 = [&](uint32_t v) {
+            c.push_back(0x63);
+            c.push_back(static_cast<uint8_t>((v >> 24) & 0xff));
+            c.push_back(static_cast<uint8_t>((v >> 16) & 0xff));
+            c.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+            c.push_back(static_cast<uint8_t>(v & 0xff));
+        };
+        auto const op = [&](uint8_t b) { c.push_back(b); };
+
+        // selector = CALLDATALOAD(0) >> 224
+        push1(0x00);
+        op(0x35); // CALLDATALOAD
+        push1(0xe0);
+        op(0x1c); // SHR
+
+        // DUP1; PUSH4 0xa9059cbb; EQ; PUSH1 transfer_dest; JUMPI
+        op(0x80);
+        push4(0xa9059cbbu);
+        op(0x14);
+        size_t const patch_transfer = c.size() + 1;
+        push1(0x00);
+        op(0x57);
+
+        // PUSH4 0x70a08231; EQ; PUSH1 bal_dest; JUMPI; STOP
+        push4(0x70a08231u);
+        op(0x14);
+        size_t const patch_bal = c.size() + 1;
+        push1(0x00);
+        op(0x57);
+        op(0x00); // STOP
+
+        // transfer_dest: JUMPDEST
+        c[patch_transfer] = static_cast<uint8_t>(c.size());
+        op(0x5b);
+        // mem[0] = CALLER; mem[32] = 2; from_slot = SHA3(0, 64)
+        op(0x33); // CALLER
+        push1(0x00);
+        op(0x52); // MSTORE(0, CALLER)
+        push1(0x02);
+        push1(0x20);
+        op(0x52); // MSTORE(32, 2)
+        push1(0x40);
+        push1(0x00);
+        op(0x20); // SHA3(0, 64) -> [from_slot]
+        // SSTORE(from_slot, SLOAD(from_slot) - CALLDATALOAD(36))
+        push1(0x24);
+        op(0x35); // [from_slot, amt]
+        op(0x81); // [from_slot, amt, from_slot]
+        op(0x54); // [from_slot, amt, bal_from]
+        op(0x03); // SUB: bal_from - amt (top=bal_from, second=amt -> a - b)
+        op(0x90); // [new_bal, from_slot]
+        op(0x55); // SSTORE(from_slot, new_bal)
+
+        // to = (CALLDATALOAD(4) << 96) >> 96
+        push1(0x04);
+        op(0x35);
+        push1(0x60);
+        op(0x1b); // SHL 96
+        push1(0x60);
+        op(0x1c); // SHR 96
+        push1(0x00);
+        op(0x52); // MSTORE(0, to)
+        push1(0x40);
+        push1(0x00);
+        op(0x20); // SHA3(0, 64) -> [to_slot]
+        op(0x80); // [to_slot, to_slot]
+        op(0x54); // [to_slot, bal_to]
+        push1(0x24);
+        op(0x35); // [to_slot, bal_to, amt]
+        op(0x01); // ADD -> [to_slot, new_bal_to]
+        op(0x90); // [new_bal_to, to_slot]
+        op(0x55); // SSTORE(to_slot, new_bal_to)
+        push1(0x01);
+        push1(0x00);
+        op(0x52);
+        push1(0x20);
+        push1(0x00);
+        op(0xf3); // RETURN(0, 32)
+
+        // bal_dest: JUMPDEST
+        c[patch_bal] = static_cast<uint8_t>(c.size());
+        op(0x5b);
+        push1(0x04);
+        op(0x35);
+        push1(0x00);
+        op(0x52);
+        push1(0x02);
+        push1(0x20);
+        op(0x52);
+        push1(0x40);
+        push1(0x00);
+        op(0x20);
+        op(0x54); // SLOAD
+        push1(0x00);
+        op(0x52);
+        push1(0x20);
+        push1(0x00);
+        op(0xf3);
+        return c;
+    }
+
+    // EIP-1967-style Proxy with admin upgradeTo(address) (0x3659cfe6) +
+    // fallback CALLDATACOPY(0, 0, CALLDATASIZE) -> DELEGATECALL(SLOAD(0x99), ...)
+    byte_string build_proxy_bytecode()
+    {
+        byte_string c{};
+        auto const push1 = [&](uint8_t v) {
+            c.push_back(0x60);
+            c.push_back(v);
+        };
+        auto const push4 = [&](uint32_t v) {
+            c.push_back(0x63);
+            c.push_back(static_cast<uint8_t>((v >> 24) & 0xff));
+            c.push_back(static_cast<uint8_t>((v >> 16) & 0xff));
+            c.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+            c.push_back(static_cast<uint8_t>(v & 0xff));
+        };
+        auto const op = [&](uint8_t b) { c.push_back(b); };
+
+        // if (CALLDATASIZE >= 4 && (CALLDATALOAD(0) >> 224) == 0x3659cfe6) jump upgrade
+        push1(0x04);
+        op(0x36); // CALLDATASIZE
+        op(0x10); // LT(CALLDATASIZE, 4)
+        size_t const patch_fb1 = c.size() + 1;
+        push1(0x00);
+        op(0x57);
+
+        push1(0x00);
+        op(0x35);
+        push1(0xe0);
+        op(0x1c);
+        push4(0x3659cfe6u);
+        op(0x14);
+        size_t const patch_upg = c.size() + 1;
+        push1(0x00);
+        op(0x57);
+
+        // fallback: JUMPDEST
+        c[patch_fb1] = static_cast<uint8_t>(c.size());
+        op(0x5b);
+        op(0x36); // size = CALLDATASIZE
+        push1(0x00); // src = 0
+        push1(0x00); // dst = 0
+        op(0x37); // CALLDATACOPY(0, 0, CALLDATASIZE)
+        push1(0x00); // ret_len = 0
+        push1(0x00); // ret_off = 0
+        op(0x36); // in_len = CALLDATASIZE
+        push1(0x00); // in_off = 0
+        push1(0x99); // impl_slot = 0x99
+        op(0x54); // SLOAD(0x99)
+        op(0x5a); // GAS
+        op(0xf4); // DELEGATECALL
+        op(0x50); // POP
+        op(0x00); // STOP
+
+        // upgrade: JUMPDEST -> SSTORE(0x99, CALLDATALOAD(4)); STOP
+        c[patch_upg] = static_cast<uint8_t>(c.size());
+        op(0x5b);
+        push1(0x04);
+        op(0x35);
+        push1(0x99);
+        op(0x55); // SSTORE(0x99, new_impl)
+        op(0x00);
+        return c;
+    }
+
+    byte_string encode_erc20_transfer(Address const &to, uint64_t const amount)
+    {
+        byte_string d(68, 0);
+        d[0] = 0xa9;
+        d[1] = 0x05;
+        d[2] = 0x9c;
+        d[3] = 0xbb;
+        std::memcpy(d.data() + 4 + 12, to.bytes, 20);
+        auto const amt_be = store_be_as<bytes32_t>(uint256_t{amount});
+        std::memcpy(d.data() + 36, amt_be.bytes, 32);
+        return d;
+    }
+} // namespace
+
+TEST(ParallelCommitSystemTest, StaticAnalyzerErc20ProxyAndFileRoundTrip)
+{
+    auto const impl_code = build_erc20_impl_bytecode();
+    auto const impl_hash = to_bytes(keccak256(impl_code));
+    auto const impl_icode = vm::make_shared_intercode(impl_code);
+
+    auto const proxy_code = build_proxy_bytecode();
+    auto const proxy_hash = to_bytes(keccak256(proxy_code));
+    auto const proxy_icode = vm::make_shared_intercode(proxy_code);
+
+    // Build & serialize StaticSummaryStore, then reload from disk:
+    auto const sum_path =
+        std::filesystem::temp_directory_path() /
+        ("monad_static_sum_" + std::to_string(::getpid()) + ".bin");
+    {
+        StaticSummaryStore writer_store{};
+        writer_store.insert_preloaded(
+            analyze_contract_bytecode(impl_hash, impl_code));
+        writer_store.insert_preloaded(
+            analyze_contract_bytecode(proxy_hash, proxy_code));
+        writer_store.save_to_file(sum_path);
+    }
+    StaticSummaryStore store{sum_path};
+    std::filesystem::remove(sum_path);
+    ASSERT_EQ(store.size(), 2u);
+
+    constexpr Address proxy_addr = make_addr(0xa0b86991);
+    constexpr Address impl_addr = make_addr(0x11112222);
+    constexpr Address user_a = make_addr(0x101);
+    constexpr Address user_b = make_addr(0x102);
+    constexpr Address user_c = make_addr(0x103);
+    constexpr Address user_d = make_addr(0x104);
+    constexpr Address fee_sink = make_addr(0xfee);
+
+    mpt::Db raw_db{std::make_unique<InMemoryMachine>()};
+    TrieDb tdb{raw_db};
+    {
+        bytes32_t const impl_slot = store_be_as<bytes32_t>(uint256_t{0x99});
+        bytes32_t const impl_val =
+            store_be_as<bytes32_t>(vm::runtime::uint256_from_address(impl_addr));
+        StateDeltas deltas{
+            {proxy_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{
+                          .balance = 0,
+                          .code_hash = proxy_hash,
+                          .nonce = 1}},
+                 .storage = {{impl_slot, {bytes32_t{}, impl_val}}}}},
+            {impl_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{
+                          .balance = 0, .code_hash = impl_hash, .nonce = 1}}}},
+            {user_a,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 10_ether, .nonce = 5}}}},
+            {user_c,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 10_ether, .nonce = 7}}}}};
+        commit_sequential(
+            tdb,
+            std::move(deltas),
+            Code{{impl_hash, impl_icode}, {proxy_hash, proxy_icode}},
+            BlockHeader{.number = 0});
+    }
+
+    vm::VM vm;
+    BlockState bs{tdb, vm};
+    BlockHeader hdr{.number = 1, .gas_limit = 30'000'000, .beneficiary = fee_sink};
+    BlockStaticEnv env{
+        .chain_id = 1,
+        .is_monad_chain = false,
+        .eip_3651_active = true,
+        .eip_7702_active = false,
+        .eip_2935_active = false,
+        .is_pure_precompile =
+            &::monad::is_eth_precompile<EvmTraits<MONAD_ETH_SHANGHAI>>,
+        .fee_recipient = fee_sink};
+
+    // 4 txs:
+    // tx0: user_a -> proxy.transfer(user_b, 100)
+    // tx1: user_c -> proxy.transfer(user_d, 200)  [100% disjoint slots -> 0 edges with tx0!]
+    // tx2: user_a -> proxy.upgradeTo(impl_addr)   [writes slot 0x99!]
+    // tx3: user_c -> proxy.transfer(user_d, 50)   [slot 0x99 now dirty -> conservatively INF!]
+    std::vector<Transaction> txs(4);
+    std::vector<Address> senders = {user_a, user_c, user_a, user_c};
+    std::vector<std::vector<std::optional<Address>>> auths(4);
+
+    txs[0] = Transaction{.gas_limit = 100'000, .to = proxy_addr, .data = encode_erc20_transfer(user_b, 100)};
+    txs[1] = Transaction{.gas_limit = 100'000, .to = proxy_addr, .data = encode_erc20_transfer(user_d, 200)};
+    byte_string upg_data(36, 0);
+    upg_data[0] = 0x36;
+    upg_data[1] = 0x59;
+    upg_data[2] = 0xcf;
+    upg_data[3] = 0xe6;
+    std::memcpy(upg_data.data() + 4 + 12, impl_addr.bytes, 20);
+    txs[2] = Transaction{.gas_limit = 100'000, .to = proxy_addr, .data = upg_data};
+    txs[3] = Transaction{.gas_limit = 100'000, .to = proxy_addr, .data = encode_erc20_transfer(user_d, 50)};
+
+    std::vector<TxFootprint> fps;
+    StaticFootprintStats stats{};
+    instantiate_block_static_footprints(
+        store, bs, hdr, env, txs, senders, auths, fps, &stats);
+
+    ASSERT_EQ(fps.size(), 4u);
+    EXPECT_FALSE(fps[0].infinite);
+    EXPECT_FALSE(fps[1].infinite);
+    EXPECT_FALSE(fps[2].infinite);
+    // tx3 sees proxy implementation slot 0x99 dirtied by tx2 -> soundly INF!
+    EXPECT_TRUE(fps[3].infinite);
+
+    // Verify tx0 and tx1 have ZERO conflict edges between them!
+    std::span<TxFootprint const> first_two{fps.data(), 2};
+    ParallelCommitSystem pcs{2, first_two, fee_sink};
+    EXPECT_EQ(pcs.immediately_unblocked(), 2u);
+    EXPECT_EQ(pcs.total_edges(), 0u);
+}
+
+TYPED_TEST(TraitsTest, LiveStaticAnalysisParallelCommitAndSoundnessDifferential)
+{
+    using Trait = typename TestFixture::Trait;
+
+    auto const erc20_impl_code = build_erc20_impl_bytecode();
+    auto const erc20_impl_hash = to_bytes(keccak256(erc20_impl_code));
+    auto const erc20_impl_icode = vm::make_shared_intercode(erc20_impl_code);
+
+    auto const proxy_code = build_proxy_bytecode();
+    auto const proxy_hash = to_bytes(keccak256(proxy_code));
+    auto const proxy_icode = vm::make_shared_intercode(proxy_code);
+
+    static constexpr Address beneficiary = make_addr(0xbeefcafe);
+    static constexpr Address oracle_addr = make_addr(0xaa01);
+    static constexpr Address counter_addr = make_addr(0xbb02);
+    static constexpr Address cb_reader_addr = make_addr(0xcc03);
+    static constexpr Address slot_map_addr = make_addr(0xdd04);
+    static constexpr Address usdc_proxy_addr = make_addr(0xee05);
+    static constexpr Address usdc_impl_addr = make_addr(0xee06);
+    constexpr size_t NUM_TXS = 24;
+
+    auto const balance_slot_for = [](Address const &who) {
+        uint8_t buf[64]{};
+        std::memcpy(buf + 12, who.bytes, 20);
+        buf[63] = 2;
+        return to_bytes(keccak256({buf, 64}));
+    };
+
+    auto const init_db = [&](TrieDb &tdb) {
+        bytes32_t const impl_slot = store_be_as<bytes32_t>(uint256_t{0x99});
+        bytes32_t const impl_val = store_be_as<bytes32_t>(
+            vm::runtime::uint256_from_address(usdc_impl_addr));
+
+        StateDeltas deltas{
+            {beneficiary,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 1_ether, .code_hash = NULL_HASH, .nonce = 1}}}},
+            {oracle_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = ORACLE_CODE_HASH, .nonce = 1}},
+                 .storage =
+                     {{bytes32_t{},
+                       {bytes32_t{},
+                        0x000000000000000000000000000000000000000000000000000000000000002a_bytes32}}}}},
+            {counter_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = COUNTER_CODE_HASH, .nonce = 1}}}},
+            {cb_reader_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{
+                          .balance = 0,
+                          .code_hash = COINBASE_READER_CODE_HASH,
+                          .nonce = 1}}}},
+            {slot_map_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = SLOT_MAP_CODE_HASH, .nonce = 1}}}},
+            {usdc_impl_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = erc20_impl_hash, .nonce = 1}}}},
+            {WITHDRAWAL_REQUEST_ADDRESS,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = SYSTEM_STUB_CODE_HASH, .nonce = 1}}}},
+            {CONSOLIDATION_REQUEST_ADDRESS,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = SYSTEM_STUB_CODE_HASH, .nonce = 1}}}}};
+
+        StorageDeltas proxy_storage{{impl_slot, {bytes32_t{}, impl_val}}};
+        for (size_t i = 0; i < NUM_TXS; ++i) {
+            Address const sdr = make_addr(0x5000 + i);
+            deltas.emplace(
+                sdr,
+                StateDelta{
+                    .account = {
+                        std::nullopt,
+                        Account{
+                            .balance = 50_ether,
+                            .code_hash = NULL_HASH,
+                            .nonce = 1}}});
+            proxy_storage.emplace(
+                balance_slot_for(sdr),
+                std::make_pair(
+                    bytes32_t{}, store_be_as<bytes32_t>(uint256_t{1'000'000})));
+        }
+        deltas.emplace(
+            usdc_proxy_addr,
+            StateDelta{
+                .account =
+                    {std::nullopt,
+                     Account{
+                         .balance = 0, .code_hash = proxy_hash, .nonce = 1}},
+                .storage = std::move(proxy_storage)});
+
+        commit_sequential(
+            tdb,
+            std::move(deltas),
+            Code{
+                {ORACLE_CODE_HASH, ORACLE_ICODE},
+                {COUNTER_CODE_HASH, COUNTER_ICODE},
+                {COINBASE_READER_CODE_HASH, COINBASE_READER_ICODE},
+                {SLOT_MAP_CODE_HASH, SLOT_MAP_ICODE},
+                {erc20_impl_hash, erc20_impl_icode},
+                {proxy_hash, proxy_icode},
+                {SYSTEM_STUB_CODE_HASH, SYSTEM_STUB_ICODE}},
+            BlockHeader{.number = 0});
+    };
+
+    static constexpr uint64_t BASE_FEE = 10'000'000'000ULL;
+    Block block{};
+    block.header.number = constants::EARLIEST_SUPPORTED_ETH_BLOCK_NUMBER;
+    block.header.beneficiary = beneficiary;
+    block.header.gas_limit = 30'000'000;
+    if constexpr (Trait::eip_1559_header_active()) {
+        block.header.base_fee_per_gas = BASE_FEE;
+    }
+    if constexpr (Trait::eip_4895_active()) {
+        block.withdrawals = std::vector<Withdrawal>{};
+    }
+    if constexpr (Trait::eip_4844_header_active()) {
+        block.header.blob_gas_used = 0;
+        block.header.excess_blob_gas = 0;
+    }
+    if constexpr (Trait::eip_4788_active()) {
+        block.header.parent_beacon_block_root = bytes32_t{};
+    }
+    if constexpr (Trait::eip_7685_active()) {
+        block.header.requests_hash = EMPTY_REQUESTS_HASH;
+    }
+    if constexpr (Trait::eip_7928_active()) {
+        block.header.block_access_list_hash = bytes32_t{};
+    }
+    if constexpr (Trait::eip_7843_active()) {
+        block.header.block_access_list_hash = bytes32_t{};
+        block.header.slot_number = 0;
+    }
+
+    std::vector<Address> senders(NUM_TXS);
+    std::vector<std::vector<std::optional<Address>>> const authorities(NUM_TXS);
+    block.transactions.resize(NUM_TXS);
+    for (size_t i = 0; i < NUM_TXS; ++i) {
+        senders[i] = make_addr(0x5000 + i);
+        Transaction tx{
+            .sc = {.signature = {.r = 1, .s = 2 + i}},
+            .nonce = 1,
+            .max_fee_per_gas = BASE_FEE + 2'000'000'000ULL,
+            .gas_limit = 150'000,
+            .value = 0,
+            .type = Trait::eip_1559_header_active() ? TransactionType::eip1559
+                                                    : TransactionType::legacy,
+            .max_priority_fee_per_gas = 1'000'000'000ULL * (1 + (i % 4)),
+        };
+
+        if (i % 6 == 0) {
+            // EIP-1967 proxy ERC-20 transfer!
+            tx.to = usdc_proxy_addr;
+            tx.data = encode_erc20_transfer(make_addr(0x9500 + i), 100 + i);
+        }
+        else if (i % 6 == 1) {
+            // Disjoint slot-map write with alternating WETH-style ETH value!
+            tx.to = slot_map_addr;
+            tx.value = (i % 2 == 1) ? uint256_t{5'000 + i} : uint256_t{0};
+            auto const k = make_slot(0x700 + i);
+            tx.data = byte_string{k.bytes, k.bytes + 32};
+        }
+        else if (i % 6 == 2) {
+            // Shared counter slot RAW conflict!
+            tx.to = counter_addr;
+        }
+        else if (i % 6 == 3) {
+            // COINBASE.balance exact reader!
+            tx.to = cb_reader_addr;
+        }
+        else if (i % 6 == 4) {
+            // Direct ETH bribe to beneficiary!
+            tx.to = beneficiary;
+            tx.value = 10'000 + i;
+        }
+        else {
+            // New dead EOA ETH transfer!
+            tx.to = make_addr(0xd000 + i);
+            tx.value = 1'000 + i;
+        }
+        block.transactions[i] = std::move(tx);
+    }
+
+    auto const run_block = [&](TrieDb &tdb) {
+        BlockHashBufferFinalized block_hash_buffer;
+        block_hash_buffer.set(
+            block.header.number - 1, block.header.parent_hash);
+        vm::VM vm;
+        BlockState bs{tdb, vm};
+        BlockMetrics metrics;
+        fiber::PriorityPool pool{4, 16};
+        std::vector<std::vector<CallFrame>> call_frames(NUM_TXS);
+        std::vector<std::unique_ptr<CallTracerBase>> call_tracers;
+        std::vector<std::unique_ptr<trace::StateTracer>> state_tracers;
+        trace::StateTracer system_call_state_tracer{std::monostate{}};
+        for (size_t i = 0; i < NUM_TXS; ++i) {
+            call_tracers.emplace_back(std::make_unique<NoopCallTracer>());
+            state_tracers.emplace_back(
+                std::make_unique<trace::StateTracer>(std::monostate{}));
+        }
+        auto const senders_and_authorities =
+            combine_senders_and_authorities(senders, authorities);
+        ChainContext<Trait> const chain_ctx = [&] {
+            auto const empty = ChainContext<Trait>::debug_empty();
+            if constexpr (is_monad_trait_v<Trait>) {
+                return ChainContext<Trait>{
+                    .grandparent_senders_and_authorities =
+                        empty.grandparent_senders_and_authorities,
+                    .parent_senders_and_authorities =
+                        empty.parent_senders_and_authorities,
+                    .senders_and_authorities = senders_and_authorities,
+                    .senders = senders,
+                    .authorities = authorities};
+            }
+            else {
+                return empty;
+            }
+        }();
+        auto const receipts_res = [&] {
+            if constexpr (is_monad_trait_v<Trait>) {
+                MonadMainnet const chain{};
+                return execute_block<Trait>(
+                    chain,
+                    block,
+                    senders,
+                    authorities,
+                    bs,
+                    block_hash_buffer,
+                    pool.fiber_group(),
+                    metrics,
+                    call_tracers,
+                    state_tracers,
+                    system_call_state_tracer,
+                    chain_ctx,
+                    nullptr);
+            }
+            else {
+                EthereumMainnet const chain{};
+                return execute_block<Trait>(
+                    chain,
+                    block,
+                    senders,
+                    authorities,
+                    bs,
+                    block_hash_buffer,
+                    pool.fiber_group(),
+                    metrics,
+                    call_tracers,
+                    state_tracers,
+                    system_call_state_tracer,
+                    chain_ctx,
+                    nullptr);
+            }
+        }();
+        MONAD_ASSERT(!receipts_res.has_error());
+        bytes32_t const block_id{1};
+        auto [state, code, _] = std::move(bs).release();
+        commit_simple(
+            tdb,
+            *state,
+            code,
+            block_id,
+            BlockHeader{.number = 1},
+            receipts_res.value(),
+            call_frames,
+            senders,
+            block.transactions);
+        tdb.finalize(1, block_id);
+        tdb.set_block_and_prefix(1);
+        return receipts_res.value();
+    };
+
+    auto const fp_path =
+        std::filesystem::temp_directory_path() /
+        ("monad_static_ideal_" + std::to_string(::getpid()) + ".bin");
+
+    // 1. Sequential ground-truth run recording IdealFootprintWriter:
+    mpt::Db raw_seq{std::make_unique<InMemoryMachine>()};
+    TrieDb tdb_seq{raw_seq};
+    init_db(tdb_seq);
+    std::vector<Receipt> seq_receipts;
+    {
+        IdealFootprintWriter writer{fp_path};
+        ScopedParallelCommitConfig const guard{false, nullptr, &writer};
+        seq_receipts = run_block(tdb_seq);
+        writer.flush_header();
+    }
+
+    // 2. Build StaticSummaryStore from TrieDb::traverse_all_code!
+    auto const sum_path =
+        std::filesystem::temp_directory_path() /
+        ("monad_static_all_" + std::to_string(::getpid()) + ".bin");
+    ASSERT_GT(build_static_summary_file(sum_path, {}, &tdb_seq, 2), 0u);
+    StaticSummaryStore store{sum_path};
+    IdealFootprintReader ideal_reader{fp_path};
+
+    // 3. Live parallel commit using StaticSummaryStore + soundness verifier!
+    mpt::Db raw_par{std::make_unique<InMemoryMachine>()};
+    TrieDb tdb_par{raw_par};
+    init_db(tdb_par);
+    StaticFootprintStats stats{};
+    {
+        ScopedParallelCommitConfig const guard{
+            /*enabled=*/true,
+            /*reader=*/nullptr,
+            /*writer=*/nullptr,
+            /*provider=*/{},
+            /*exec_gate=*/false,
+            &store,
+            &ideal_reader,
+            &stats};
+        try {
+            auto const par_receipts = run_block(tdb_par);
+            ASSERT_EQ(par_receipts.size(), seq_receipts.size());
+            for (size_t i = 0; i < NUM_TXS; ++i) {
+                EXPECT_EQ(par_receipts[i].status, seq_receipts[i].status);
+                EXPECT_EQ(par_receipts[i].gas_used, seq_receipts[i].gas_used);
+            }
+        }
+        catch (MonadException const &e) {
+            FAIL() << "MonadException: " << e.message();
+        }
+    }
+
+    EXPECT_EQ(tdb_par.state_root(), tdb_seq.state_root());
+    EXPECT_EQ(stats.soundness_violations.load(), 0u);
+    EXPECT_EQ(stats.predicted_txs.load(), NUM_TXS);
+
+    std::filesystem::remove(fp_path);
+    std::filesystem::remove(sum_path);
 }

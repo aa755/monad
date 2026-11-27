@@ -1,0 +1,305 @@
+// Copyright (C) 2025 Category Labs, Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+#pragma once
+
+#include <category/core/address.hpp>
+#include <category/core/bytes.hpp>
+#include <category/core/config.hpp>
+#include <category/core/int.hpp>
+#include <category/execution/ethereum/parallel_commit_system.hpp>
+
+#include <ankerl/unordered_dense.h>
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <shared_mutex>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+MONAD_NAMESPACE_BEGIN
+
+class BlockState;
+class TrieDb;
+struct BlockHeader;
+struct Transaction;
+
+inline constexpr uint16_t STATIC_EXPR_INVALID = 0xFFFFu;
+
+enum class StaticExprOp : uint8_t
+{
+    Const = 0,
+    SelfAddress = 1,
+    Caller = 2,
+    Origin = 3,
+    CallValue = 4,
+    CallDataSize = 5,
+    Coinbase = 6,
+    Timestamp = 7,
+    Number = 8,
+    PrevRandao = 9,
+    GasLimit = 10,
+    ChainId = 11,
+    BaseFee = 12,
+    CodeSize = 13,
+    CallDataLoad = 14,
+    SLoad = 15,
+    Keccak256 = 16,
+    IsZero = 17,
+    Not = 18,
+    Clz = 19,
+    Add = 20,
+    Sub = 21,
+    Mul = 22,
+    Div = 23,
+    SDiv = 24,
+    Mod = 25,
+    SMod = 26,
+    Exp = 27,
+    SignExtend = 28,
+    Lt = 29,
+    Gt = 30,
+    SLt = 31,
+    SGt = 32,
+    Eq = 33,
+    And = 34,
+    Or = 35,
+    XOr = 36,
+    Byte = 37,
+    Shl = 38,
+    Shr = 39,
+    Sar = 40,
+    AddMod = 41,
+    MulMod = 42,
+    Select = 43,
+};
+
+struct StaticExprNode
+{
+    StaticExprOp op{StaticExprOp::Const};
+    uint8_t pad{0};
+    uint16_t a{STATIC_EXPR_INVALID};
+    uint16_t b{STATIC_EXPR_INVALID};
+    uint16_t c{STATIC_EXPR_INVALID};
+    uint256_t imm{0};
+};
+
+struct StaticKeccakSlice
+{
+    uint16_t expr{STATIC_EXPR_INVALID};
+    uint8_t byte_off{0};
+    uint8_t byte_len{0};
+};
+
+enum class StaticAcctEffectKind : uint8_t
+{
+    MetaRead = 0,
+    ExactBalanceRead = 1,
+    BlockHashRead = 2,
+};
+
+struct StaticAcctEffect
+{
+    uint16_t addr_expr{STATIC_EXPR_INVALID};
+    uint16_t extra_expr{STATIC_EXPR_INVALID};
+    StaticAcctEffectKind kind{StaticAcctEffectKind::MetaRead};
+};
+
+struct StaticSlotEffect
+{
+    uint16_t slot_expr{STATIC_EXPR_INVALID};
+    bool is_write{false};
+};
+
+enum class StaticSubCallKind : uint8_t
+{
+    Call = 0,
+    StaticCall = 1,
+    DelegateCall = 2,
+};
+
+struct StaticSubCallEffect
+{
+    StaticSubCallKind kind{StaticSubCallKind::Call};
+    bool forwards_parent_calldata{false};
+    bool has_known_selector{false};
+    bool has_known_input_size{false};
+    uint16_t forward_src_offset{0};
+    uint16_t target_expr{STATIC_EXPR_INVALID};
+    uint16_t value_expr{STATIC_EXPR_INVALID};
+    uint16_t arg_words_start{0};
+    uint16_t arg_words_count{0};
+    uint32_t sub_selector{0};
+    uint32_t known_input_size{0};
+};
+
+struct StaticSelectorSummary
+{
+    bool is_infinite{true};
+    bool needs_concrete_eval{false};
+    std::vector<StaticExprNode> exprs{};
+    std::vector<StaticKeccakSlice> keccak_slices{};
+    std::vector<StaticAcctEffect> acct_effects{};
+    std::vector<StaticSlotEffect> slot_effects{};
+    std::vector<StaticSubCallEffect> subcalls{};
+    std::vector<uint16_t> subcall_arg_words{};
+};
+
+struct StaticSelectorMapEntry
+{
+    uint32_t selector{0};
+    uint32_t summary_idx{0};
+};
+
+struct StaticContractSummary
+{
+    bytes32_t code_hash{};
+    uint32_t code_size{0};
+    bool can_be_destroyed{false};
+    bool is_trivial_empty{false};
+    uint32_t empty_calldata_idx{0};
+    uint32_t unmatched_selector_idx{0};
+    std::vector<StaticSelectorMapEntry> selectors{};
+    std::vector<StaticSelectorSummary> summaries{};
+    std::vector<uint8_t> bytecode{};
+
+    [[nodiscard]] StaticSelectorSummary const &
+    lookup_calldata(std::span<uint8_t const> calldata) const noexcept;
+
+    [[nodiscard]] StaticSelectorSummary const &
+    lookup_selector(uint32_t selector) const noexcept;
+};
+
+[[nodiscard]] StaticContractSummary analyze_contract_bytecode(
+    bytes32_t const &code_hash, std::span<uint8_t const> bytecode);
+
+struct Bytes32Hash
+{
+    using is_avalanching = void;
+    [[nodiscard]] uint64_t operator()(bytes32_t const &h) const noexcept
+    {
+        uint64_t w = 0;
+        std::memcpy(&w, h.bytes, sizeof(w));
+        return fp_mix64(w);
+    }
+};
+
+class StaticSummaryStore final
+{
+    ankerl::unordered_dense::map<bytes32_t, uint32_t, Bytes32Hash>
+        preloaded_index_{};
+    std::vector<StaticContractSummary> preloaded_summaries_{};
+
+    mutable std::shared_mutex dynamic_mutex_{};
+    mutable ankerl::unordered_dense::map<
+        bytes32_t, std::shared_ptr<StaticContractSummary const>, Bytes32Hash>
+        dynamic_cache_{};
+
+public:
+    StaticSummaryStore() = default;
+    explicit StaticSummaryStore(std::filesystem::path const &path);
+
+    void insert_preloaded(StaticContractSummary &&summary);
+    void save_to_file(std::filesystem::path const &path) const;
+    void load_from_file(std::filesystem::path const &path);
+
+    [[nodiscard]] size_t size() const noexcept
+    {
+        return preloaded_summaries_.size();
+    }
+
+    [[nodiscard]] StaticContractSummary const *
+    find(bytes32_t const &code_hash) const noexcept;
+
+    [[nodiscard]] StaticContractSummary const *find_or_analyze(
+        bytes32_t const &code_hash,
+        std::span<uint8_t const> bytecode) const;
+};
+
+// Parallel offline builder: reads optional snapshot `code` file and/or
+// traverses `CODE_NIBBLE` in `triedb`, analyzes all unique bytecodes across
+// `num_threads`, and writes a binary StaticSummaryStore file.
+size_t build_static_summary_file(
+    std::filesystem::path const &out_path,
+    std::filesystem::path const &snapshot_code_path, TrieDb *triedb,
+    unsigned num_threads);
+
+struct StaticFootprintStats
+{
+    std::atomic<uint64_t> total_txs{0};
+    std::atomic<uint64_t> predicted_txs{0};
+    std::atomic<uint64_t> eoa_txs{0};
+    std::atomic<uint64_t> template_txs{0};
+    std::atomic<uint64_t> concrete_eval_txs{0};
+    std::atomic<uint64_t> cache_miss_inf_txs{0};
+    std::atomic<uint64_t> analysis_inf_txs{0};
+    std::atomic<uint64_t> analyze_ns{0};
+    std::atomic<uint64_t> verified_blocks{0};
+    std::atomic<uint64_t> verified_txs{0};
+    std::atomic<uint64_t> soundness_violations{0};
+
+    void reset() noexcept
+    {
+        total_txs.store(0, std::memory_order_relaxed);
+        predicted_txs.store(0, std::memory_order_relaxed);
+        eoa_txs.store(0, std::memory_order_relaxed);
+        template_txs.store(0, std::memory_order_relaxed);
+        concrete_eval_txs.store(0, std::memory_order_relaxed);
+        cache_miss_inf_txs.store(0, std::memory_order_relaxed);
+        analysis_inf_txs.store(0, std::memory_order_relaxed);
+        analyze_ns.store(0, std::memory_order_relaxed);
+        verified_blocks.store(0, std::memory_order_relaxed);
+        verified_txs.store(0, std::memory_order_relaxed);
+        soundness_violations.store(0, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::string format() const;
+};
+
+struct BlockStaticEnv
+{
+    uint256_t chain_id{1};
+    bool is_monad_chain{false};
+    bool eip_3651_active{true};
+    bool eip_7702_active{false};
+    bool eip_2935_active{false};
+    bool (*is_pure_precompile)(Address const &){nullptr};
+    Address fee_recipient{};
+};
+
+void instantiate_block_static_footprints(
+    StaticSummaryStore const &store, BlockState const &block_state,
+    BlockHeader const &header, BlockStaticEnv const &env,
+    std::span<Transaction const> transactions,
+    std::span<Address const> senders,
+    std::span<std::vector<std::optional<Address>> const> authorities,
+    std::vector<TxFootprint> &out_footprints,
+    StaticFootprintStats *stats = nullptr);
+
+// Verifies 100% soundness of static_fps against recorded ideal_views:
+// Returns 0 if every non-infinite static footprint over-approximates its
+// ground-truth ideal reads/writes/fee_recipient flags; otherwise logs details
+// and returns the number of violating transactions.
+uint64_t verify_static_footprints_against_ideal(
+    uint64_t block_number, std::span<Transaction const> transactions,
+    std::span<TxFootprint const> static_fps,
+    std::span<TxFootprintView const> ideal_views);
+
+MONAD_NAMESPACE_END

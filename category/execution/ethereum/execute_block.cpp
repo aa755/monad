@@ -41,9 +41,11 @@
 #include <category/execution/ethereum/execute_transaction.hpp>
 #include <category/execution/ethereum/metrics/block_metrics.hpp>
 #include <category/execution/ethereum/parallel_commit_system.hpp>
+#include <category/execution/ethereum/precompiles.hpp>
 #include <category/execution/ethereum/process_requests.hpp>
 #include <category/execution/ethereum/state2/block_state.hpp>
 #include <category/execution/ethereum/state3/state.hpp>
+#include <category/execution/ethereum/static_footprint_analyzer.hpp>
 #include <category/execution/ethereum/trace/call_tracer.hpp>
 #include <category/execution/ethereum/trace/event_trace.hpp>
 #include <category/execution/ethereum/trace/state_tracer.hpp>
@@ -222,11 +224,67 @@ Result<std::vector<Receipt>> execute_block_transactions(
         auto const tx_exec_begin = std::chrono::steady_clock::now();
 
         thread_local std::vector<TxFootprintView> footprint_views;
-        std::vector<TxFootprint> owned_footprints;
+        thread_local std::vector<TxFootprint> owned_footprints;
         if (pcfg.custom_provider) {
             owned_footprints = pcfg.custom_provider(
                 header, transactions, senders, authorities);
             MONAD_ASSERT(owned_footprints.size() == txn_count);
+            footprint_views.resize(txn_count);
+            for (size_t i = 0; i < txn_count; ++i) {
+                footprint_views[i] = TxFootprintView{
+                    .infinite = owned_footprints[i].infinite,
+                    .touches_fee_recipient =
+                        owned_footprints[i].touches_fee_recipient,
+                    .reads = owned_footprints[i].reads,
+                    .writes = owned_footprints[i].writes};
+            }
+        }
+        else if (pcfg.static_summaries != nullptr) {
+            BlockStaticEnv const static_env{
+                .chain_id = chain.get_chain_id(),
+                .is_monad_chain = ::monad::is_monad_trait_v<traits>,
+                .eip_3651_active = traits::eip_3651_active(),
+                .eip_7702_active = traits::eip_7702_active(),
+                .eip_2935_active = traits::eip_2935_active(),
+                .is_pure_precompile = &::monad::is_eth_precompile<traits>,
+                .fee_recipient = fee_recipient};
+            instantiate_block_static_footprints(
+                *pcfg.static_summaries,
+                block_state,
+                header,
+                static_env,
+                transactions,
+                senders,
+                authorities,
+                owned_footprints,
+                pcfg.static_stats);
+            MONAD_ASSERT(owned_footprints.size() == txn_count);
+
+            if (pcfg.verify_ideal_reader != nullptr) {
+                thread_local std::vector<TxFootprintView> ideal_views;
+                if (pcfg.verify_ideal_reader->load_block_views(
+                        header.number,
+                        static_cast<uint32_t>(txn_count),
+                        ideal_views)) {
+                    uint64_t const viol = verify_static_footprints_against_ideal(
+                        header.number,
+                        transactions,
+                        owned_footprints,
+                        ideal_views);
+                    if (pcfg.static_stats != nullptr) {
+                        pcfg.static_stats->verified_blocks.fetch_add(
+                            1u, std::memory_order_relaxed);
+                        pcfg.static_stats->verified_txs.fetch_add(
+                            txn_count, std::memory_order_relaxed);
+                        pcfg.static_stats->soundness_violations.fetch_add(
+                            viol, std::memory_order_relaxed);
+                    }
+                    MONAD_ASSERT_THROW(
+                        viol == 0,
+                        "static footprint soundness violation detected");
+                }
+            }
+
             footprint_views.resize(txn_count);
             for (size_t i = 0; i < txn_count; ++i) {
                 footprint_views[i] = TxFootprintView{
@@ -456,6 +514,47 @@ Result<std::vector<Receipt>> execute_block_transactions(
         pcfg.dag_build_ns.fetch_add(dag_ns, std::memory_order_relaxed);
     }
     else {
+        if (txn_count > 0 && pcfg.static_summaries != nullptr &&
+            pcfg.verify_ideal_reader != nullptr) {
+            thread_local std::vector<TxFootprint> seq_static_fps;
+            thread_local std::vector<TxFootprintView> seq_ideal_views;
+            BlockStaticEnv const static_env{
+                .chain_id = chain.get_chain_id(),
+                .is_monad_chain = ::monad::is_monad_trait_v<traits>,
+                .eip_3651_active = traits::eip_3651_active(),
+                .eip_7702_active = traits::eip_7702_active(),
+                .eip_2935_active = traits::eip_2935_active(),
+                .is_pure_precompile = &::monad::is_eth_precompile<traits>,
+                .fee_recipient = fee_recipient};
+            instantiate_block_static_footprints(
+                *pcfg.static_summaries,
+                block_state,
+                header,
+                static_env,
+                transactions,
+                senders,
+                authorities,
+                seq_static_fps,
+                pcfg.static_stats);
+            if (pcfg.verify_ideal_reader->load_block_views(
+                    header.number,
+                    static_cast<uint32_t>(txn_count),
+                    seq_ideal_views)) {
+                uint64_t const viol = verify_static_footprints_against_ideal(
+                    header.number,
+                    transactions,
+                    seq_static_fps,
+                    seq_ideal_views);
+                if (pcfg.static_stats != nullptr) {
+                    pcfg.static_stats->verified_blocks.fetch_add(
+                        1u, std::memory_order_relaxed);
+                    pcfg.static_stats->verified_txs.fetch_add(
+                        txn_count, std::memory_order_relaxed);
+                    pcfg.static_stats->soundness_violations.fetch_add(
+                        viol, std::memory_order_relaxed);
+                }
+            }
+        }
         std::shared_ptr<boost::fibers::promise<void>[]> promises{
             new boost::fibers::promise<void>[txn_count + 1]};
         std::shared_ptr<boost::fibers::future<void>[]> futures{
