@@ -103,6 +103,11 @@ public:
         return account_.has_value();
     }
 
+    [[nodiscard]] std::optional<Account> const &account() const noexcept
+    {
+        return account_;
+    }
+
     [[nodiscard]] bytes32_t get_code_hash() const
     {
         if (MONAD_LIKELY(account_.has_value())) {
@@ -166,6 +171,7 @@ static_assert(sizeof(AccountState) == 160);
 class OriginalAccountState final : public AccountState
 {
     bool validate_exact_balance_{false};
+    bool exact_balance_read_{false};
     uint256_t min_balance_{0};
 
 public:
@@ -184,6 +190,11 @@ public:
         return validate_exact_balance_;
     }
 
+    [[nodiscard]] bool exact_balance_read() const noexcept
+    {
+        return exact_balance_read_;
+    }
+
     [[nodiscard]] uint256_t const &min_balance() const
     {
         return min_balance_;
@@ -192,6 +203,7 @@ public:
     void set_validate_exact_balance()
     {
         validate_exact_balance_ = true;
+        exact_balance_read_ = true;
     }
 
     uint256_t get_balance_pessimistic()
@@ -205,6 +217,11 @@ public:
 
 private:
     friend class State;
+
+    void set_validate_exact_balance_post_merge() noexcept
+    {
+        validate_exact_balance_ = true;
+    }
 
     void set_min_balance(uint256_t const &value)
     {

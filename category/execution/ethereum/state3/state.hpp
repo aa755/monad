@@ -252,6 +252,11 @@ public:
     bool check_min_original_balance(Address const &, uint256_t const &);
     bool check_min_balance(Address const &, uint256_t const &);
 
+    [[nodiscard]] bool relaxed_validation() const noexcept
+    {
+        return relaxed_validation_;
+    }
+
 private:
     bool check_account_min_balance(
         OriginalAccountState &, std::optional<Account> const &,

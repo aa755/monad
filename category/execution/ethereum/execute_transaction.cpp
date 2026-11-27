@@ -405,10 +405,20 @@ Receipt ExecuteTransaction<traits>::execute_final(
                                  ? staking::PRIORITY_FEE_DIST_ADDRESS
                                  : header_.beneficiary;
     bool const had_fee_sink = state.original().contains(fee_sink);
+    FeeSinkDeferralInfo const fee_info =
+        (block_state_.footprint_writer() != nullptr)
+            ? evaluate_fee_sink_before_reward(state, fee_sink, had_fee_sink)
+            : FeeSinkDeferralInfo{};
+
+    auto const *const pcs = block_state_.parallel_commit_system();
+    bool const defer_fee_now =
+        block_state_.parallel_fee_enabled() &&
+        (pcs != nullptr ? !pcs->must_sync_fee_recipient(static_cast<uint32_t>(i_))
+                        : !had_fee_sink);
 
     uint256_t const reward = calculate_txn_award<traits>(
         tx_, header_.base_fee_per_gas.value_or(0), gas_used);
-    if (block_state_.parallel_fee_enabled() && !had_fee_sink) {
+    if (defer_fee_now) {
         block_state_.record_deferred_fee(i_, reward);
     }
     else {
@@ -432,7 +442,9 @@ Receipt ExecuteTransaction<traits>::execute_final(
             static_cast<uint32_t>(i_),
             extract_tx_footprint(
                 state,
+                sender_,
                 block_state_.footprint_fee_recipient(),
+                fee_info,
                 had_fee_sink,
                 /*merged=*/true));
     }
@@ -483,6 +495,13 @@ Result<Receipt> ExecuteTransaction<traits>::operator()()
     {
         TRACE_TXN_EVENT(StartExecution);
 
+        if (auto const *const pcs = block_state_.parallel_commit_system();
+            pcs != nullptr &&
+            pcs->must_sync_fee_recipient(static_cast<uint32_t>(i_)) &&
+            pcs->is_ready(static_cast<uint32_t>(i_))) {
+            block_state_.flush_fee_entries_up_to(i_);
+        }
+
         State state{block_state_, Incarnation{header_.number, i_ + 1}, true};
         state.set_original_nonce(sender_, tx_.nonce);
 
@@ -506,22 +525,34 @@ Result<Receipt> ExecuteTransaction<traits>::operator()()
             if (result.has_error()) {
                 if (auto *const fw = block_state_.footprint_writer();
                     fw != nullptr) {
+                    bool const had_fee = state.original().contains(
+                        block_state_.footprint_fee_recipient());
                     fw->record_tx(
                         static_cast<uint32_t>(i_),
                         extract_tx_footprint(
                             state,
+                            sender_,
                             block_state_.footprint_fee_recipient(),
-                            state.original().contains(
-                                block_state_.footprint_fee_recipient()),
+                            FeeSinkDeferralInfo{
+                                .can_defer = !had_fee,
+                                .modified_before_fee = had_fee},
+                            had_fee,
                             /*merged=*/false));
                 }
                 return std::move(result.error());
             }
             auto const receipt = execute_final(state, result.value());
             block_state_.merge(state);
-            if (block_state_.parallel_fee_enabled() &&
-                state.original().contains(block_state_.fee_recipient())) {
-                block_state_.mark_fee_flushed_through(i_ + 1);
+            if (block_state_.parallel_fee_enabled()) {
+                auto const *const pcs = block_state_.parallel_commit_system();
+                bool const synced =
+                    pcs != nullptr
+                        ? pcs->must_sync_fee_recipient(static_cast<uint32_t>(i_))
+                        : state.original().contains(
+                              block_state_.fee_recipient());
+                if (synced) {
+                    block_state_.mark_fee_flushed_through(i_ + 1);
+                }
             }
             return receipt;
         }
@@ -543,22 +574,33 @@ Result<Receipt> ExecuteTransaction<traits>::operator()()
         if (result.has_error()) {
             if (auto *const fw = block_state_.footprint_writer();
                 fw != nullptr) {
+                bool const had_fee = state.original().contains(
+                    block_state_.footprint_fee_recipient());
                 fw->record_tx(
                     static_cast<uint32_t>(i_),
                     extract_tx_footprint(
                         state,
+                        sender_,
                         block_state_.footprint_fee_recipient(),
-                        state.original().contains(
-                            block_state_.footprint_fee_recipient()),
+                        FeeSinkDeferralInfo{
+                            .can_defer = !had_fee,
+                            .modified_before_fee = had_fee},
+                        had_fee,
                         /*merged=*/false));
             }
             return std::move(result.error());
         }
         auto const receipt = execute_final(state, result.value());
         block_state_.merge(state);
-        if (block_state_.parallel_fee_enabled() &&
-            state.original().contains(block_state_.fee_recipient())) {
-            block_state_.mark_fee_flushed_through(i_ + 1);
+        if (block_state_.parallel_fee_enabled()) {
+            auto const *const pcs = block_state_.parallel_commit_system();
+            bool const synced =
+                pcs != nullptr
+                    ? pcs->must_sync_fee_recipient(static_cast<uint32_t>(i_))
+                    : state.original().contains(block_state_.fee_recipient());
+            if (synced) {
+                block_state_.mark_fee_flushed_through(i_ + 1);
+            }
         }
         return receipt;
     }

@@ -236,7 +236,11 @@ Result<std::vector<Receipt>> execute_block_transactions(
 
         auto const dag_begin = std::chrono::steady_clock::now();
         ParallelCommitSystem pcs{
-            static_cast<uint32_t>(txn_count), footprints};
+            static_cast<uint32_t>(txn_count),
+            footprints,
+            fee_recipient,
+            pcfg.exec_gate,
+            /*strict_account_exec_gate=*/false};
         auto const dag_ns =
             static_cast<uint64_t>(std::chrono::duration_cast<
                                       std::chrono::nanoseconds>(
@@ -264,9 +268,9 @@ Result<std::vector<Receipt>> execute_block_transactions(
             std::make_shared<boost::fibers::promise<void>>();
         auto all_done_future = all_done_promise->get_future();
 
-        for (unsigned i = 0; i < txn_count; ++i) {
+        for (uint32_t const i : pcs.execution_order()) {
             priority_pool.submit(
-                i,
+                pcs.task_priority(i),
                 [&chain = chain,
                  i = i,
                  results = results,
@@ -286,10 +290,13 @@ Result<std::vector<Receipt>> execute_block_transactions(
                  &chain_ctx = chain_ctx,
                  exec_recorder = exec_recorder,
                  trace_transfers = trace_transfers] {
-                    record_txn_marker_event(
-                        exec_recorder, MONAD_EXEC_TXN_PERF_EVM_ENTER, i);
                     std::exception_ptr current_exception = nullptr;
                     try {
+                        if (!pcs_ptr->is_exec_ready(i)) {
+                            pcs_ptr->exec_ready_future(i).wait();
+                        }
+                        record_txn_marker_event(
+                            exec_recorder, MONAD_EXEC_TXN_PERF_EVM_ENTER, i);
                         results[i] = dispatch_transaction<traits>(
                             chain,
                             i,
@@ -346,8 +353,14 @@ Result<std::vector<Receipt>> execute_block_transactions(
         pcfg.txs_executed.fetch_add(txn_count, std::memory_order_relaxed);
         pcfg.txs_immediately_unblocked.fetch_add(
             pcs.immediately_unblocked(), std::memory_order_relaxed);
+        pcfg.txs_exec_immediately_unblocked.fetch_add(
+            pcs.exec_immediately_unblocked(), std::memory_order_relaxed);
         pcfg.total_dag_edges.fetch_add(
             pcs.total_edges(), std::memory_order_relaxed);
+        pcfg.total_exec_dag_edges.fetch_add(
+            pcs.total_exec_edges(), std::memory_order_relaxed);
+        pcfg.total_critical_path.fetch_add(
+            pcs.max_critical_path(), std::memory_order_relaxed);
         pcfg.fee_sync_txs.fetch_add(
             pcs.fee_sync_txs(), std::memory_order_relaxed);
         pcfg.dag_build_ns.fetch_add(dag_ns, std::memory_order_relaxed);

@@ -57,7 +57,7 @@ static_assert(alignof(StorageDeltas) == 8);
 struct StateDelta
 {
     AccountDelta account;
-    StorageDeltas storage{};
+    mutable StorageDeltas storage{};
 };
 
 static_assert(sizeof(StateDelta) == 752);

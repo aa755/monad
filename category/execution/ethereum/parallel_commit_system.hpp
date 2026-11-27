@@ -16,6 +16,7 @@
 #pragma once
 
 #include <category/core/address.hpp>
+#include <category/core/bytes.hpp>
 #include <category/core/config.hpp>
 
 #include <boost/fiber/future/future.hpp>
@@ -24,6 +25,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -38,36 +40,142 @@ struct BlockHeader;
 struct Transaction;
 class State;
 
+inline constexpr uint64_t FP_KEY_TAG_SLOT = 0ULL << 62;
+inline constexpr uint64_t FP_KEY_TAG_ACCT = 1ULL << 62;
+inline constexpr uint64_t FP_KEY_TAG_HARD_BAL = 2ULL << 62;
+inline constexpr uint64_t FP_KEY_TAG_HARD_STRUCT = 3ULL << 62;
+inline constexpr uint64_t FP_KEY_TAG_MASK = 3ULL << 62;
+inline constexpr uint64_t FP_KEY_PAYLOAD_MASK = (1ULL << 62) - 1ULL;
+
+[[nodiscard]] constexpr uint64_t fp_mix64(uint64_t z) noexcept
+{
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+[[nodiscard]] inline uint64_t
+fp_hash_bytes(uint64_t seed, uint8_t const *const data, size_t const len) noexcept
+{
+    uint64_t h = seed;
+    size_t off = 0;
+    while (off + 8 <= len) {
+        uint64_t word = 0;
+        std::memcpy(&word, data + off, 8);
+        h = fp_mix64(h ^ word);
+        off += 8;
+    }
+    if (off < len) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, data + off, len - off);
+        h = fp_mix64(h ^ tail);
+    }
+    return h;
+}
+
+[[nodiscard]] inline uint64_t hash_account_key(Address const &addr) noexcept
+{
+    return FP_KEY_TAG_ACCT |
+           (fp_hash_bytes(0x517cc1b727220a95ULL, addr.bytes, sizeof(addr.bytes)) &
+            FP_KEY_PAYLOAD_MASK);
+}
+
+[[nodiscard]] inline uint64_t
+hash_slot_key(Address const &addr, bytes32_t const &slot) noexcept
+{
+    uint64_t const h =
+        fp_hash_bytes(0x9e3779b97f4a7c15ULL, addr.bytes, sizeof(addr.bytes));
+    return FP_KEY_TAG_SLOT |
+           (fp_hash_bytes(h, slot.bytes, sizeof(slot.bytes)) &
+            FP_KEY_PAYLOAD_MASK);
+}
+
+[[nodiscard]] inline uint64_t
+hash_acct_exact_bal_key(Address const &addr) noexcept
+{
+    return FP_KEY_TAG_HARD_BAL |
+           (fp_hash_bytes(0x2545f4914f6cdd1dULL, addr.bytes, sizeof(addr.bytes)) &
+            FP_KEY_PAYLOAD_MASK);
+}
+
+[[nodiscard]] inline uint64_t hash_acct_struct_key(Address const &addr) noexcept
+{
+    return FP_KEY_TAG_HARD_STRUCT |
+           (fp_hash_bytes(0xc2b2ae3527d4eb4fULL, addr.bytes, sizeof(addr.bytes)) &
+            FP_KEY_PAYLOAD_MASK);
+}
+
+[[nodiscard]] inline uint64_t hash_acct_nonce_key(Address const &addr) noexcept
+{
+    return FP_KEY_TAG_HARD_STRUCT |
+           (fp_hash_bytes(0x85ebca6b9638fc3bULL, addr.bytes, sizeof(addr.bytes)) &
+            FP_KEY_PAYLOAD_MASK);
+}
+
+[[nodiscard]] constexpr bool is_account_conflict_key(uint64_t const key) noexcept
+{
+    return (key & FP_KEY_TAG_MASK) == FP_KEY_TAG_ACCT;
+}
+
 struct TxFootprint
 {
     bool infinite{true};
     bool touches_fee_recipient{false};
-    // Accounts only read (R_i \ W_i), excluding fee_recipient unless touched
-    std::vector<Address> reads{};
-    // Accounts mutated (W_i), implicitly also read
-    std::vector<Address> writes{};
+    // 64-bit conflict keys only read at commit (R_i \ W_i)
+    std::vector<uint64_t> reads{};
+    // 64-bit conflict keys mutated at commit (W_i), implicitly also read
+    std::vector<uint64_t> writes{};
+    // Hard execution-gating keys (RAW hazards that force retries if violated)
+    std::vector<uint64_t> exec_reads{};
+    std::vector<uint64_t> exec_writes{};
 };
 
+struct FeeSinkDeferralInfo
+{
+    bool can_defer{true};
+    bool modified_before_fee{false};
+};
+
+[[nodiscard]] FeeSinkDeferralInfo evaluate_fee_sink_before_reward(
+    State const &state, Address const &fee_sink,
+    bool had_fee_sink_before_fee) noexcept;
+
 TxFootprint extract_tx_footprint(
-    State const &state, Address const &fee_recipient,
-    bool had_fee_recipient_before_fee, bool merged);
+    State const &state, Address const &sender, Address const &fee_recipient,
+    FeeSinkDeferralInfo fee_info, bool had_fee_recipient_before_fee,
+    bool merged);
 
 class ParallelCommitSystem final
 {
     uint32_t txn_count_{0};
+    bool enable_exec_gate_{false};
     uint32_t immediately_unblocked_{0};
+    uint32_t exec_immediately_unblocked_{0};
     uint32_t fee_sync_txs_{0};
+    uint32_t max_critical_path_{0};
     uint64_t total_edges_{0};
+    uint64_t total_exec_edges_{0};
 
     std::unique_ptr<boost::fibers::promise<void>[]> ready_promises_{};
     std::unique_ptr<boost::fibers::future<void>[]> ready_futures_{};
     std::unique_ptr<std::atomic<uint32_t>[]> pending_deps_{};
     std::vector<std::vector<uint32_t>> dependents_{};
+
+    std::unique_ptr<boost::fibers::promise<void>[]> exec_ready_promises_{};
+    std::unique_ptr<boost::fibers::future<void>[]> exec_ready_futures_{};
+    std::unique_ptr<std::atomic<uint32_t>[]> pending_exec_deps_{};
+    std::vector<std::vector<uint32_t>> exec_dependents_{};
+
     std::vector<uint8_t> must_sync_fee_recipient_{};
+    std::vector<uint64_t> task_priorities_{};
+    std::vector<uint32_t> execution_order_{};
 
 public:
     ParallelCommitSystem(
-        uint32_t txn_count, std::span<TxFootprint const> footprints);
+        uint32_t txn_count, std::span<TxFootprint const> footprints,
+        Address const &fee_recipient = Address{},
+        bool enable_exec_gate = false,
+        bool strict_account_exec_gate = false);
 
     ParallelCommitSystem(ParallelCommitSystem const &) = delete;
     ParallelCommitSystem &operator=(ParallelCommitSystem const &) = delete;
@@ -83,9 +191,36 @@ public:
         return pending_deps_[i].load(std::memory_order_acquire) == 0u;
     }
 
+    [[nodiscard]] bool exec_gate_enabled() const noexcept
+    {
+        return enable_exec_gate_;
+    }
+
+    [[nodiscard]] boost::fibers::future<void> &
+    exec_ready_future(uint32_t const i) noexcept
+    {
+        return exec_ready_futures_[i];
+    }
+
+    [[nodiscard]] bool is_exec_ready(uint32_t const i) const noexcept
+    {
+        return !enable_exec_gate_ ||
+               pending_exec_deps_[i].load(std::memory_order_acquire) == 0u;
+    }
+
     [[nodiscard]] bool must_sync_fee_recipient(uint32_t const i) const noexcept
     {
         return must_sync_fee_recipient_[i] != 0;
+    }
+
+    [[nodiscard]] uint64_t task_priority(uint32_t const i) const noexcept
+    {
+        return task_priorities_[i];
+    }
+
+    [[nodiscard]] std::span<uint32_t const> execution_order() const noexcept
+    {
+        return execution_order_;
     }
 
     void on_tx_committed(uint32_t i) noexcept;
@@ -100,14 +235,29 @@ public:
         return immediately_unblocked_;
     }
 
+    [[nodiscard]] uint32_t exec_immediately_unblocked() const noexcept
+    {
+        return exec_immediately_unblocked_;
+    }
+
     [[nodiscard]] uint32_t fee_sync_txs() const noexcept
     {
         return fee_sync_txs_;
     }
 
+    [[nodiscard]] uint32_t max_critical_path() const noexcept
+    {
+        return max_critical_path_;
+    }
+
     [[nodiscard]] uint64_t total_edges() const noexcept
     {
         return total_edges_;
+    }
+
+    [[nodiscard]] uint64_t total_exec_edges() const noexcept
+    {
+        return total_exec_edges_;
     }
 };
 
@@ -174,6 +324,7 @@ using CustomFootprintProvider = std::function<std::vector<TxFootprint>(
 struct ParallelCommitRuntimeConfig
 {
     bool enabled{false};
+    bool exec_gate{false};
     IdealFootprintReader const *footprint_reader{nullptr};
     IdealFootprintWriter *footprint_writer{nullptr};
     CustomFootprintProvider custom_provider{};
@@ -181,7 +332,10 @@ struct ParallelCommitRuntimeConfig
     std::atomic<uint64_t> blocks_executed{0};
     std::atomic<uint64_t> txs_executed{0};
     std::atomic<uint64_t> txs_immediately_unblocked{0};
+    std::atomic<uint64_t> txs_exec_immediately_unblocked{0};
     std::atomic<uint64_t> total_dag_edges{0};
+    std::atomic<uint64_t> total_exec_dag_edges{0};
+    std::atomic<uint64_t> total_critical_path{0};
     std::atomic<uint64_t> fee_sync_txs{0};
     std::atomic<uint64_t> dag_build_ns{0};
 
@@ -190,7 +344,10 @@ struct ParallelCommitRuntimeConfig
         blocks_executed.store(0, std::memory_order_relaxed);
         txs_executed.store(0, std::memory_order_relaxed);
         txs_immediately_unblocked.store(0, std::memory_order_relaxed);
+        txs_exec_immediately_unblocked.store(0, std::memory_order_relaxed);
         total_dag_edges.store(0, std::memory_order_relaxed);
+        total_exec_dag_edges.store(0, std::memory_order_relaxed);
+        total_critical_path.store(0, std::memory_order_relaxed);
         fee_sync_txs.store(0, std::memory_order_relaxed);
         dag_build_ns.store(0, std::memory_order_relaxed);
     }
@@ -203,6 +360,7 @@ ParallelCommitRuntimeConfig &parallel_commit_runtime_config() noexcept;
 class ScopedParallelCommitConfig final
 {
     bool prev_enabled_;
+    bool prev_exec_gate_;
     IdealFootprintReader const *prev_reader_;
     IdealFootprintWriter *prev_writer_;
     CustomFootprintProvider prev_provider_;
@@ -211,7 +369,7 @@ public:
     ScopedParallelCommitConfig(
         bool enabled, IdealFootprintReader const *reader = nullptr,
         IdealFootprintWriter *writer = nullptr,
-        CustomFootprintProvider provider = {});
+        CustomFootprintProvider provider = {}, bool exec_gate = false);
     ~ScopedParallelCommitConfig();
 
     ScopedParallelCommitConfig(ScopedParallelCommitConfig const &) = delete;

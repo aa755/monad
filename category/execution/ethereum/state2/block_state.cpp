@@ -110,7 +110,7 @@ bytes32_t BlockState::read_storage(
         if (read_storage) {
             result = db_.read_storage(address, incarnation, key);
         }
-        StateDeltas::accessor it{};
+        StateDeltas::const_accessor it{};
         MONAD_ASSERT(state_->find(it, address));
         auto const &account = it->second.account.second;
         if (!account || incarnation != account->incarnation) {
@@ -223,13 +223,42 @@ void BlockState::merge(State const &state)
     MONAD_ASSERT(state_);
     for (auto const &[address, stack] : current) {
         auto const &account_state = stack.recent();
-        if (auto const orig_it = original.find(address);
-            orig_it != original.end() &&
+        auto const orig_it = original.find(address);
+        if (orig_it != original.end() &&
             !is_account_modified(account_state, orig_it->second)) {
             continue;
         }
         auto const &account = account_state.account_;
         auto const &storage = account_state.storage_;
+        if (account.has_value()) {
+            StateDeltas::const_accessor cit{};
+            MONAD_ASSERT(state_->find(cit, address));
+            if (cit->second.account.second == account) {
+                bool const same_incarnation =
+                    orig_it != original.end() &&
+                    orig_it->second.account_.has_value() &&
+                    orig_it->second.account_->incarnation ==
+                        account->incarnation;
+                for (auto const &[key, value] : storage) {
+                    if (same_incarnation) {
+                        if (auto const *const orig_val =
+                                orig_it->second.storage_.find(key);
+                            orig_val != nullptr && *orig_val == value) {
+                            continue;
+                        }
+                    }
+                    StorageDeltas::accessor it2{};
+                    if (cit->second.storage.find(it2, key)) {
+                        it2->second.second = value;
+                    }
+                    else {
+                        cit->second.storage.emplace(
+                            key, std::make_pair(bytes32_t{}, value));
+                    }
+                }
+                continue;
+            }
+        }
         StateDeltas::accessor it{};
         MONAD_ASSERT(state_->find(it, address));
         it->second.account.second = account;

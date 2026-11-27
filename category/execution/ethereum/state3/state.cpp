@@ -751,7 +751,7 @@ bool State::try_fix_account_mismatch(
     // not necessary as can_merge() wont be called
     // anymore, but just being defensive, and this makes
     // it easier to write the class invariant
-    original_state.set_validate_exact_balance();
+    original_state.set_validate_exact_balance_post_merge();
     return true;
 }
 

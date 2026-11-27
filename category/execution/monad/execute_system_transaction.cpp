@@ -139,13 +139,18 @@ Result<Receipt> ExecuteSystemTransaction<traits>::operator()()
             if (result.has_error()) {
                 if (auto *const fw = block_state_.footprint_writer();
                     fw != nullptr) {
+                    bool const had_fee = state.original().contains(
+                        block_state_.footprint_fee_recipient());
                     fw->record_tx(
                         static_cast<uint32_t>(i_),
                         extract_tx_footprint(
                             state,
+                            sender_,
                             block_state_.footprint_fee_recipient(),
-                            state.original().contains(
-                                block_state_.footprint_fee_recipient()),
+                            FeeSinkDeferralInfo{
+                                .can_defer = !had_fee,
+                                .modified_before_fee = had_fee},
+                            had_fee,
                             /*merged=*/false));
                 }
                 return std::move(result.error());
@@ -153,19 +158,31 @@ Result<Receipt> ExecuteSystemTransaction<traits>::operator()()
             auto const receipt = execute_final(state);
             if (auto *const fw = block_state_.footprint_writer();
                 fw != nullptr) {
+                bool const had_fee = state.original().contains(
+                    block_state_.footprint_fee_recipient());
+                auto const fee_info = evaluate_fee_sink_before_reward(
+                    state, block_state_.footprint_fee_recipient(), had_fee);
                 fw->record_tx(
                     static_cast<uint32_t>(i_),
                     extract_tx_footprint(
                         state,
+                        sender_,
                         block_state_.footprint_fee_recipient(),
-                        state.original().contains(
-                            block_state_.footprint_fee_recipient()),
+                        fee_info,
+                        had_fee,
                         /*merged=*/true));
             }
             block_state_.merge(state);
-            if (block_state_.parallel_fee_enabled() &&
-                state.original().contains(block_state_.fee_recipient())) {
-                block_state_.mark_fee_flushed_through(i_ + 1);
+            if (block_state_.parallel_fee_enabled()) {
+                auto const *const pcs = block_state_.parallel_commit_system();
+                bool const synced =
+                    pcs != nullptr
+                        ? pcs->must_sync_fee_recipient(static_cast<uint32_t>(i_))
+                        : state.original().contains(
+                              block_state_.fee_recipient());
+                if (synced) {
+                    block_state_.mark_fee_flushed_through(i_ + 1);
+                }
             }
             return receipt;
         }
@@ -186,32 +203,48 @@ Result<Receipt> ExecuteSystemTransaction<traits>::operator()()
         if (result.has_error()) {
             if (auto *const fw = block_state_.footprint_writer();
                 fw != nullptr) {
+                bool const had_fee = state.original().contains(
+                    block_state_.footprint_fee_recipient());
                 fw->record_tx(
                     static_cast<uint32_t>(i_),
                     extract_tx_footprint(
                         state,
+                        sender_,
                         block_state_.footprint_fee_recipient(),
-                        state.original().contains(
-                            block_state_.footprint_fee_recipient()),
+                        FeeSinkDeferralInfo{
+                            .can_defer = !had_fee,
+                            .modified_before_fee = had_fee},
+                        had_fee,
                         /*merged=*/false));
             }
             return std::move(result.error());
         }
         auto const receipt = execute_final(state);
         if (auto *const fw = block_state_.footprint_writer(); fw != nullptr) {
+            bool const had_fee = state.original().contains(
+                block_state_.footprint_fee_recipient());
+            auto const fee_info = evaluate_fee_sink_before_reward(
+                state, block_state_.footprint_fee_recipient(), had_fee);
             fw->record_tx(
                 static_cast<uint32_t>(i_),
                 extract_tx_footprint(
                     state,
+                    sender_,
                     block_state_.footprint_fee_recipient(),
-                    state.original().contains(
-                        block_state_.footprint_fee_recipient()),
+                    fee_info,
+                    had_fee,
                     /*merged=*/true));
         }
         block_state_.merge(state);
-        if (block_state_.parallel_fee_enabled() &&
-            state.original().contains(block_state_.fee_recipient())) {
-            block_state_.mark_fee_flushed_through(i_ + 1);
+        if (block_state_.parallel_fee_enabled()) {
+            auto const *const pcs = block_state_.parallel_commit_system();
+            bool const synced =
+                pcs != nullptr
+                    ? pcs->must_sync_fee_recipient(static_cast<uint32_t>(i_))
+                    : state.original().contains(block_state_.fee_recipient());
+            if (synced) {
+                block_state_.mark_fee_flushed_through(i_ + 1);
+            }
         }
         return receipt;
     }

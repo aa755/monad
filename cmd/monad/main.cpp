@@ -160,6 +160,7 @@ try {
     std::string statesync;
     fs::path chain_rlp_path;
     bool parallel_commit = false;
+    bool exec_gate = false;
     fs::path ideal_footprints_path;
     fs::path record_footprints_path;
     auto log_level = quill::LogLevel::Info;
@@ -230,6 +231,10 @@ try {
         "--parallel-commit,--parallel_commit",
         parallel_commit,
         "enable parallel out-of-order transaction commits");
+    cli.add_flag(
+        "--exec-gate,--exec_gate",
+        exec_gate,
+        "gate speculative fiber execution on hard RAW conflict edges");
     cli.add_option(
         "--ideal-footprints,--ideal_footprints",
         ideal_footprints_path,
@@ -475,7 +480,11 @@ try {
 
     parallel_commit_runtime_config().reset_stats();
     ScopedParallelCommitConfig const par_commit_scope{
-        parallel_commit, footprint_reader.get(), footprint_writer.get()};
+        parallel_commit,
+        footprint_reader.get(),
+        footprint_writer.get(),
+        {},
+        exec_gate};
 
     auto const start_time = std::chrono::steady_clock::now();
 
