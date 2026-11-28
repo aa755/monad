@@ -263,6 +263,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
 
         thread_local std::vector<TxFootprintView> footprint_views;
         thread_local std::vector<TxFootprint> owned_footprints;
+        thread_local std::vector<PrestateGuard> prestate_guards;
+        prestate_guards.clear();
         if (pcfg.custom_provider) {
             owned_footprints = pcfg.custom_provider(
                 header, transactions, senders, authorities);
@@ -278,74 +280,61 @@ Result<std::vector<Receipt>> execute_block_transactions(
             }
         }
         else if (pcfg.static_summaries != nullptr) {
-            // Parallel io_uring pre-warm of cold top-level recipients & contract
-            // bytecodes before static footprint instantiation (note: senders[i]
-            // are unconditionally emitted without DB lookup, so they overlap with
-            // EVM execution rather than waiting at this pre-block barrier):
-            thread_local std::vector<uint32_t> cold_tx_indices;
-            cold_tx_indices.clear();
+            // Parallel io_uring pre-warm of deduplicated cold top-level
+            // recipients (`*tx.to`) so cold EOA transfers are predicted finite
+            // without per-tx serial disk waits:
+            struct ColdTarget
+            {
+                Address addr{};
+                uint32_t first_idx{0};
+            };
+            thread_local std::vector<ColdTarget> cold_targets;
+            cold_targets.clear();
             for (uint32_t i = 0; i < txn_count; ++i) {
+                if (!transactions[i].to.has_value()) {
+                    continue;
+                }
+                Address const &to = *transactions[i].to;
                 std::optional<Account> tmp;
                 bool need = false;
-                if (transactions[i].to.has_value()) {
-                    if (!block_state.try_read_account_cached(
-                            *transactions[i].to, tmp)) {
-                        need = true;
-                    }
-                    else if (
-                        tmp.has_value() && tmp->code_hash != NULL_HASH &&
-                        pcfg.static_summaries->find(tmp->code_hash) ==
-                            nullptr &&
-                        block_state.try_find_intercode_cached(
-                            tmp->code_hash) == nullptr) {
-                        need = true;
-                    }
+                if (!block_state.try_read_account_cached(to, tmp)) {
+                    need = true;
                 }
-                if (!need) {
-                    for (auto const &ae : transactions[i].access_list) {
-                        if (!block_state.try_read_account_cached(ae.a, tmp)) {
-                            need = true;
+                else if (
+                    tmp.has_value() && tmp->code_hash != NULL_HASH &&
+                    pcfg.static_summaries->find(tmp->code_hash) == nullptr &&
+                    block_state.try_find_intercode_cached(tmp->code_hash) ==
+                        nullptr) {
+                    need = true;
+                }
+                if (need) {
+                    bool dup = false;
+                    for (auto const &ct : cold_targets) {
+                        if (ct.addr == to) {
+                            dup = true;
                             break;
                         }
                     }
-                }
-                if (need) {
-                    cold_tx_indices.push_back(i);
+                    if (!dup) {
+                        cold_targets.push_back(ColdTarget{to, i});
+                    }
                 }
             }
-            if (!cold_tx_indices.empty()) {
+            if (!cold_targets.empty()) {
                 BlockCompletionLatch prewarm_latch{
-                    .remaining =
-                        static_cast<uint32_t>(cold_tx_indices.size())};
-                for (uint32_t const idx : cold_tx_indices) {
+                    .remaining = static_cast<uint32_t>(cold_targets.size())};
+                for (auto const &ct : cold_targets) {
                     priority_pool.submit(
-                        idx,
-                        [idx,
+                        ct.first_idx,
+                        [addr = ct.addr,
                          &block_state,
-                         &transactions,
                          summaries = pcfg.static_summaries,
                          &prewarm_latch]() {
-                            auto const &tx = transactions[idx];
-                            if (tx.to.has_value()) {
-                                auto const acct =
-                                    block_state.read_account(*tx.to);
-                                if (acct.has_value() &&
-                                    acct->code_hash != NULL_HASH &&
-                                    summaries->find(acct->code_hash) ==
-                                        nullptr) {
-                                    (void)block_state.read_code(
-                                        acct->code_hash);
-                                }
-                            }
-                            for (auto const &ae : tx.access_list) {
-                                auto const acct =
-                                    block_state.read_account(ae.a);
-                                if (acct.has_value()) {
-                                    for (auto const &k : ae.keys) {
-                                        (void)block_state.read_storage(
-                                            ae.a, acct->incarnation, k);
-                                    }
-                                }
+                            auto const acct = block_state.read_account(addr);
+                            if (acct.has_value() &&
+                                acct->code_hash != NULL_HASH &&
+                                summaries->find(acct->code_hash) == nullptr) {
+                                (void)block_state.read_code(acct->code_hash);
                             }
                             prewarm_latch.count_down();
                         });
@@ -372,7 +361,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
                 senders,
                 authorities,
                 owned_footprints,
-                pcfg.static_stats);
+                pcfg.static_stats,
+                &prestate_guards);
             MONAD_ASSERT(owned_footprints.size() == txn_count);
 
             bool fallback_to_ideal = false;
@@ -386,7 +376,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
                         header.number,
                         transactions,
                         owned_footprints,
-                        ideal_views);
+                        ideal_views,
+                        prestate_guards);
                     if (pcfg.static_stats != nullptr) {
                         pcfg.static_stats->verified_blocks.fetch_add(
                             1u, std::memory_order_relaxed);
@@ -397,6 +388,7 @@ Result<std::vector<Receipt>> execute_block_transactions(
                     }
                     if (viol > 0) {
                         footprint_views = ideal_views;
+                        prestate_guards.clear();
                         fallback_to_ideal = true;
                     }
                 }
@@ -435,7 +427,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
             pcfg.exec_gate,
             /*strict_account_exec_gate=*/false,
             block_state.fee_recipient_initially_dead(),
-            block_state.fee_recipient_immortal_eoa()};
+            block_state.fee_recipient_immortal_eoa(),
+            prestate_guards};
         auto const dag_ns =
             static_cast<uint64_t>(std::chrono::duration_cast<
                                       std::chrono::nanoseconds>(
@@ -563,6 +556,15 @@ Result<std::vector<Receipt>> execute_block_transactions(
                     ctx->pcs->wait_for_commit_ready(i);
                     ctx->exceptions[i] = current_exception;
                 }
+                else if (
+                    ctx->pcs->is_infinite_tx(i) &&
+                    !ctx->pcs->serial_fallback_active() &&
+                    !ctx->pcs->prestate_guards().empty()) {
+                    if (MONAD_UNLIKELY(!ctx->block_state.check_prestate_guards(
+                            i, ctx->pcs->prestate_guards()))) {
+                        ctx->pcs->activate_serial_fallback(i + 1u);
+                    }
+                }
                 ctx->pcs->on_tx_committed(i);
                 ctx->latch->count_down();
             };
@@ -596,17 +598,24 @@ Result<std::vector<Receipt>> execute_block_transactions(
         pcfg.fee_sync_txs.fetch_add(
             pcs.fee_sync_txs(), std::memory_order_relaxed);
         pcfg.dag_build_ns.fetch_add(dag_ns, std::memory_order_relaxed);
+        if (pcs.serial_fallback_active()) {
+            pcfg.serial_fallback_blocks.fetch_add(
+                1u, std::memory_order_relaxed);
+        }
     }
     else {
         if (txn_count > 0 && pcfg.static_summaries != nullptr &&
             pcfg.verify_ideal_reader != nullptr) {
             thread_local std::vector<TxFootprint> seq_static_fps;
             thread_local std::vector<TxFootprintView> seq_ideal_views;
+            thread_local std::vector<PrestateGuard> seq_guards;
             BlockStaticEnv const static_env{
                 .chain_id = chain.get_chain_id(),
                 .is_monad_chain = ::monad::is_monad_trait_v<traits>,
                 .eip_3651_active = traits::eip_3651_active(),
+                .eip_6780_active = traits::eip_6780_active(),
                 .eip_7702_active = traits::eip_7702_active(),
+                .eip_8246_active = traits::eip_8246_active(),
                 .eip_2935_active = traits::eip_2935_active(),
                 .is_pure_precompile = &::monad::is_eth_precompile<traits>,
                 .fee_recipient = fee_recipient};
@@ -619,7 +628,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
                 senders,
                 authorities,
                 seq_static_fps,
-                pcfg.static_stats);
+                pcfg.static_stats,
+                &seq_guards);
             if (pcfg.verify_ideal_reader->load_block_views(
                     header.number,
                     static_cast<uint32_t>(txn_count),
@@ -628,7 +638,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
                     header.number,
                     transactions,
                     seq_static_fps,
-                    seq_ideal_views);
+                    seq_ideal_views,
+                    seq_guards);
                 if (pcfg.static_stats != nullptr) {
                     pcfg.static_stats->verified_blocks.fetch_add(
                         1u, std::memory_order_relaxed);

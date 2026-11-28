@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 MONAD_NAMESPACE_BEGIN
@@ -39,6 +40,7 @@ MONAD_NAMESPACE_BEGIN
 class State;
 class ParallelCommitSystem;
 class IdealFootprintWriter;
+struct PrestateGuard;
 
 using SelfDestructStorageReads = ankerl::unordered_dense::segmented_map<
     Address, ankerl::unordered_dense::segmented_set<bytes32_t>>;
@@ -103,6 +105,9 @@ public:
 
     vm::SharedIntercode
     try_find_intercode_cached(bytes32_t const &code_hash) const;
+
+    [[nodiscard]] bool check_prestate_guards(
+        uint32_t committed_tx, std::span<PrestateGuard const> guards) const;
 
     bool can_merge(State &) const;
 

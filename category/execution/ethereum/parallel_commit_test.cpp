@@ -1613,3 +1613,389 @@ TYPED_TEST(TraitsTest, LiveStaticAnalysisParallelCommitAndSoundnessDifferential)
     std::filesystem::remove(fp_path);
     std::filesystem::remove(sum_path);
 }
+
+TYPED_TEST(
+    TraitsTest, MidBlockInfiniteProxyUpgradeTriggersSerialFallbackSoundly)
+{
+    using Trait = typename TestFixture::Trait;
+
+    auto const impl_v1_code = build_erc20_impl_bytecode();
+    auto const impl_v1_hash = to_bytes(keccak256(impl_v1_code));
+    auto const impl_v1_icode = vm::make_shared_intercode(impl_v1_code);
+
+    // impl_v2: same transfer(to, amt) selector 0xa9059cbb, PLUS writes an extra
+    // audit slot 0x7777 := 1 AND credits COINBASE with 0 (or touches slot 0x7777
+    // which impl_v1 NEVER touched!). If tx 1..15 committed out-of-order using
+    // impl_v1 footprints without serial fallback, they would race on slot 0x7777!
+    byte_string impl_v2_code = impl_v1_code;
+    {
+        // Replace the RETURN(0, 32) at the end of transfer() with:
+        // SSTORE(0x77, SLOAD(0x77) + 1); RETURN(0, 32)
+        // Build clean impl_v2 directly:
+        byte_string c{};
+        auto const push1 = [&](uint8_t v) {
+            c.push_back(0x60);
+            c.push_back(v);
+        };
+        auto const op = [&](uint8_t b) { c.push_back(b); };
+        // Increment shared slot 0x77: SSTORE(0x77, SLOAD(0x77) + 1)
+        push1(0x77);
+        op(0x54); // SLOAD(0x77)
+        push1(0x01);
+        op(0x01); // + 1
+        push1(0x77);
+        op(0x55); // SSTORE(0x77)
+        // Also credit CALLDATALOAD(4) slot:
+        push1(0x04);
+        op(0x35);
+        push1(0x60);
+        op(0x1b);
+        push1(0x60);
+        op(0x1c);
+        push1(0x00);
+        op(0x52);
+        push1(0x02);
+        push1(0x20);
+        op(0x52);
+        push1(0x40);
+        push1(0x00);
+        op(0x20); // to_slot
+        op(0x80);
+        op(0x54);
+        push1(0x24);
+        op(0x35);
+        op(0x01);
+        op(0x90);
+        op(0x55);
+        op(0x00); // STOP
+        impl_v2_code = std::move(c);
+    }
+    auto const impl_v2_hash = to_bytes(keccak256(impl_v2_code));
+    auto const impl_v2_icode = vm::make_shared_intercode(impl_v2_code);
+
+    auto const proxy_code = build_proxy_bytecode();
+    auto const proxy_hash = to_bytes(keccak256(proxy_code));
+    auto const proxy_icode = vm::make_shared_intercode(proxy_code);
+
+    // Unanalyzable (infinite) upgrader contract: uses GAS-dependent target or
+    // SLOAD-loaded target from uncached/dynamic slot + CREATE(0,0,0) so both
+    // Stage 1 and Stage 2 mark tx 0 as `infinite = true`, then calls
+    // proxy.upgradeTo(impl_v2)!
+    static constexpr Address beneficiary = make_addr(0xbeef99);
+    static constexpr Address proxy_addr = make_addr(0xee55);
+    static constexpr Address impl_v1_addr = make_addr(0xee56);
+    static constexpr Address impl_v2_addr = make_addr(0xee57);
+    static constexpr Address upgrader_addr = make_addr(0xee58);
+
+    byte_string upgrader_code{};
+    {
+        auto const push1 = [&](uint8_t v) {
+            upgrader_code.push_back(0x60);
+            upgrader_code.push_back(v);
+        };
+        auto const push20 = [&](Address const &a) {
+            upgrader_code.push_back(0x73);
+            upgrader_code.insert(upgrader_code.end(), a.bytes, a.bytes + 20);
+        };
+        auto const push4 = [&](uint32_t v) {
+            upgrader_code.push_back(0x63);
+            upgrader_code.push_back(static_cast<uint8_t>((v >> 24) & 0xff));
+            upgrader_code.push_back(static_cast<uint8_t>((v >> 16) & 0xff));
+            upgrader_code.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+            upgrader_code.push_back(static_cast<uint8_t>(v & 0xff));
+        };
+        auto const op = [&](uint8_t b) { upgrader_code.push_back(b); };
+
+        // Dummy CREATE(0, 0, 0); POP -> forces infinite = true in static engine!
+        push1(0x00);
+        push1(0x00);
+        push1(0x00);
+        op(0xf0); // CREATE
+        op(0x50); // POP
+
+        // mem[0..3] = 0x3659cfe6, mem[4..35] = impl_v2_addr
+        push4(0x3659cfe6u);
+        push1(0xe0);
+        op(0x1b);
+        push1(0x00);
+        op(0x52);
+        push20(impl_v2_addr);
+        push1(0x04);
+        op(0x52);
+
+        // CALL(GAS, proxy_addr, 0, 0, 36, 0, 0); POP; STOP
+        push1(0x00);
+        push1(0x00);
+        push1(0x24);
+        push1(0x00);
+        push1(0x00);
+        push20(proxy_addr);
+        op(0x5a);
+        op(0xf1);
+        op(0x50);
+        op(0x00);
+    }
+    auto const upgrader_hash = to_bytes(keccak256(upgrader_code));
+    auto const upgrader_icode = vm::make_shared_intercode(upgrader_code);
+
+    constexpr size_t NUM_TXS = 14;
+    auto const init_db = [&](TrieDb &tdb) {
+        bytes32_t const impl_slot = store_be_as<bytes32_t>(uint256_t{0x99});
+        bytes32_t const impl_val = store_be_as<bytes32_t>(
+            vm::runtime::uint256_from_address(impl_v1_addr));
+        StateDeltas deltas{
+            {beneficiary,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 1_ether, .code_hash = NULL_HASH, .nonce = 1}}}},
+            {impl_v1_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = impl_v1_hash, .nonce = 1}}}},
+            {impl_v2_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = impl_v2_hash, .nonce = 1}}}},
+            {upgrader_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = upgrader_hash, .nonce = 1}}}},
+            {proxy_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = proxy_hash, .nonce = 1}},
+                 .storage = {{impl_slot, {bytes32_t{}, impl_val}}}}},
+            {WITHDRAWAL_REQUEST_ADDRESS,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = SYSTEM_STUB_CODE_HASH, .nonce = 1}}}},
+            {CONSOLIDATION_REQUEST_ADDRESS,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = SYSTEM_STUB_CODE_HASH, .nonce = 1}}}}};
+        for (size_t i = 0; i < NUM_TXS; ++i) {
+            deltas.emplace(
+                make_addr(0x6100 + i),
+                StateDelta{
+                    .account = {
+                        std::nullopt,
+                        Account{
+                            .balance = 50_ether,
+                            .code_hash = NULL_HASH,
+                            .nonce = 1}}});
+        }
+        commit_sequential(
+            tdb,
+            std::move(deltas),
+            Code{
+                {impl_v1_hash, impl_v1_icode},
+                {impl_v2_hash, impl_v2_icode},
+                {proxy_hash, proxy_icode},
+                {upgrader_hash, upgrader_icode},
+                {SYSTEM_STUB_CODE_HASH, SYSTEM_STUB_ICODE}},
+            BlockHeader{.number = 0});
+    };
+
+    static constexpr uint64_t BASE_FEE = 10'000'000'000ULL;
+    Block block{};
+    block.header.number = constants::EARLIEST_SUPPORTED_ETH_BLOCK_NUMBER;
+    block.header.beneficiary = beneficiary;
+    block.header.gas_limit = 30'000'000;
+    if constexpr (Trait::eip_1559_header_active()) {
+        block.header.base_fee_per_gas = BASE_FEE;
+    }
+    if constexpr (Trait::eip_4895_active()) {
+        block.withdrawals = std::vector<Withdrawal>{};
+    }
+    if constexpr (Trait::eip_4844_header_active()) {
+        block.header.blob_gas_used = 0;
+        block.header.excess_blob_gas = 0;
+    }
+    if constexpr (Trait::eip_4788_active()) {
+        block.header.parent_beacon_block_root = bytes32_t{};
+    }
+    if constexpr (Trait::eip_7685_active()) {
+        block.header.requests_hash = EMPTY_REQUESTS_HASH;
+    }
+    if constexpr (Trait::eip_7928_active()) {
+        block.header.block_access_list_hash = bytes32_t{};
+    }
+    if constexpr (Trait::eip_7843_active()) {
+        block.header.block_access_list_hash = bytes32_t{};
+        block.header.slot_number = 0;
+    }
+
+    std::vector<Address> senders(NUM_TXS);
+    std::vector<std::vector<std::optional<Address>>> const authorities(NUM_TXS);
+    block.transactions.resize(NUM_TXS);
+    for (size_t i = 0; i < NUM_TXS; ++i) {
+        senders[i] = make_addr(0x6100 + i);
+        Transaction tx{
+            .sc = {.signature = {.r = 1, .s = 2 + i}},
+            .nonce = 1,
+            .max_fee_per_gas = BASE_FEE + 2'000'000'000ULL,
+            .gas_limit = 200'000,
+            .value = 0,
+            .type = Trait::eip_1559_header_active() ? TransactionType::eip1559
+                                                    : TransactionType::legacy,
+            .max_priority_fee_per_gas = 1'000'000'000ULL,
+        };
+        if (i == 0) {
+            tx.to = upgrader_addr;
+        }
+        else {
+            tx.to = proxy_addr;
+            tx.data = encode_erc20_transfer(make_addr(0x9800 + i), 50 + i);
+        }
+        block.transactions[i] = std::move(tx);
+    }
+
+    auto const run_block = [&](TrieDb &tdb) {
+        BlockHashBufferFinalized block_hash_buffer;
+        block_hash_buffer.set(
+            block.header.number - 1, block.header.parent_hash);
+        vm::VM vm;
+        BlockState bs{tdb, vm};
+        BlockMetrics metrics;
+        fiber::PriorityPool pool{4, 16};
+        std::vector<std::vector<CallFrame>> call_frames(NUM_TXS);
+        std::vector<std::unique_ptr<CallTracerBase>> call_tracers;
+        std::vector<std::unique_ptr<trace::StateTracer>> state_tracers;
+        trace::StateTracer system_call_state_tracer{std::monostate{}};
+        for (size_t i = 0; i < NUM_TXS; ++i) {
+            call_tracers.emplace_back(std::make_unique<NoopCallTracer>());
+            state_tracers.emplace_back(
+                std::make_unique<trace::StateTracer>(std::monostate{}));
+        }
+        auto const senders_and_authorities =
+            combine_senders_and_authorities(senders, authorities);
+        ChainContext<Trait> const chain_ctx = [&] {
+            auto const empty = ChainContext<Trait>::debug_empty();
+            if constexpr (is_monad_trait_v<Trait>) {
+                return ChainContext<Trait>{
+                    .grandparent_senders_and_authorities =
+                        empty.grandparent_senders_and_authorities,
+                    .parent_senders_and_authorities =
+                        empty.parent_senders_and_authorities,
+                    .senders_and_authorities = senders_and_authorities,
+                    .senders = senders,
+                    .authorities = authorities};
+            }
+            else {
+                return empty;
+            }
+        }();
+        auto const receipts_res = [&] {
+            if constexpr (is_monad_trait_v<Trait>) {
+                MonadMainnet const chain{};
+                return execute_block<Trait>(
+                    chain,
+                    block,
+                    senders,
+                    authorities,
+                    bs,
+                    block_hash_buffer,
+                    pool.fiber_group(),
+                    metrics,
+                    call_tracers,
+                    state_tracers,
+                    system_call_state_tracer,
+                    chain_ctx,
+                    nullptr);
+            }
+            else {
+                EthereumMainnet const chain{};
+                return execute_block<Trait>(
+                    chain,
+                    block,
+                    senders,
+                    authorities,
+                    bs,
+                    block_hash_buffer,
+                    pool.fiber_group(),
+                    metrics,
+                    call_tracers,
+                    state_tracers,
+                    system_call_state_tracer,
+                    chain_ctx,
+                    nullptr);
+            }
+        }();
+        MONAD_ASSERT(!receipts_res.has_error());
+        bytes32_t const block_id{1};
+        auto [state, code, _] = std::move(bs).release();
+        commit_simple(
+            tdb,
+            *state,
+            code,
+            block_id,
+            BlockHeader{.number = 1},
+            receipts_res.value(),
+            call_frames,
+            senders,
+            block.transactions);
+        tdb.finalize(1, block_id);
+        tdb.set_block_and_prefix(1);
+        return receipts_res.value();
+    };
+
+    auto const fp_path =
+        std::filesystem::temp_directory_path() /
+        ("monad_static_upg_ideal_" + std::to_string(::getpid()) + ".bin");
+    mpt::Db raw_seq{std::make_unique<InMemoryMachine>()};
+    TrieDb tdb_seq{raw_seq};
+    init_db(tdb_seq);
+    std::vector<Receipt> seq_receipts;
+    {
+        IdealFootprintWriter writer{fp_path};
+        ScopedParallelCommitConfig const guard{false, nullptr, &writer};
+        seq_receipts = run_block(tdb_seq);
+        writer.flush_header();
+    }
+
+    auto const sum_path =
+        std::filesystem::temp_directory_path() /
+        ("monad_static_upg_all_" + std::to_string(::getpid()) + ".bin");
+    ASSERT_GT(build_static_summary_file(sum_path, {}, &tdb_seq, 2), 0u);
+    StaticSummaryStore store{sum_path};
+    IdealFootprintReader ideal_reader{fp_path};
+
+    mpt::Db raw_par{std::make_unique<InMemoryMachine>()};
+    TrieDb tdb_par{raw_par};
+    init_db(tdb_par);
+    StaticFootprintStats stats{};
+    auto &pcfg = parallel_commit_runtime_config();
+    pcfg.reset_stats();
+    {
+        ScopedParallelCommitConfig const guard{
+            /*enabled=*/true,
+            /*reader=*/nullptr,
+            /*writer=*/nullptr,
+            /*provider=*/{},
+            /*exec_gate=*/false,
+            &store,
+            &ideal_reader,
+            &stats};
+        auto const par_receipts = run_block(tdb_par);
+        ASSERT_EQ(par_receipts.size(), seq_receipts.size());
+        for (size_t i = 0; i < NUM_TXS; ++i) {
+            EXPECT_EQ(par_receipts[i].status, seq_receipts[i].status);
+            EXPECT_EQ(par_receipts[i].gas_used, seq_receipts[i].gas_used);
+        }
+    }
+
+    EXPECT_EQ(tdb_par.state_root(), tdb_seq.state_root());
+    EXPECT_EQ(stats.soundness_violations.load(), 0u);
+    EXPECT_EQ(stats.predicted_txs.load(), NUM_TXS - 1u);
+    EXPECT_EQ(pcfg.serial_fallback_blocks.load(), 1u);
+
+    std::filesystem::remove(fp_path);
+    std::filesystem::remove(sum_path);
+}

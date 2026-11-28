@@ -27,6 +27,7 @@
 #include <category/execution/ethereum/core/transaction.hpp>
 #include <category/execution/ethereum/core/withdrawal.hpp>
 #include <category/execution/ethereum/db/db.hpp>
+#include <category/execution/ethereum/parallel_commit_system.hpp>
 #include <category/execution/ethereum/state2/block_state.hpp>
 #include <category/execution/ethereum/state2/fmt/state_deltas_fmt.hpp>
 #include <category/execution/ethereum/state2/state_deltas.hpp>
@@ -208,6 +209,51 @@ BlockState::try_find_intercode_cached(bytes32_t const &code_hash) const
         }
     }
     return db_.try_read_code_cached(code_hash);
+}
+
+bool BlockState::check_prestate_guards(
+    uint32_t const committed_tx,
+    std::span<PrestateGuard const> const guards) const
+{
+    if (!state_) {
+        return true;
+    }
+    for (auto const &g : guards) {
+        if (g.max_tx_idx <= committed_tx) {
+            continue;
+        }
+        StateDeltas::const_accessor it{};
+        if (!state_->find(it, g.addr)) {
+            continue;
+        }
+        auto const &acct = it->second.account.second;
+        switch (g.kind) {
+        case PrestateGuardKind::AccountDead:
+            if (!is_dead(acct)) {
+                return false;
+            }
+            break;
+        case PrestateGuardKind::AccountSameCodeAndIncarnation:
+            if (is_dead(acct) || acct->incarnation != g.expected_incarnation ||
+                acct->code_hash != g.expected_hash_or_val) {
+                return false;
+            }
+            break;
+        case PrestateGuardKind::SlotUnchanged: {
+            if (!acct.has_value() ||
+                acct->incarnation != g.expected_incarnation) {
+                return false;
+            }
+            StorageDeltas::const_accessor sit{};
+            if (it->second.storage.find(sit, g.slot) &&
+                sit->second.second != g.expected_hash_or_val) {
+                return false;
+            }
+            break;
+        }
+        }
+    }
+    return true;
 }
 
 bool BlockState::can_merge(State &state) const

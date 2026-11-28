@@ -351,7 +351,8 @@ ParallelCommitSystem::ParallelCommitSystem(
     Address const &fee_recipient, bool const enable_exec_gate,
     bool const strict_account_exec_gate,
     bool const fee_recipient_initially_dead,
-    bool const fee_recipient_immortal_eoa)
+    bool const fee_recipient_immortal_eoa,
+    std::span<PrestateGuard const> const prestate_guards)
     : txn_count_{txn_count}
     , enable_exec_gate_{enable_exec_gate}
     , pending_deps_{std::make_unique<std::atomic<uint32_t>[]>(txn_count)}
@@ -360,6 +361,8 @@ ParallelCommitSystem::ParallelCommitSystem(
           static_cast<size_t>(txn_count) + 1u)}
     , must_sync_fee_recipient_{
           std::make_unique_for_overwrite<uint8_t[]>(txn_count)}
+    , is_infinite_tx_{std::make_unique_for_overwrite<uint8_t[]>(txn_count)}
+    , prestate_guards_{prestate_guards.begin(), prestate_guards.end()}
 {
     init_from_views(
         footprints,
@@ -374,7 +377,8 @@ ParallelCommitSystem::ParallelCommitSystem(
     Address const &fee_recipient, bool const enable_exec_gate,
     bool const strict_account_exec_gate,
     bool const fee_recipient_initially_dead,
-    bool const fee_recipient_immortal_eoa)
+    bool const fee_recipient_immortal_eoa,
+    std::span<PrestateGuard const> const prestate_guards)
     : txn_count_{txn_count}
     , enable_exec_gate_{enable_exec_gate}
     , pending_deps_{std::make_unique<std::atomic<uint32_t>[]>(txn_count)}
@@ -383,6 +387,8 @@ ParallelCommitSystem::ParallelCommitSystem(
           static_cast<size_t>(txn_count) + 1u)}
     , must_sync_fee_recipient_{
           std::make_unique_for_overwrite<uint8_t[]>(txn_count)}
+    , is_infinite_tx_{std::make_unique_for_overwrite<uint8_t[]>(txn_count)}
+    , prestate_guards_{prestate_guards.begin(), prestate_guards.end()}
 {
     MONAD_ASSERT(footprints.size() == txn_count);
     std::vector<TxFootprintView> views(txn_count);
@@ -413,6 +419,7 @@ void ParallelCommitSystem::init_from_views(
 
     if (txn_count > 0) {
         std::memset(must_sync_fee_recipient_.get(), 0, txn_count);
+        std::memset(is_infinite_tx_.get(), 0, txn_count);
     }
 
     if (enable_exec_gate_) {
@@ -469,6 +476,7 @@ void ParallelCommitSystem::init_from_views(
 
     for (uint32_t i = 0; i < txn_count; ++i) {
         auto const &fp = footprints[i];
+        is_infinite_tx_[i] = fp.infinite ? 1u : 0u;
         uint32_t const stamp = i + 1u;
         sc.deps_buf.clear();
         if (enable_exec_gate_) {
@@ -684,22 +692,42 @@ void ParallelCommitSystem::init_from_views(
     }
 }
 
+void ParallelCommitSystem::activate_serial_fallback(
+    uint32_t const next_tx) noexcept
+{
+    {
+        std::lock_guard<boost::fibers::mutex> const lk{serial_waiter_.mtx};
+        if (!serial_fallback_.load(std::memory_order_relaxed)) {
+            serial_cursor_.store(next_tx, std::memory_order_release);
+            serial_fallback_.store(true, std::memory_order_release);
+        }
+    }
+    serial_waiter_.cv.notify_all();
+}
+
 void ParallelCommitSystem::wait_for_commit_ready(uint32_t const i) noexcept
 {
-    if (MONAD_LIKELY(
-            (pending_deps_[i].load(std::memory_order_acquire) & COUNT_MASK) ==
+    if (MONAD_UNLIKELY(
+            (pending_deps_[i].load(std::memory_order_acquire) & COUNT_MASK) !=
             0u)) {
-        return;
+        auto &slot = commit_waiters_[i];
+        std::unique_lock<boost::fibers::mutex> lk{slot.mtx};
+        uint32_t const prev =
+            pending_deps_[i].fetch_or(WAIT_BIT, std::memory_order_acq_rel);
+        if ((prev & COUNT_MASK) != 0u) {
+            slot.cv.wait(lk, [this, i] {
+                return (pending_deps_[i].load(std::memory_order_acquire) &
+                        COUNT_MASK) == 0u;
+            });
+        }
     }
-    auto &slot = commit_waiters_[i];
-    std::unique_lock<boost::fibers::mutex> lk{slot.mtx};
-    uint32_t const prev =
-        pending_deps_[i].fetch_or(WAIT_BIT, std::memory_order_acq_rel);
-    if ((prev & COUNT_MASK) != 0u) {
-        slot.cv.wait(lk, [this, i] {
-            return (pending_deps_[i].load(std::memory_order_acquire) &
-                    COUNT_MASK) == 0u;
-        });
+    if (MONAD_UNLIKELY(serial_fallback_.load(std::memory_order_acquire))) {
+        if (serial_cursor_.load(std::memory_order_acquire) != i) {
+            std::unique_lock<boost::fibers::mutex> lk{serial_waiter_.mtx};
+            serial_waiter_.cv.wait(lk, [this, i] {
+                return serial_cursor_.load(std::memory_order_acquire) == i;
+            });
+        }
     }
 }
 
@@ -754,6 +782,19 @@ void ParallelCommitSystem::on_tx_committed(uint32_t const i) noexcept
                 }
                 slot.cv.notify_one();
             }
+        }
+    }
+    if (MONAD_UNLIKELY(serial_fallback_.load(std::memory_order_acquire))) {
+        bool advanced = false;
+        {
+            std::lock_guard<boost::fibers::mutex> const lk{serial_waiter_.mtx};
+            if (serial_cursor_.load(std::memory_order_relaxed) == i) {
+                serial_cursor_.store(i + 1u, std::memory_order_release);
+                advanced = true;
+            }
+        }
+        if (advanced) {
+            serial_waiter_.cv.notify_all();
         }
     }
 }
@@ -1004,6 +1045,8 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
     uint64_t const fee_sync = fee_sync_txs.load(std::memory_order_relaxed);
     uint64_t const build_us =
         dag_build_ns.load(std::memory_order_relaxed) / 1'000u;
+    uint64_t const fallbacks =
+        serial_fallback_blocks.load(std::memory_order_relaxed);
     double const unblocked_pct =
         txs > 0 ? (100.0 * static_cast<double>(unblocked) /
                    static_cast<double>(txs))
@@ -1015,7 +1058,7 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
     return std::format(
         ", par_commit={{blks={}, txs={}, imm_unblocked={} ({:.2f}%), "
         "exec_imm={} ({:.2f}%), edges={}, exec_edges={}, "
-        "fee_sync={}, dag_build={}us}}{}",
+        "fee_sync={}, fallbacks={}, dag_build={}us}}{}",
         blks,
         txs,
         unblocked,
@@ -1025,6 +1068,7 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
         edges,
         exec_edges,
         fee_sync,
+        fallbacks,
         build_us,
         static_stats != nullptr ? static_stats->format() : std::string{});
 }

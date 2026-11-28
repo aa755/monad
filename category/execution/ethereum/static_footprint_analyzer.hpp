@@ -305,13 +305,14 @@ struct BlockStaticEnv
 };
 
 void instantiate_block_static_footprints(
-    StaticSummaryStore const &store, BlockState &block_state,
+    StaticSummaryStore const &store, BlockState const &block_state,
     BlockHeader const &header, BlockStaticEnv const &env,
     std::span<Transaction const> transactions,
     std::span<Address const> senders,
     std::span<std::vector<std::optional<Address>> const> authorities,
     std::vector<TxFootprint> &out_footprints,
-    StaticFootprintStats *stats = nullptr);
+    StaticFootprintStats *stats = nullptr,
+    std::vector<PrestateGuard> *out_guards = nullptr);
 
 // Verifies 100% soundness of static_fps against recorded ideal_views:
 // Returns 0 if every non-infinite static footprint over-approximates its
@@ -320,6 +321,7 @@ void instantiate_block_static_footprints(
 uint64_t verify_static_footprints_against_ideal(
     uint64_t block_number, std::span<Transaction const> transactions,
     std::span<TxFootprint const> static_fps,
-    std::span<TxFootprintView const> ideal_views);
+    std::span<TxFootprintView const> ideal_views,
+    std::span<PrestateGuard const> guards = {});
 
 MONAD_NAMESPACE_END

@@ -18,6 +18,7 @@
 #include <category/core/address.hpp>
 #include <category/core/bytes.hpp>
 #include <category/core/config.hpp>
+#include <category/execution/ethereum/types/incarnation.hpp>
 
 #include <boost/fiber/condition_variable.hpp>
 #include <boost/fiber/mutex.hpp>
@@ -145,6 +146,23 @@ struct TxFootprintView
     std::span<uint64_t const> writes{};
 };
 
+enum class PrestateGuardKind : uint8_t
+{
+    AccountDead = 0,
+    AccountSameCodeAndIncarnation = 1,
+    SlotUnchanged = 2,
+};
+
+struct PrestateGuard
+{
+    Address addr{};
+    PrestateGuardKind kind{PrestateGuardKind::AccountDead};
+    uint32_t max_tx_idx{0};
+    Incarnation expected_incarnation{0, 0};
+    bytes32_t expected_hash_or_val{};
+    bytes32_t slot{};
+};
+
 struct FeeSinkDeferralInfo
 {
     bool can_defer{true};
@@ -192,6 +210,11 @@ class ParallelCommitSystem final
     std::unique_ptr<uint64_t[]> submit_priorities_{};
 
     std::unique_ptr<uint8_t[]> must_sync_fee_recipient_{};
+    std::unique_ptr<uint8_t[]> is_infinite_tx_{};
+    std::vector<PrestateGuard> prestate_guards_{};
+    std::atomic<bool> serial_fallback_{false};
+    std::atomic<uint32_t> serial_cursor_{UINT32_MAX};
+    FiberWaitSlot serial_waiter_{};
 
     void init_from_views(
         std::span<TxFootprintView const> footprints,
@@ -205,7 +228,8 @@ public:
         bool enable_exec_gate = false,
         bool strict_account_exec_gate = false,
         bool fee_recipient_initially_dead = false,
-        bool fee_recipient_immortal_eoa = true);
+        bool fee_recipient_immortal_eoa = true,
+        std::span<PrestateGuard const> prestate_guards = {});
 
     ParallelCommitSystem(
         uint32_t txn_count, std::span<TxFootprint const> footprints,
@@ -213,18 +237,43 @@ public:
         bool enable_exec_gate = false,
         bool strict_account_exec_gate = false,
         bool fee_recipient_initially_dead = false,
-        bool fee_recipient_immortal_eoa = true);
+        bool fee_recipient_immortal_eoa = true,
+        std::span<PrestateGuard const> prestate_guards = {});
 
     ParallelCommitSystem(ParallelCommitSystem const &) = delete;
     ParallelCommitSystem &operator=(ParallelCommitSystem const &) = delete;
 
     [[nodiscard]] bool is_ready(uint32_t const i) const noexcept
     {
+        if (serial_fallback_.load(std::memory_order_acquire)) {
+            uint32_t const cur = serial_cursor_.load(std::memory_order_acquire);
+            if (cur != i) {
+                return cur > i;
+            }
+        }
         return (pending_deps_[i].load(std::memory_order_acquire) & COUNT_MASK) ==
                0u;
     }
 
     void wait_for_commit_ready(uint32_t i) noexcept;
+
+    [[nodiscard]] bool is_infinite_tx(uint32_t const i) const noexcept
+    {
+        return is_infinite_tx_[i] != 0;
+    }
+
+    [[nodiscard]] bool serial_fallback_active() const noexcept
+    {
+        return serial_fallback_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] std::span<PrestateGuard const>
+    prestate_guards() const noexcept
+    {
+        return prestate_guards_;
+    }
+
+    void activate_serial_fallback(uint32_t next_tx) noexcept;
 
     [[nodiscard]] bool exec_gate_enabled() const noexcept
     {
@@ -248,7 +297,8 @@ public:
 
     [[nodiscard]] bool must_sync_fee_recipient(uint32_t const i) const noexcept
     {
-        return must_sync_fee_recipient_[i] != 0;
+        return must_sync_fee_recipient_[i] != 0 ||
+               serial_fallback_.load(std::memory_order_acquire);
     }
 
     void on_tx_committed(uint32_t i) noexcept;
@@ -368,6 +418,7 @@ struct ParallelCommitRuntimeConfig
     std::atomic<uint64_t> total_exec_dag_edges{0};
     std::atomic<uint64_t> fee_sync_txs{0};
     std::atomic<uint64_t> dag_build_ns{0};
+    std::atomic<uint64_t> serial_fallback_blocks{0};
 
     void reset_stats() noexcept
     {
@@ -379,6 +430,7 @@ struct ParallelCommitRuntimeConfig
         total_exec_dag_edges.store(0, std::memory_order_relaxed);
         fee_sync_txs.store(0, std::memory_order_relaxed);
         dag_build_ns.store(0, std::memory_order_relaxed);
+        serial_fallback_blocks.store(0, std::memory_order_relaxed);
     }
 
     [[nodiscard]] std::string format_stats() const;

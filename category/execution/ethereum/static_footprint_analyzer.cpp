@@ -1868,6 +1868,24 @@ namespace
         }
     };
 
+    struct GuardDedupKey
+    {
+        Address addr{};
+        PrestateGuardKind kind{PrestateGuardKind::AccountDead};
+        bytes32_t slot{};
+        bool operator==(GuardDedupKey const &) const noexcept = default;
+    };
+
+    struct GuardDedupKeyHash
+    {
+        using is_avalanching = void;
+        size_t operator()(GuardDedupKey const &k) const noexcept
+        {
+            uint64_t const h = hash_slot_key(k.addr, k.slot);
+            return fp_mix64(h ^ (static_cast<uint64_t>(k.kind) << 56));
+        }
+    };
+
     struct BlockDirtyTracker
     {
         bool has_prior_inf{false};
@@ -1877,6 +1895,8 @@ namespace
             created_or_meta_dirty_accts{};
         ankerl::unordered_dense::set<Address, AddressHash>
             balance_debited_accts{};
+        ankerl::unordered_dense::map<GuardDedupKey, uint32_t, GuardDedupKeyHash>
+            guard_index{};
 
         void clear()
         {
@@ -1884,14 +1904,12 @@ namespace
             dirty_slots.clear();
             created_or_meta_dirty_accts.clear();
             balance_debited_accts.clear();
+            guard_index.clear();
         }
 
         [[nodiscard]] bool
         is_slot_dirty(Address const &addr, bytes32_t const &slot) const noexcept
         {
-            if (has_prior_inf) {
-                return true;
-            }
             if (created_or_meta_dirty_accts.contains(addr)) {
                 return true;
             }
@@ -1906,6 +1924,7 @@ namespace
         std::vector<DirtySlotKey> written_slots{};
         std::vector<Address> meta_dirty_accts{};
         std::vector<Address> debited_accts{};
+        std::vector<PrestateGuard> guards{};
     };
 
     // Symbolic calldata passed to subcalls when some words are Known and others
@@ -1978,10 +1997,12 @@ namespace
     struct Instantiator
     {
         StaticSummaryStore const &store;
-        BlockState &block_state;
+        BlockState const &block_state;
         BlockHeader const &header;
         BlockStaticEnv const &env;
         BlockDirtyTracker const &block_dirty;
+        uint32_t tx_index{0};
+        bool allow_prestate_guards{false};
 
         TxFootprint fp{};
         TxPendingDirty pending_dirty{};
@@ -1995,6 +2016,12 @@ namespace
         {
             return env.is_pure_precompile != nullptr &&
                    env.is_pure_precompile(a);
+        }
+
+        void emit_guard(PrestateGuard g)
+        {
+            g.max_tx_idx = tx_index;
+            pending_dirty.guards.push_back(g);
         }
 
         void mark_inf(bool const cache_miss = false) noexcept
@@ -2027,19 +2054,17 @@ namespace
         {
             ResolvedAccount r{};
             if (!block_state.try_read_account_cached(addr, r.acct)) {
-                r.acct = block_state.read_account(addr);
+                r.status = AcctStatus::CacheMiss;
+                return r;
             }
 
             if (r.acct.has_value() && r.acct->code_hash != NULL_HASH) {
                 r.contract = store.find(r.acct->code_hash);
                 if (r.contract == nullptr) {
-                    auto icode =
-                        block_state.try_find_intercode_cached(r.acct->code_hash);
-                    if (icode == nullptr) {
-                        icode =
-                            block_state.read_code(r.acct->code_hash)->intercode();
-                    }
-                    if (icode != nullptr) {
+                    if (auto icode =
+                            block_state.try_find_intercode_cached(
+                                r.acct->code_hash);
+                        icode != nullptr) {
                         r.contract = store.find_or_analyze(
                             r.acct->code_hash,
                             {icode->code(), *icode->code_size()});
@@ -2048,11 +2073,19 @@ namespace
             }
 
             if (is_dead(r.acct)) {
-                if (block_dirty.has_prior_inf ||
-                    block_dirty.created_or_meta_dirty_accts.contains(addr)) {
+                if (block_dirty.created_or_meta_dirty_accts.contains(addr) ||
+                    (addr == env.fee_recipient && tx_index > 0)) {
+                    r.status = AcctStatus::UnknownMaybeCreatedOrDestroyed;
+                }
+                else if (block_dirty.has_prior_inf && !allow_prestate_guards) {
                     r.status = AcctStatus::UnknownMaybeCreatedOrDestroyed;
                 }
                 else {
+                    if (block_dirty.has_prior_inf) {
+                        emit_guard(PrestateGuard{
+                            .addr = addr,
+                            .kind = PrestateGuardKind::AccountDead});
+                    }
                     r.status = AcctStatus::KnownDead;
                 }
                 return r;
@@ -2060,26 +2093,30 @@ namespace
 
             // Account is alive in pre-block state! Could an earlier tx in this
             // block have destroyed it or changed its code_hash?
-            if (env.eip_7702_active &&
-                block_dirty.created_or_meta_dirty_accts.contains(addr)) {
+            if (block_dirty.created_or_meta_dirty_accts.contains(addr)) {
                 r.status = AcctStatus::UnknownMaybeCreatedOrDestroyed;
                 return r;
             }
 
             if (r.acct->code_hash == NULL_HASH) {
-                // Alive EOA: if nonce > 0, EIP-684 guarantees CREATE/CREATE2
-                // can NEVER deploy code here and it can NEVER become dead!
+                // Alive EOA: if nonce > 0 (and not EIP-7702 delegated), EIP-684
+                // guarantees CREATE/CREATE2 can NEVER deploy code here and it
+                // can NEVER become dead!
                 if (r.acct->nonce > 0) {
                     r.status = AcctStatus::KnownAliveImmutableMeta;
                 }
-                else if (
-                    block_dirty.has_prior_inf ||
-                    block_dirty.created_or_meta_dirty_accts.contains(addr)) {
-                    // Balance > 0, nonce == 0: CREATE2 could theoretically
-                    // deploy code at this address if a prior tx ran CREATE2!
+                else if (block_dirty.has_prior_inf && !allow_prestate_guards) {
                     r.status = AcctStatus::UnknownMaybeCreatedOrDestroyed;
                 }
                 else {
+                    if (block_dirty.has_prior_inf) {
+                        emit_guard(PrestateGuard{
+                            .addr = addr,
+                            .kind = PrestateGuardKind::
+                                AccountSameCodeAndIncarnation,
+                            .expected_incarnation = r.acct->incarnation,
+                            .expected_hash_or_val = r.acct->code_hash});
+                    }
                     r.status = AcctStatus::KnownAliveImmutableMeta;
                 }
                 return r;
@@ -2094,27 +2131,26 @@ namespace
                 return r;
             }
 
-            if (r.contract == nullptr) {
-                if (block_dirty.has_prior_inf) {
-                    r.status = AcctStatus::UnknownMaybeCreatedOrDestroyed;
-                }
-                else {
-                    r.status = AcctStatus::KnownAliveMutableMeta;
-                }
+            if (r.contract != nullptr && !r.contract->can_be_destroyed) {
+                r.status = AcctStatus::KnownAliveImmutableMeta;
                 return r;
             }
 
-            if (!r.contract->can_be_destroyed) {
-                r.status = AcctStatus::KnownAliveImmutableMeta;
+            if (block_dirty.has_prior_inf) {
+                if (!allow_prestate_guards) {
+                    r.status = AcctStatus::UnknownMaybeCreatedOrDestroyed;
+                    return r;
+                }
+                emit_guard(PrestateGuard{
+                    .addr = addr,
+                    .kind = PrestateGuardKind::AccountSameCodeAndIncarnation,
+                    .expected_incarnation = r.acct->incarnation,
+                    .expected_hash_or_val = r.acct->code_hash});
             }
-            else if (
-                block_dirty.has_prior_inf ||
-                block_dirty.created_or_meta_dirty_accts.contains(addr)) {
-                r.status = AcctStatus::UnknownMaybeCreatedOrDestroyed;
-            }
-            else {
-                r.status = AcctStatus::KnownAliveMutableMeta;
-            }
+
+            r.status = (r.contract != nullptr)
+                           ? AcctStatus::KnownAliveImmutableMeta
+                           : AcctStatus::KnownAliveMutableMeta;
             return r;
         }
 
@@ -2169,9 +2205,17 @@ namespace
             }
         }
 
-        std::optional<uint256_t>
-        try_read_clean_sload(Address const &addr, bytes32_t const &slot)
+        std::optional<uint256_t> try_read_clean_sload(
+            Address const &addr, bytes32_t const &slot,
+            std::optional<PrestateGuard> *const deferred_guard = nullptr)
         {
+            if (deferred_guard != nullptr) {
+                deferred_guard->reset();
+            }
+            if (block_dirty.has_prior_inf && !allow_prestate_guards) {
+                sload_dirty_or_missed = true;
+                return std::nullopt;
+            }
             if (block_dirty.is_slot_dirty(addr, slot)) {
                 sload_dirty_or_missed = true;
                 return std::nullopt;
@@ -2186,16 +2230,50 @@ namespace
             }
             std::optional<Account> acct;
             if (!block_state.try_read_account_cached(addr, acct)) {
-                acct = block_state.read_account(addr);
+                sload_cache_missed = true;
+                sload_dirty_or_missed = true;
+                return std::nullopt;
             }
-            if (!acct.has_value()) {
+            if (!acct.has_value() || is_dead(acct)) {
+                if (addr == env.fee_recipient && tx_index > 0) {
+                    sload_dirty_or_missed = true;
+                    return std::nullopt;
+                }
+                if (block_dirty.has_prior_inf) {
+                    PrestateGuard g{
+                        .addr = addr,
+                        .kind = PrestateGuardKind::AccountDead,
+                        .max_tx_idx = tx_index};
+                    if (deferred_guard != nullptr) {
+                        *deferred_guard = g;
+                    }
+                    else {
+                        emit_guard(g);
+                    }
+                }
                 return uint256_t{0};
             }
             bytes32_t val{};
             if (!block_state.try_read_storage_cached(
                     addr, acct->incarnation, slot, val)) {
-                (void)block_state.read_account(addr);
-                val = block_state.read_storage(addr, acct->incarnation, slot);
+                sload_cache_missed = true;
+                sload_dirty_or_missed = true;
+                return std::nullopt;
+            }
+            if (block_dirty.has_prior_inf) {
+                PrestateGuard g{
+                    .addr = addr,
+                    .kind = PrestateGuardKind::SlotUnchanged,
+                    .max_tx_idx = tx_index,
+                    .expected_incarnation = acct->incarnation,
+                    .expected_hash_or_val = val,
+                    .slot = slot};
+                if (deferred_guard != nullptr) {
+                    *deferred_guard = g;
+                }
+                else {
+                    emit_guard(g);
+                }
             }
             return load_be<uint256_t>(val);
         }
@@ -2387,34 +2465,40 @@ namespace
             auto *const rcache = contract.runtime_cache.get();
             if (rcache != nullptr && sel_idx < rcache->num_summaries &&
                 rcache->stage2_fail_streak[sel_idx].load(
-                    std::memory_order_relaxed) >= 8u) {
+                    std::memory_order_relaxed) >= 4u) {
                 mark_inf();
                 return;
             }
 
             BasicBlocksIR const *ir_ptr = nullptr;
             std::span<uint8_t const> code_view{};
+            bool code_cache_miss = false;
             if (rcache != nullptr) {
                 std::lock_guard<std::mutex> const lk{rcache->ir_mtx};
                 if (!rcache->ir_attempted) {
-                    rcache->ir_attempted = true;
                     if (!contract.bytecode.empty()) {
                         rcache->code_bytes = contract.bytecode;
+                        rcache->ir_attempted = true;
                     }
                     else if (contract.code_size > 0 &&
                              contract.code_size <= 24'576u) {
                         auto icode = block_state.try_find_intercode_cached(
                             contract.code_hash);
-                        if (icode == nullptr) {
-                            icode = block_state.read_code(contract.code_hash)
-                                        ->intercode();
+                        if (icode != nullptr) {
+                            if (*icode->code_size() > 0 &&
+                                *icode->code_size() <= 24'576u) {
+                                rcache->code_bytes.assign(
+                                    icode->code(),
+                                    icode->code() + *icode->code_size());
+                            }
+                            rcache->ir_attempted = true;
                         }
-                        if (icode != nullptr && *icode->code_size() > 0 &&
-                            *icode->code_size() <= 24'576u) {
-                            rcache->code_bytes.assign(
-                                icode->code(),
-                                icode->code() + *icode->code_size());
+                        else {
+                            code_cache_miss = true;
                         }
+                    }
+                    else {
+                        rcache->ir_attempted = true;
                     }
                     if (!rcache->code_bytes.empty()) {
                         rcache->ir = std::make_unique<BasicBlocksIR>(
@@ -2429,7 +2513,7 @@ namespace
                 }
             }
             if (ir_ptr == nullptr) {
-                mark_inf();
+                mark_inf(/*cache_miss=*/code_cache_miss);
                 return;
             }
 
@@ -2443,16 +2527,120 @@ namespace
             {
                 uint8_t val{0};
                 bool known{false};
-                constexpr bool operator==(CByte const &o) const noexcept
-                {
-                    return known == o.known && (!known || val == o.val);
-                }
+                uint32_t gbits{0};
             };
             using OptU256 = std::optional<uint256_t>;
+            struct CVal
+            {
+                OptU256 v{};
+                uint32_t gbits{0};
+
+                constexpr CVal() noexcept = default;
+                constexpr CVal(std::nullopt_t) noexcept : v{std::nullopt}, gbits{0} {}
+                constexpr CVal(uint256_t const &x, uint32_t const g = 0) noexcept
+                    : v{x}, gbits{g}
+                {
+                }
+                constexpr CVal(OptU256 const &x, uint32_t const g = 0) noexcept
+                    : v{x}, gbits{x.has_value() ? g : 0u}
+                {
+                }
+                [[nodiscard]] constexpr explicit operator bool() const noexcept
+                {
+                    return v.has_value();
+                }
+                [[nodiscard]] constexpr bool has_value() const noexcept
+                {
+                    return v.has_value();
+                }
+                [[nodiscard]] constexpr uint256_t const &operator*() const noexcept
+                {
+                    return *v;
+                }
+            };
+
+            std::vector<PrestateGuard> s2_guards{};
+            uint32_t required_s2_gbits = 0u;
+            auto const require_gbits = [&](uint32_t const g) noexcept {
+                required_s2_gbits |= g;
+            };
+            auto const register_s2_guard = [&](PrestateGuard const &g) -> uint32_t {
+                for (size_t idx = 0; idx < s2_guards.size(); ++idx) {
+                    if (s2_guards[idx].addr == g.addr &&
+                        s2_guards[idx].kind == g.kind &&
+                        s2_guards[idx].slot == g.slot) {
+                        return 1u << static_cast<uint32_t>(idx);
+                    }
+                }
+                if (s2_guards.size() < 32u) {
+                    uint32_t const bit = 1u << static_cast<uint32_t>(s2_guards.size());
+                    s2_guards.push_back(g);
+                    return bit;
+                }
+                emit_guard(g);
+                return 0u;
+            };
+
+            auto const is_pure_terminal_block = [&](uint32_t start_bid) noexcept {
+                uint32_t bid = start_bid;
+                for (uint32_t hop = 0; hop < 3u; ++hop) {
+                    if (bid >= ir.blocks().size()) {
+                        return false;
+                    }
+                    auto const &b = ir.blocks()[bid];
+                    for (Instruction const &bi : b.instrs) {
+                        switch (bi.opcode()) {
+                        case OpCode::Balance:
+                        case OpCode::SelfBalance:
+                        case OpCode::ExtCodeSize:
+                        case OpCode::ExtCodeHash:
+                        case OpCode::ExtCodeCopy:
+                        case OpCode::BlockHash:
+                        case OpCode::SLoad:
+                        case OpCode::SStore:
+                        case OpCode::Create:
+                        case OpCode::Create2:
+                        case OpCode::Call:
+                        case OpCode::CallCode:
+                        case OpCode::DelegateCall:
+                        case OpCode::StaticCall:
+                            return false;
+                        default:
+                            break;
+                        }
+                    }
+                    if (b.terminator == Terminator::Revert ||
+                        b.terminator == Terminator::InvalidInstruction ||
+                        b.terminator == Terminator::Stop ||
+                        b.terminator == Terminator::Return) {
+                        return true;
+                    }
+                    if (b.terminator == Terminator::FallThrough) {
+                        bid = static_cast<uint32_t>(b.fallthrough_dest);
+                        continue;
+                    }
+                    if (b.terminator == Terminator::Jump &&
+                        !b.instrs.empty() &&
+                        b.instrs.back().opcode() == OpCode::Push) {
+                        uint256_t const jd = b.instrs.back().immediate_value();
+                        if (jd <= code_view.size()) {
+                            auto const jit = ir.jump_dests().find(
+                                static_cast<vm::compiler::byte_offset>(
+                                    static_cast<uint64_t>(jd)));
+                            if (jit != ir.jump_dests().end()) {
+                                bid = static_cast<uint32_t>(jit->second);
+                                continue;
+                            }
+                        }
+                    }
+                    return false;
+                }
+                return false;
+            };
 
             struct CState
             {
-                std::vector<OptU256> stack{};
+                std::vector<CVal> stack{};
                 std::array<CByte, STAGE2_MEM_BYTES> mem{};
             };
 
@@ -2494,7 +2682,7 @@ namespace
 
             CState init{};
             for (size_t i = 0; i < STAGE2_MEM_BYTES; ++i) {
-                init.mem[i] = CByte{.val = 0, .known = true};
+                init.mem[i] = CByte{.val = 0, .known = true, .gbits = 0};
             }
 
             auto const enqueue = [&](uint32_t const bid, CState const &st) {
@@ -2521,14 +2709,29 @@ namespace
                 }
                 bool changed = false;
                 for (size_t i = 0; i < dst.stack.size(); ++i) {
-                    if (dst.stack[i].has_value() && dst.stack[i] != st.stack[i]) {
-                        dst.stack[i] = std::nullopt;
+                    if (dst.stack[i].has_value() &&
+                        (!st.stack[i].has_value() ||
+                         *dst.stack[i] != *st.stack[i])) {
+                        dst.stack[i] = CVal{};
+                        changed = true;
+                    }
+                    else if (
+                        dst.stack[i].has_value() &&
+                        (st.stack[i].gbits & ~dst.stack[i].gbits) != 0u) {
+                        dst.stack[i].gbits |= st.stack[i].gbits;
                         changed = true;
                     }
                 }
                 for (size_t i = 0; i < STAGE2_MEM_BYTES; ++i) {
-                    if (dst.mem[i].known && !(dst.mem[i] == st.mem[i])) {
-                        dst.mem[i] = CByte{.val = 0, .known = false};
+                    if (dst.mem[i].known &&
+                        (!st.mem[i].known || dst.mem[i].val != st.mem[i].val)) {
+                        dst.mem[i] = CByte{.val = 0, .known = false, .gbits = 0};
+                        changed = true;
+                    }
+                    else if (
+                        dst.mem[i].known &&
+                        (st.mem[i].gbits & ~dst.mem[i].gbits) != 0u) {
+                        dst.mem[i].gbits |= st.mem[i].gbits;
                         changed = true;
                     }
                 }
@@ -2541,23 +2744,25 @@ namespace
             enqueue(0u, init);
 
             auto const load_cword = [&](CState const &st,
-                                        uint64_t const off) -> OptU256 {
+                                        uint64_t const off) -> CVal {
                 if (off + 32 > STAGE2_MEM_BYTES) {
-                    return std::nullopt;
+                    return CVal{};
                 }
                 uint8_t buf[32]{};
+                uint32_t gb = 0u;
                 for (size_t i = 0; i < 32; ++i) {
                     if (!st.mem[off + i].known) {
-                        return std::nullopt;
+                        return CVal{};
                     }
                     buf[i] = st.mem[off + i].val;
+                    gb |= st.mem[off + i].gbits;
                 }
-                return load_be<uint256_t>(buf);
+                return CVal{load_be<uint256_t>(buf), gb};
             };
 
             auto const wipe_cmem = [&](CState &st, size_t const from = 0) {
                 for (size_t i = from; i < STAGE2_MEM_BYTES; ++i) {
-                    st.mem[i] = CByte{.val = 0, .known = false};
+                    st.mem[i] = CByte{.val = 0, .known = false, .gbits = 0};
                 }
             };
 
@@ -2575,33 +2780,37 @@ namespace
                 auto const &blk = ir.blocks()[ck.block_id];
                 bool aborted = false;
 
-                auto const pop1 = [&]() -> OptU256 {
+                auto const pop1 = [&]() -> CVal {
                     if (st.stack.empty()) {
                         aborted = true;
-                        return std::nullopt;
+                        return CVal{};
                     }
-                    OptU256 v = st.stack.back();
+                    CVal v = st.stack.back();
                     st.stack.pop_back();
                     return v;
                 };
 
                 auto const bin_op = [&](StaticExprOp const op) {
                     auto const a = pop1(), b = pop1();
-                    if (op == StaticExprOp::And &&
-                        ((a && *a == 0) || (b && *b == 0))) {
-                        st.stack.push_back(uint256_t{0});
+                    if (op == StaticExprOp::And && a && *a == 0) {
+                        st.stack.push_back(CVal{uint256_t{0}, a.gbits});
+                        return;
+                    }
+                    if (op == StaticExprOp::And && b && *b == 0) {
+                        st.stack.push_back(CVal{uint256_t{0}, b.gbits});
                         return;
                     }
                     if ((op == StaticExprOp::Shl || op == StaticExprOp::Shr) &&
                         a && *a >= 256) {
-                        st.stack.push_back(uint256_t{0});
+                        st.stack.push_back(CVal{uint256_t{0}, a.gbits});
                         return;
                     }
                     if (a && b) {
-                        st.stack.push_back(eval_binary_u256(op, *a, *b));
+                        st.stack.push_back(
+                            CVal{eval_binary_u256(op, *a, *b), a.gbits | b.gbits});
                     }
                     else {
-                        st.stack.push_back(std::nullopt);
+                        st.stack.push_back(CVal{});
                     }
                 };
 
@@ -2704,37 +2913,38 @@ namespace
                     case OpCode::IsZero: {
                         auto const a = pop1();
                         st.stack.push_back(
-                            a ? OptU256{eval_unary_u256(StaticExprOp::IsZero, *a)}
-                              : std::nullopt);
+                            a ? CVal{eval_unary_u256(StaticExprOp::IsZero, *a), a.gbits}
+                              : CVal{});
                         break;
                     }
                     case OpCode::Not: {
                         auto const a = pop1();
                         st.stack.push_back(
-                            a ? OptU256{eval_unary_u256(StaticExprOp::Not, *a)}
-                              : std::nullopt);
+                            a ? CVal{eval_unary_u256(StaticExprOp::Not, *a), a.gbits}
+                              : CVal{});
                         break;
                     }
                     case OpCode::Clz: {
                         auto const a = pop1();
                         st.stack.push_back(
-                            a ? OptU256{eval_unary_u256(StaticExprOp::Clz, *a)}
-                              : std::nullopt);
+                            a ? CVal{eval_unary_u256(StaticExprOp::Clz, *a), a.gbits}
+                              : CVal{});
                         break;
                     }
                     case OpCode::AddMod:
                     case OpCode::MulMod: {
                         auto const a = pop1(), b = pop1(), c = pop1();
                         if (a && b && c) {
-                            st.stack.push_back(
+                            st.stack.push_back(CVal{
                                 *c == 0
                                     ? uint256_t{0}
                                     : (ins.opcode() == OpCode::AddMod
                                            ? addmod(*a, *b, *c)
-                                           : mulmod(*a, *b, *c)));
+                                           : mulmod(*a, *b, *c)),
+                                a.gbits | b.gbits | c.gbits});
                         }
                         else {
-                            st.stack.push_back(std::nullopt);
+                            st.stack.push_back(CVal{});
                         }
                         break;
                     }
@@ -2749,23 +2959,26 @@ namespace
                             auto const l = static_cast<size_t>(*len);
                             std::array<uint8_t, MAX_KECCAK_LEN> buf{};
                             bool ok = true;
+                            uint32_t gb = off.gbits | len.gbits;
                             for (size_t i = 0; i < l; ++i) {
                                 if (!st.mem[o + i].known) {
                                     ok = false;
                                     break;
                                 }
                                 buf[i] = st.mem[o + i].val;
+                                gb |= st.mem[o + i].gbits;
                             }
                             if (ok) {
                                 auto const h = keccak256({buf.data(), l});
-                                st.stack.push_back(load_be<uint256_t>(h.bytes));
+                                st.stack.push_back(
+                                    CVal{load_be<uint256_t>(h.bytes), gb});
                             }
                             else {
-                                st.stack.push_back(std::nullopt);
+                                st.stack.push_back(CVal{});
                             }
                         }
                         else {
-                            st.stack.push_back(std::nullopt);
+                            st.stack.push_back(CVal{});
                         }
                         break;
                     }
@@ -2784,11 +2997,13 @@ namespace
                     case OpCode::CallDataLoad: {
                         auto const off = pop1();
                         if (off && *off <= std::numeric_limits<uint64_t>::max()) {
-                            st.stack.push_back(fctx.calldata.load_word(
-                                static_cast<uint64_t>(*off)));
+                            st.stack.push_back(CVal{
+                                fctx.calldata.load_word(
+                                    static_cast<uint64_t>(*off)),
+                                off.gbits});
                         }
                         else {
-                            st.stack.push_back(std::nullopt);
+                            st.stack.push_back(CVal{});
                         }
                         break;
                     }
@@ -2856,47 +3071,52 @@ namespace
                             mark_inf();
                         }
                         else {
+                            require_gbits(a.gbits);
                             emit_exact_balance_read(u256_to_address(*a));
                         }
-                        st.stack.push_back(std::nullopt);
+                        st.stack.push_back(CVal{});
                         break;
                     }
                     case OpCode::SelfBalance:
                         emit_exact_balance_read(fctx.self_addr);
-                        st.stack.push_back(std::nullopt);
+                        st.stack.push_back(CVal{});
                         break;
                     case OpCode::ExtCodeSize:
                     case OpCode::ExtCodeHash: {
                         auto const a = pop1();
                         if (!a) {
                             mark_inf();
-                            st.stack.push_back(std::nullopt);
+                            st.stack.push_back(CVal{});
                         }
                         else {
+                            require_gbits(a.gbits);
                             Address const target = u256_to_address(*a);
                             auto const ra = resolve_account(target);
                             emit_meta_read(target, ra);
                             if (ra.status == AcctStatus::KnownAliveImmutableMeta) {
                                 if (ins.opcode() == OpCode::ExtCodeHash) {
-                                    st.stack.push_back(
-                                        load_be<uint256_t>(ra.acct->code_hash));
+                                    st.stack.push_back(CVal{
+                                        load_be<uint256_t>(ra.acct->code_hash),
+                                        a.gbits});
                                 }
                                 else if (ra.contract != nullptr) {
-                                    st.stack.push_back(
-                                        uint256_t{ra.contract->code_size});
+                                    st.stack.push_back(CVal{
+                                        uint256_t{ra.contract->code_size},
+                                        a.gbits});
                                 }
                                 else if (ra.acct->code_hash == NULL_HASH) {
-                                    st.stack.push_back(uint256_t{0});
+                                    st.stack.push_back(
+                                        CVal{uint256_t{0}, a.gbits});
                                 }
                                 else {
-                                    st.stack.push_back(std::nullopt);
+                                    st.stack.push_back(CVal{});
                                 }
                             }
                             else if (ra.status == AcctStatus::KnownDead) {
-                                st.stack.push_back(uint256_t{0});
+                                st.stack.push_back(CVal{uint256_t{0}, a.gbits});
                             }
                             else {
-                                st.stack.push_back(std::nullopt);
+                                st.stack.push_back(CVal{});
                             }
                         }
                         break;
@@ -2909,20 +3129,23 @@ namespace
                             mark_inf();
                         }
                         else {
+                            require_gbits(a.gbits);
                             Address const target = u256_to_address(*a);
                             emit_meta_read(target, resolve_account(target));
                         }
                         if (len && *len == 0) {
-                            // no-op
+                            require_gbits(len.gbits);
                         }
                         else if (dst && len && *dst <= 1'048'576u) {
+                            require_gbits(dst.gbits | len.gbits);
                             auto const d = static_cast<size_t>(*dst);
                             auto const l = static_cast<size_t>(
                                 std::min<uint256_t>(*len, STAGE2_MEM_BYTES));
                             for (size_t i = 0;
                                  i < l && d + i < STAGE2_MEM_BYTES;
                                  ++i) {
-                                st.mem[d + i] = CByte{.val = 0, .known = false};
+                                st.mem[d + i] =
+                                    CByte{.val = 0, .known = false, .gbits = 0};
                             }
                         }
                         else {
@@ -2932,40 +3155,51 @@ namespace
                     }
                     case OpCode::BlockHash: {
                         auto const bn = pop1();
-                        handle_blockhash_effect(bn);
-                        st.stack.push_back(std::nullopt);
+                        if (bn) {
+                            require_gbits(bn.gbits);
+                        }
+                        handle_blockhash_effect(bn.v);
+                        st.stack.push_back(CVal{});
                         break;
                     }
                     case OpCode::MLoad: {
                         auto const off = pop1();
                         if (off && *off <= STAGE2_MEM_BYTES) {
-                            st.stack.push_back(
-                                load_cword(st, static_cast<uint64_t>(*off)));
+                            CVal w =
+                                load_cword(st, static_cast<uint64_t>(*off));
+                            if (w) {
+                                w.gbits |= off.gbits;
+                            }
+                            st.stack.push_back(w);
                         }
                         else {
-                            st.stack.push_back(std::nullopt);
+                            st.stack.push_back(CVal{});
                         }
                         break;
                     }
                     case OpCode::MStore: {
                         auto const off = pop1(), val = pop1();
                         if (off && *off <= 1'048'576u) {
+                            require_gbits(off.gbits);
                             auto const o = static_cast<size_t>(*off);
                             if (val.has_value()) {
                                 auto const wb = store_be_as<bytes32_t>(*val);
+                                uint32_t const gb = off.gbits | val.gbits;
                                 for (size_t i = 0;
                                      i < 32 && o + i < STAGE2_MEM_BYTES;
                                      ++i) {
-                                    st.mem[o + i] =
-                                        CByte{.val = wb.bytes[i], .known = true};
+                                    st.mem[o + i] = CByte{
+                                        .val = wb.bytes[i],
+                                        .known = true,
+                                        .gbits = gb};
                                 }
                             }
                             else {
                                 for (size_t i = 0;
                                      i < 32 && o + i < STAGE2_MEM_BYTES;
                                      ++i) {
-                                    st.mem[o + i] =
-                                        CByte{.val = 0, .known = false};
+                                    st.mem[o + i] = CByte{
+                                        .val = 0, .known = false, .gbits = 0};
                                 }
                             }
                         }
@@ -2977,13 +3211,18 @@ namespace
                     case OpCode::MStore8: {
                         auto const off = pop1(), val = pop1();
                         if (off && *off <= 1'048'576u) {
+                            require_gbits(off.gbits);
                             auto const o = static_cast<size_t>(*off);
                             if (o < STAGE2_MEM_BYTES) {
                                 st.mem[o] =
                                     val ? CByte{.val = static_cast<uint8_t>(
                                                     *val & 0xffu),
-                                                .known = true}
-                                        : CByte{.val = 0, .known = false};
+                                                .known = true,
+                                                .gbits = off.gbits | val.gbits}
+                                        : CByte{
+                                              .val = 0,
+                                              .known = false,
+                                              .gbits = 0};
                             }
                         }
                         else {
@@ -2994,19 +3233,28 @@ namespace
                     case OpCode::MCopy: {
                         auto const dst = pop1(), src = pop1(), len = pop1();
                         if (len && *len == 0) {
-                            // no-op
+                            require_gbits(len.gbits);
                         }
                         else if (
                             dst && src && len && *dst <= 1'048'576u &&
                             *src <= 1'048'576u && *len <= STAGE2_MEM_BYTES) {
+                            uint32_t const cgb =
+                                dst.gbits | src.gbits | len.gbits;
+                            require_gbits(cgb);
                             auto const d = static_cast<size_t>(*dst);
                             auto const s = static_cast<size_t>(*src);
                             auto const l = static_cast<size_t>(*len);
                             std::vector<CByte> tmp(l);
                             for (size_t i = 0; i < l; ++i) {
-                                tmp[i] = (s + i < STAGE2_MEM_BYTES)
-                                             ? st.mem[s + i]
-                                             : CByte{.val = 0, .known = false};
+                                if (s + i < STAGE2_MEM_BYTES &&
+                                    st.mem[s + i].known) {
+                                    tmp[i] = st.mem[s + i];
+                                    tmp[i].gbits |= cgb;
+                                }
+                                else {
+                                    tmp[i] = CByte{
+                                        .val = 0, .known = false, .gbits = 0};
+                                }
                             }
                             for (size_t i = 0;
                                  i < l && d + i < STAGE2_MEM_BYTES;
@@ -3022,11 +3270,14 @@ namespace
                     case OpCode::CallDataCopy: {
                         auto const dst = pop1(), src = pop1(), len = pop1();
                         if (len && *len == 0) {
-                            // no-op
+                            require_gbits(len.gbits);
                         }
                         else if (
                             dst && src && len && *dst <= 1'048'576u &&
                             *src <= 1'048'576u && *len <= STAGE2_MEM_BYTES) {
+                            uint32_t const cgb =
+                                dst.gbits | src.gbits | len.gbits;
+                            require_gbits(cgb);
                             auto const d = static_cast<size_t>(*dst);
                             auto const s = static_cast<size_t>(*src);
                             auto const l = static_cast<size_t>(*len);
@@ -3038,8 +3289,8 @@ namespace
                                         (s + i < fctx.calldata.raw.size())
                                             ? fctx.calldata.raw[s + i]
                                             : uint8_t{0};
-                                    st.mem[d + i] =
-                                        CByte{.val = bv, .known = true};
+                                    st.mem[d + i] = CByte{
+                                        .val = bv, .known = true, .gbits = cgb};
                                 }
                                 else {
                                     uint64_t const pos = s + i;
@@ -3050,11 +3301,14 @@ namespace
                                             store_be_as<bytes32_t>(*w);
                                         st.mem[d + i] = CByte{
                                             .val = wb.bytes[pos & 31ULL],
-                                            .known = true};
+                                            .known = true,
+                                            .gbits = cgb};
                                     }
                                     else {
-                                        st.mem[d + i] =
-                                            CByte{.val = 0, .known = false};
+                                        st.mem[d + i] = CByte{
+                                            .val = 0,
+                                            .known = false,
+                                            .gbits = 0};
                                     }
                                 }
                             }
@@ -3067,11 +3321,14 @@ namespace
                     case OpCode::CodeCopy: {
                         auto const dst = pop1(), src = pop1(), len = pop1();
                         if (len && *len == 0) {
-                            // no-op
+                            require_gbits(len.gbits);
                         }
                         else if (
                             dst && src && len && *dst <= 1'048'576u &&
                             *src <= 1'048'576u && *len <= STAGE2_MEM_BYTES) {
+                            uint32_t const cgb =
+                                dst.gbits | src.gbits | len.gbits;
+                            require_gbits(cgb);
                             auto const d = static_cast<size_t>(*dst);
                             auto const s = static_cast<size_t>(*src);
                             auto const l = static_cast<size_t>(*len);
@@ -3082,7 +3339,8 @@ namespace
                                     (s + i < code_view.size())
                                         ? code_view[s + i]
                                         : uint8_t{0};
-                                st.mem[d + i] = CByte{.val = bv, .known = true};
+                                st.mem[d + i] = CByte{
+                                    .val = bv, .known = true, .gbits = cgb};
                             }
                         }
                         else {
@@ -3095,16 +3353,18 @@ namespace
                         (void)pop1();
                         auto const len = pop1();
                         if (len && *len == 0) {
-                            // no-op
+                            require_gbits(len.gbits);
                         }
                         else if (dst && len && *dst <= 1'048'576u) {
+                            require_gbits(dst.gbits | len.gbits);
                             auto const d = static_cast<size_t>(*dst);
                             auto const l = static_cast<size_t>(
                                 std::min<uint256_t>(*len, STAGE2_MEM_BYTES));
                             for (size_t i = 0;
                                  i < l && d + i < STAGE2_MEM_BYTES;
                                  ++i) {
-                                st.mem[d + i] = CByte{.val = 0, .known = false};
+                                st.mem[d + i] =
+                                    CByte{.val = 0, .known = false, .gbits = 0};
                             }
                         }
                         else {
@@ -3116,14 +3376,21 @@ namespace
                         auto const sk_u = pop1();
                         if (!sk_u) {
                             mark_inf();
-                            st.stack.push_back(std::nullopt);
+                            st.stack.push_back(CVal{});
                         }
                         else {
+                            require_gbits(sk_u.gbits);
                             bytes32_t const sk = store_be_as<bytes32_t>(*sk_u);
                             emit_slot_access(
                                 fctx.self_addr, sk, /*is_write=*/false);
-                            st.stack.push_back(
-                                try_read_clean_sload(fctx.self_addr, sk));
+                            std::optional<PrestateGuard> def_g{};
+                            auto const sv = try_read_clean_sload(
+                                fctx.self_addr, sk, &def_g);
+                            uint32_t gb = sk_u.gbits;
+                            if (sv.has_value() && def_g.has_value()) {
+                                gb |= register_s2_guard(*def_g);
+                            }
+                            st.stack.push_back(CVal{sv, gb});
                         }
                         break;
                     }
@@ -3138,6 +3405,7 @@ namespace
                             mark_inf();
                         }
                         else {
+                            require_gbits(sk_u.gbits);
                             emit_slot_access(
                                 fctx.self_addr,
                                 store_be_as<bytes32_t>(*sk_u),
@@ -3151,7 +3419,7 @@ namespace
                         for (uint8_t k = 0; k < ins.stack_args(); ++k) {
                             (void)pop1();
                         }
-                        st.stack.push_back(std::nullopt);
+                        st.stack.push_back(CVal{});
                         mark_inf();
                         break;
                     case OpCode::Call:
@@ -3159,9 +3427,9 @@ namespace
                     case OpCode::DelegateCall: {
                         (void)pop1(); // gas
                         auto const addr_u = pop1();
-                        OptU256 const val_u =
+                        CVal const val_u =
                             (ins.opcode() == OpCode::Call) ? pop1()
-                                                           : OptU256{0};
+                                                           : CVal{uint256_t{0}};
                         auto const in_off = pop1(), in_len = pop1();
                         auto const ret_off = pop1(), ret_len = pop1();
 
@@ -3169,6 +3437,7 @@ namespace
                             mark_inf();
                         }
                         else {
+                            require_gbits(addr_u.gbits | val_u.gbits);
                             StaticSubCallKind const kind =
                                 (ins.opcode() == OpCode::Call)
                                     ? StaticSubCallKind::Call
@@ -3182,16 +3451,20 @@ namespace
                                 static_cast<uint64_t>(*in_off) +
                                         static_cast<uint64_t>(*in_len) <=
                                     STAGE2_MEM_BYTES) {
+                                require_gbits(in_off.gbits | in_len.gbits);
                                 auto const io = static_cast<size_t>(*in_off);
                                 auto const il = static_cast<size_t>(*in_len);
                                 bool all_known = true;
+                                uint32_t mem_gb = 0u;
                                 for (size_t i = 0; i < il; ++i) {
                                     if (!st.mem[io + i].known) {
                                         all_known = false;
                                         break;
                                     }
+                                    mem_gb |= st.mem[io + i].gbits;
                                 }
                                 if (all_known) {
+                                    require_gbits(mem_gb);
                                     exact_sub_buf.resize(il);
                                     for (size_t i = 0; i < il; ++i) {
                                         exact_sub_buf[i] = st.mem[io + i].val;
@@ -3207,6 +3480,11 @@ namespace
                                         st.mem[io + 1].known &&
                                         st.mem[io + 2].known &&
                                         st.mem[io + 3].known) {
+                                        require_gbits(
+                                            st.mem[io].gbits |
+                                            st.mem[io + 1].gbits |
+                                            st.mem[io + 2].gbits |
+                                            st.mem[io + 3].gbits);
                                         sub_cd.has_known_selector = true;
                                         sub_cd.selector =
                                             (static_cast<uint32_t>(
@@ -3227,8 +3505,12 @@ namespace
                                         sub_cd.num_arg_words =
                                             static_cast<uint8_t>(nw);
                                         for (size_t w = 0; w < nw; ++w) {
-                                            sub_cd.arg_words[w] = load_cword(
+                                            CVal const cw = load_cword(
                                                 st, io + 4 + w * 32);
+                                            if (cw) {
+                                                require_gbits(cw.gbits);
+                                            }
+                                            sub_cd.arg_words[w] = cw.v;
                                         }
                                     }
                                 }
@@ -3242,31 +3524,34 @@ namespace
                                 fctx,
                                 kind,
                                 u256_to_address(*addr_u),
-                                val_u,
+                                val_u.v,
                                 sub_cd);
                         }
 
                         if (ret_len && *ret_len == 0) {
-                            // no-op
+                            require_gbits(ret_len.gbits);
                         }
                         else if (ret_off && ret_len && *ret_off <= 1'048'576u) {
+                            require_gbits(ret_off.gbits | ret_len.gbits);
                             auto const ro = static_cast<size_t>(*ret_off);
                             auto const rl = static_cast<size_t>(
                                 std::min<uint256_t>(*ret_len, STAGE2_MEM_BYTES));
                             for (size_t i = 0;
                                  i < rl && ro + i < STAGE2_MEM_BYTES;
                                  ++i) {
-                                st.mem[ro + i] = CByte{.val = 0, .known = false};
+                                st.mem[ro + i] =
+                                    CByte{.val = 0, .known = false, .gbits = 0};
                             }
                         }
                         else if (ret_off && *ret_off < STAGE2_MEM_BYTES) {
+                            require_gbits(ret_off.gbits);
                             wipe_cmem(st, static_cast<size_t>(*ret_off));
                         }
                         else {
                             wipe_cmem(st);
                         }
 
-                        st.stack.push_back(std::nullopt);
+                        st.stack.push_back(CVal{});
                         break;
                     }
                     }
@@ -3300,8 +3585,12 @@ namespace
                         if (!dst) {
                             mark_inf();
                         }
+                        else {
+                            require_gbits(dst.gbits);
+                        }
                         break;
                     }
+                    require_gbits(dst.gbits);
                     auto const jit = ir.jump_dests().find(
                         static_cast<vm::compiler::byte_offset>(
                             static_cast<uint64_t>(*dst)));
@@ -3321,6 +3610,35 @@ namespace
 
                     bool const take_true = !cond.has_value() || *cond != 0;
                     bool const take_false = !cond.has_value() || *cond == 0;
+                    if (cond.has_value() && cond.gbits != 0u) {
+                        if (!take_false) {
+                            if (!is_pure_terminal_block(
+                                    static_cast<uint32_t>(blk.fallthrough_dest))) {
+                                require_gbits(cond.gbits);
+                            }
+                        }
+                        else if (!take_true) {
+                            bool pruned_pure = false;
+                            if (dst && *dst <= code_view.size()) {
+                                auto const jit = ir.jump_dests().find(
+                                    static_cast<vm::compiler::byte_offset>(
+                                        static_cast<uint64_t>(*dst)));
+                                if (jit != ir.jump_dests().end()) {
+                                    pruned_pure = is_pure_terminal_block(
+                                        static_cast<uint32_t>(jit->second));
+                                }
+                                else {
+                                    pruned_pure = true; // invalid jumpdest reverts!
+                                }
+                            }
+                            if (!pruned_pure) {
+                                require_gbits(cond.gbits);
+                            }
+                            else if (dst) {
+                                require_gbits(dst.gbits);
+                            }
+                        }
+                    }
                     if (take_false) {
                         enqueue(static_cast<uint32_t>(blk.fallthrough_dest), st);
                     }
@@ -3329,6 +3647,7 @@ namespace
                             mark_inf();
                             break;
                         }
+                        require_gbits(dst.gbits);
                         if (*dst <= code_view.size()) {
                             auto const jit = ir.jump_dests().find(
                                 static_cast<vm::compiler::byte_offset>(
@@ -3344,15 +3663,25 @@ namespace
                 }
             }
 
+            if (!fp.infinite && required_s2_gbits != 0u) {
+                for (size_t idx = 0; idx < s2_guards.size(); ++idx) {
+                    if ((required_s2_gbits &
+                         (1u << static_cast<uint32_t>(idx))) != 0u) {
+                        emit_guard(s2_guards[idx]);
+                    }
+                }
+            }
+
             if (rcache != nullptr && sel_idx < rcache->num_summaries) {
                 if (!fp.infinite) {
                     rcache->stage2_fail_streak[sel_idx].store(
                         0u, std::memory_order_relaxed);
                 }
-                else if (!hit_cache_miss && !sload_dirty_or_missed) {
+                else if (!hit_cache_miss && !sload_dirty_or_missed &&
+                         !sload_cache_missed) {
                     uint8_t const cur = rcache->stage2_fail_streak[sel_idx].load(
                         std::memory_order_relaxed);
-                    if (cur < 8u) {
+                    if (cur < 4u) {
                         rcache->stage2_fail_streak[sel_idx].store(
                             static_cast<uint8_t>(cur + 1u),
                             std::memory_order_relaxed);
@@ -3622,7 +3951,8 @@ namespace
                 return;
             }
             if (sel_sum->is_infinite) {
-                if (sel_sum->needs_concrete_eval) {
+                if (fctx.calldata.exact_bytes ||
+                    fctx.calldata.has_known_selector) {
                     execute_concrete_eval(contract, sel_idx, fctx);
                 }
                 else {
@@ -4460,16 +4790,20 @@ size_t build_static_summary_file(
 }
 
 void instantiate_block_static_footprints(
-    StaticSummaryStore const &store, BlockState &block_state,
+    StaticSummaryStore const &store, BlockState const &block_state,
     BlockHeader const &header, BlockStaticEnv const &env,
     std::span<Transaction const> const transactions,
     std::span<Address const> const senders,
     std::span<std::vector<std::optional<Address>> const> const authorities,
-    std::vector<TxFootprint> &out_footprints, StaticFootprintStats *const stats)
+    std::vector<TxFootprint> &out_footprints, StaticFootprintStats *const stats,
+    std::vector<PrestateGuard> *const out_guards)
 {
     auto const t0 = std::chrono::steady_clock::now();
     size_t const n = transactions.size();
     out_footprints.resize(n);
+    if (out_guards != nullptr) {
+        out_guards->clear();
+    }
 
     thread_local BlockDirtyTracker block_dirty{};
     block_dirty.clear();
@@ -4509,7 +4843,9 @@ void instantiate_block_static_footprints(
             .block_state = block_state,
             .header = header,
             .env = env,
-            .block_dirty = block_dirty};
+            .block_dirty = block_dirty,
+            .tx_index = static_cast<uint32_t>(i),
+            .allow_prestate_guards = (out_guards != nullptr)};
         inst.fp.infinite = false;
         inst.fp.touches_fee_recipient = false;
         inst.fp.reads.reserve(12);
@@ -4614,9 +4950,16 @@ void instantiate_block_static_footprints(
                     inst.execute_contract_frame(*to_ra.contract, root_ctx);
                 }
             }
+            if (inst.fp.infinite &&
+                (inst.sload_cache_missed || inst.hit_cache_miss)) {
+                inst.hit_cache_miss = true;
+            }
         }
 
         if (inst.fp.infinite) {
+            if (inst.sload_cache_missed) {
+                inst.hit_cache_miss = true;
+            }
             out_footprints[i] = TxFootprint{.infinite = true};
             block_dirty.has_prior_inf = true;
             if (inst.hit_cache_miss) {
@@ -4627,6 +4970,22 @@ void instantiate_block_static_footprints(
             }
         }
         else {
+            if (out_guards != nullptr) {
+                for (auto const &g : inst.pending_dirty.guards) {
+                    GuardDedupKey const gk{
+                        .addr = g.addr, .kind = g.kind, .slot = g.slot};
+                    auto const [git, inserted] = block_dirty.guard_index.emplace(
+                        gk, static_cast<uint32_t>(out_guards->size()));
+                    if (inserted) {
+                        out_guards->push_back(g);
+                    }
+                    else {
+                        auto &existing = (*out_guards)[git->second];
+                        existing.max_tx_idx =
+                            std::max(existing.max_tx_idx, g.max_tx_idx);
+                    }
+                }
+            }
             if (inst.fp.touches_fee_recipient) {
                 // Flushing deferred block fees at commit mutates fee_recipient's
                 // balance (and existence/meta if fee_recipient was previously dead).
@@ -4686,7 +5045,8 @@ uint64_t verify_static_footprints_against_ideal(
     uint64_t const block_number,
     std::span<Transaction const> const transactions,
     std::span<TxFootprint const> const static_fps,
-    std::span<TxFootprintView const> const ideal_views)
+    std::span<TxFootprintView const> const ideal_views,
+    std::span<PrestateGuard const> const guards)
 {
     MONAD_ASSERT(static_fps.size() == ideal_views.size());
     uint64_t violations = 0;
@@ -4696,11 +5056,45 @@ uint64_t verify_static_footprints_against_ideal(
 
     ankerl::unordered_dense::set<uint64_t> s_reads{};
     ankerl::unordered_dense::set<uint64_t> s_writes{};
+    ankerl::unordered_dense::set<uint64_t> inf_writes{};
 
     for (size_t i = 0; i < static_fps.size(); ++i) {
         auto const &sfp = static_fps[i];
         auto const &ifp = ideal_views[i];
         if (sfp.infinite) {
+            if (!guards.empty()) {
+                if (ifp.infinite) {
+                    break;
+                }
+                inf_writes.clear();
+                for (uint64_t const iw : ifp.writes) {
+                    inf_writes.insert(canonical_commit_key(iw));
+                }
+                bool guard_tripped = false;
+                for (auto const &g : guards) {
+                    if (g.max_tx_idx <= i) {
+                        continue;
+                    }
+                    uint64_t const acct_ck =
+                        canonical_commit_key(hash_account_key(g.addr));
+                    if (inf_writes.contains(acct_ck)) {
+                        guard_tripped = true;
+                        break;
+                    }
+                    if (g.kind == PrestateGuardKind::SlotUnchanged) {
+                        uint64_t const slot_ck =
+                            canonical_commit_key(hash_slot_key(g.addr, g.slot));
+                        if (inf_writes.contains(slot_ck)) {
+                            guard_tripped = true;
+                            break;
+                        }
+                    }
+                }
+                if (guard_tripped) {
+                    // Runtime barrier check triggers serial_fallback from i + 1
+                    break;
+                }
+            }
             continue;
         }
 
