@@ -278,15 +278,16 @@ Result<std::vector<Receipt>> execute_block_transactions(
             }
         }
         else if (pcfg.static_summaries != nullptr) {
-            // Parallel io_uring pre-warm of cold top-level accounts & contract
-            // bytecodes before static footprint instantiation:
+            // Parallel io_uring pre-warm of cold top-level recipients & contract
+            // bytecodes before static footprint instantiation (note: senders[i]
+            // are unconditionally emitted without DB lookup, so they overlap with
+            // EVM execution rather than waiting at this pre-block barrier):
             thread_local std::vector<uint32_t> cold_tx_indices;
             cold_tx_indices.clear();
             for (uint32_t i = 0; i < txn_count; ++i) {
                 std::optional<Account> tmp;
-                bool need =
-                    !block_state.try_read_account_cached(senders[i], tmp);
-                if (!need && transactions[i].to.has_value()) {
+                bool need = false;
+                if (transactions[i].to.has_value()) {
                     if (!block_state.try_read_account_cached(
                             *transactions[i].to, tmp)) {
                         need = true;
@@ -322,10 +323,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
                         [idx,
                          &block_state,
                          &transactions,
-                         &senders,
                          summaries = pcfg.static_summaries,
                          &prewarm_latch]() {
-                            (void)block_state.read_account(senders[idx]);
                             auto const &tx = transactions[idx];
                             if (tx.to.has_value()) {
                                 auto const acct =
