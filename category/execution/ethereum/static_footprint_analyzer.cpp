@@ -76,10 +76,11 @@ struct StaticContractRuntimeCache
     uint32_t num_summaries{0};
 
     explicit StaticContractRuntimeCache(uint32_t const n_sums)
-        : stage2_fail_streak{std::make_unique<std::atomic<uint8_t>[]>(n_sums)}
+        : stage2_fail_streak{
+              std::make_unique<std::atomic<uint8_t>[]>(n_sums + 1u)}
         , num_summaries{n_sums}
     {
-        for (uint32_t i = 0; i < n_sums; ++i) {
+        for (uint32_t i = 0; i <= n_sums; ++i) {
             stage2_fail_streak[i].store(0u, std::memory_order_relaxed);
         }
     }
@@ -2463,9 +2464,13 @@ namespace
             FrameCtx const &fctx)
         {
             auto *const rcache = contract.runtime_cache.get();
-            if (rcache != nullptr && sel_idx < rcache->num_summaries &&
-                rcache->stage2_fail_streak[sel_idx].load(
-                    std::memory_order_relaxed) >= 4u) {
+            uint32_t const sel_slot =
+                (rcache != nullptr && sel_idx < rcache->num_summaries)
+                    ? sel_idx
+                    : (rcache != nullptr ? rcache->num_summaries : 0u);
+            if (rcache != nullptr &&
+                rcache->stage2_fail_streak[sel_slot].load(
+                    std::memory_order_relaxed) >= 2u) {
                 mark_inf();
                 return;
             }
@@ -2523,26 +2528,36 @@ namespace
                 return;
             }
 
+            static constexpr size_t STAGE2_MEM_CHUNKS =
+                (STAGE2_MEM_BYTES + 31u) / 32u;
+
             struct CByte
             {
                 uint8_t val{0};
                 bool known{false};
-                uint32_t gbits{0};
             };
             using OptU256 = std::optional<uint256_t>;
             struct CVal
             {
                 OptU256 v{};
                 uint32_t gbits{0};
+                bool missed_sload{false};
 
                 constexpr CVal() noexcept = default;
-                constexpr CVal(std::nullopt_t) noexcept : v{std::nullopt}, gbits{0} {}
-                constexpr CVal(uint256_t const &x, uint32_t const g = 0) noexcept
-                    : v{x}, gbits{g}
+                constexpr CVal(std::nullopt_t) noexcept
+                    : v{std::nullopt}, gbits{0}, missed_sload{false}
                 {
                 }
-                constexpr CVal(OptU256 const &x, uint32_t const g = 0) noexcept
-                    : v{x}, gbits{x.has_value() ? g : 0u}
+                constexpr CVal(uint256_t const &x, uint32_t const g = 0) noexcept
+                    : v{x}, gbits{g}, missed_sload{false}
+                {
+                }
+                constexpr CVal(
+                    OptU256 const &x, uint32_t const g = 0,
+                    bool const ms = false) noexcept
+                    : v{x}
+                    , gbits{x.has_value() ? g : 0u}
+                    , missed_sload{!x.has_value() && ms}
                 {
                 }
                 [[nodiscard]] constexpr explicit operator bool() const noexcept
@@ -2559,6 +2574,13 @@ namespace
                 }
             };
 
+            auto const unknown_cval = [](bool const ms) noexcept {
+                CVal r{};
+                r.missed_sload = ms;
+                return r;
+            };
+
+            bool failed_on_missed_sload = false;
             std::vector<PrestateGuard> s2_guards{};
             uint32_t required_s2_gbits = 0u;
             auto const require_gbits = [&](uint32_t const g) noexcept {
@@ -2642,6 +2664,8 @@ namespace
             {
                 std::vector<CVal> stack{};
                 std::array<CByte, STAGE2_MEM_BYTES> mem{};
+                std::array<uint32_t, STAGE2_MEM_CHUNKS> chunk_gbits{};
+                std::array<uint8_t, STAGE2_MEM_CHUNKS> chunk_missed{};
             };
 
             struct CKey
@@ -2658,6 +2682,23 @@ namespace
                         k.ret_sig ^ (static_cast<uint64_t>(k.block_id) << 32));
                 }
             };
+
+            struct Stage2Scratch
+            {
+                ankerl::unordered_dense::map<CKey, CState, CKeyHash> states{};
+                std::vector<CKey> worklist{};
+                ankerl::unordered_dense::set<CKey, CKeyHash> in_queue{};
+            };
+            thread_local std::array<Stage2Scratch, MAX_SUBCALL_DEPTH + 2u>
+                tl_s2_scratch{};
+            Stage2Scratch &s2 =
+                tl_s2_scratch[std::min<size_t>(fctx.depth, MAX_SUBCALL_DEPTH + 1u)];
+            auto &states = s2.states;
+            auto &worklist = s2.worklist;
+            auto &in_queue = s2.in_queue;
+            states.clear();
+            worklist.clear();
+            in_queue.clear();
 
             auto const ret_sig_of = [&](CState const &st) noexcept -> uint64_t {
                 uint64_t h = 0x9e3779b97f4a7c15ULL ^ st.stack.size();
@@ -2676,13 +2717,9 @@ namespace
                 return h;
             };
 
-            ankerl::unordered_dense::map<CKey, CState, CKeyHash> states{};
-            std::vector<CKey> worklist{};
-            ankerl::unordered_dense::set<CKey, CKeyHash> in_queue{};
-
             CState init{};
             for (size_t i = 0; i < STAGE2_MEM_BYTES; ++i) {
-                init.mem[i] = CByte{.val = 0, .known = true, .gbits = 0};
+                init.mem[i] = CByte{.val = 0, .known = true};
             }
 
             auto const enqueue = [&](uint32_t const bid, CState const &st) {
@@ -2712,7 +2749,8 @@ namespace
                     if (dst.stack[i].has_value() &&
                         (!st.stack[i].has_value() ||
                          *dst.stack[i] != *st.stack[i])) {
-                        dst.stack[i] = CVal{};
+                        dst.stack[i] =
+                            unknown_cval(dst.stack[i].missed_sload || st.stack[i].missed_sload);
                         changed = true;
                     }
                     else if (
@@ -2721,17 +2759,27 @@ namespace
                         dst.stack[i].gbits |= st.stack[i].gbits;
                         changed = true;
                     }
+                    else if (
+                        !dst.stack[i].has_value() && !dst.stack[i].missed_sload &&
+                        st.stack[i].missed_sload) {
+                        dst.stack[i].missed_sload = true;
+                        changed = true;
+                    }
                 }
                 for (size_t i = 0; i < STAGE2_MEM_BYTES; ++i) {
                     if (dst.mem[i].known &&
                         (!st.mem[i].known || dst.mem[i].val != st.mem[i].val)) {
-                        dst.mem[i] = CByte{.val = 0, .known = false, .gbits = 0};
+                        dst.mem[i] = CByte{.val = 0, .known = false};
                         changed = true;
                     }
-                    else if (
-                        dst.mem[i].known &&
-                        (st.mem[i].gbits & ~dst.mem[i].gbits) != 0u) {
-                        dst.mem[i].gbits |= st.mem[i].gbits;
+                }
+                for (size_t c = 0; c < STAGE2_MEM_CHUNKS; ++c) {
+                    if ((st.chunk_gbits[c] & ~dst.chunk_gbits[c]) != 0u) {
+                        dst.chunk_gbits[c] |= st.chunk_gbits[c];
+                        changed = true;
+                    }
+                    if (!dst.chunk_missed[c] && st.chunk_missed[c]) {
+                        dst.chunk_missed[c] = 1u;
                         changed = true;
                     }
                 }
@@ -2743,26 +2791,71 @@ namespace
 
             enqueue(0u, init);
 
+            auto const range_gbits = [&](CState const &st,
+                                         size_t const off,
+                                         size_t const len) noexcept -> uint32_t {
+                if (len == 0 || off >= STAGE2_MEM_BYTES) {
+                    return 0u;
+                }
+                size_t const end = std::min(off + len, STAGE2_MEM_BYTES);
+                uint32_t gb = 0u;
+                for (size_t c = off >> 5; c <= ((end - 1u) >> 5); ++c) {
+                    gb |= st.chunk_gbits[c];
+                }
+                return gb;
+            };
+
+            auto const range_missed = [&](CState const &st,
+                                          size_t const off,
+                                          size_t const len) noexcept -> bool {
+                if (len == 0 || off >= STAGE2_MEM_BYTES) {
+                    return false;
+                }
+                size_t const end = std::min(off + len, STAGE2_MEM_BYTES);
+                for (size_t c = off >> 5; c <= ((end - 1u) >> 5); ++c) {
+                    if (st.chunk_missed[c] != 0u) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            auto const taint_range = [&](CState &st,
+                                         size_t const off,
+                                         size_t const len,
+                                         uint32_t const gb,
+                                         bool const ms) noexcept {
+                if (len == 0 || off >= STAGE2_MEM_BYTES) {
+                    return;
+                }
+                size_t const end = std::min(off + len, STAGE2_MEM_BYTES);
+                for (size_t c = off >> 5; c <= ((end - 1u) >> 5); ++c) {
+                    st.chunk_gbits[c] |= gb;
+                    if (ms) {
+                        st.chunk_missed[c] = 1u;
+                    }
+                }
+            };
+
             auto const load_cword = [&](CState const &st,
                                         uint64_t const off) -> CVal {
                 if (off + 32 > STAGE2_MEM_BYTES) {
                     return CVal{};
                 }
+                auto const o = static_cast<size_t>(off);
                 uint8_t buf[32]{};
-                uint32_t gb = 0u;
                 for (size_t i = 0; i < 32; ++i) {
-                    if (!st.mem[off + i].known) {
-                        return CVal{};
+                    if (!st.mem[o + i].known) {
+                        return unknown_cval(range_missed(st, o, 32));
                     }
-                    buf[i] = st.mem[off + i].val;
-                    gb |= st.mem[off + i].gbits;
+                    buf[i] = st.mem[o + i].val;
                 }
-                return CVal{load_be<uint256_t>(buf), gb};
+                return CVal{load_be<uint256_t>(buf), range_gbits(st, o, 32)};
             };
 
             auto const wipe_cmem = [&](CState &st, size_t const from = 0) {
                 for (size_t i = from; i < STAGE2_MEM_BYTES; ++i) {
-                    st.mem[i] = CByte{.val = 0, .known = false, .gbits = 0};
+                    st.mem[i] = CByte{.val = 0, .known = false};
                 }
             };
 
@@ -2810,7 +2903,8 @@ namespace
                             CVal{eval_binary_u256(op, *a, *b), a.gbits | b.gbits});
                     }
                     else {
-                        st.stack.push_back(CVal{});
+                        st.stack.push_back(
+                            unknown_cval(a.missed_sload || b.missed_sload));
                     }
                 };
 
@@ -2914,21 +3008,21 @@ namespace
                         auto const a = pop1();
                         st.stack.push_back(
                             a ? CVal{eval_unary_u256(StaticExprOp::IsZero, *a), a.gbits}
-                              : CVal{});
+                              : unknown_cval(a.missed_sload));
                         break;
                     }
                     case OpCode::Not: {
                         auto const a = pop1();
                         st.stack.push_back(
                             a ? CVal{eval_unary_u256(StaticExprOp::Not, *a), a.gbits}
-                              : CVal{});
+                              : unknown_cval(a.missed_sload));
                         break;
                     }
                     case OpCode::Clz: {
                         auto const a = pop1();
                         st.stack.push_back(
                             a ? CVal{eval_unary_u256(StaticExprOp::Clz, *a), a.gbits}
-                              : CVal{});
+                              : unknown_cval(a.missed_sload));
                         break;
                     }
                     case OpCode::AddMod:
@@ -2944,7 +3038,9 @@ namespace
                                 a.gbits | b.gbits | c.gbits});
                         }
                         else {
-                            st.stack.push_back(CVal{});
+                            st.stack.push_back(unknown_cval(
+                                a.missed_sload || b.missed_sload ||
+                                c.missed_sload));
                         }
                         break;
                     }
@@ -2959,26 +3055,27 @@ namespace
                             auto const l = static_cast<size_t>(*len);
                             std::array<uint8_t, MAX_KECCAK_LEN> buf{};
                             bool ok = true;
-                            uint32_t gb = off.gbits | len.gbits;
                             for (size_t i = 0; i < l; ++i) {
                                 if (!st.mem[o + i].known) {
                                     ok = false;
                                     break;
                                 }
                                 buf[i] = st.mem[o + i].val;
-                                gb |= st.mem[o + i].gbits;
                             }
                             if (ok) {
                                 auto const h = keccak256({buf.data(), l});
-                                st.stack.push_back(
-                                    CVal{load_be<uint256_t>(h.bytes), gb});
+                                st.stack.push_back(CVal{
+                                    load_be<uint256_t>(h.bytes),
+                                    off.gbits | len.gbits | range_gbits(st, o, l)});
                             }
                             else {
-                                st.stack.push_back(CVal{});
+                                st.stack.push_back(
+                                    unknown_cval(range_missed(st, o, l)));
                             }
                         }
                         else {
-                            st.stack.push_back(CVal{});
+                            st.stack.push_back(
+                                unknown_cval(off.missed_sload || len.missed_sload));
                         }
                         break;
                     }
@@ -3068,6 +3165,7 @@ namespace
                     case OpCode::Balance: {
                         auto const a = pop1();
                         if (!a) {
+                            failed_on_missed_sload |= a.missed_sload;
                             mark_inf();
                         }
                         else {
@@ -3085,6 +3183,7 @@ namespace
                     case OpCode::ExtCodeHash: {
                         auto const a = pop1();
                         if (!a) {
+                            failed_on_missed_sload |= a.missed_sload;
                             mark_inf();
                             st.stack.push_back(CVal{});
                         }
@@ -3126,6 +3225,7 @@ namespace
                         (void)pop1();
                         auto const len = pop1();
                         if (!a) {
+                            failed_on_missed_sload |= a.missed_sload;
                             mark_inf();
                         }
                         else {
@@ -3144,8 +3244,7 @@ namespace
                             for (size_t i = 0;
                                  i < l && d + i < STAGE2_MEM_BYTES;
                                  ++i) {
-                                st.mem[d + i] =
-                                    CByte{.val = 0, .known = false, .gbits = 0};
+                                st.mem[d + i] = CByte{.val = 0, .known = false};
                             }
                         }
                         else {
@@ -3157,6 +3256,9 @@ namespace
                         auto const bn = pop1();
                         if (bn) {
                             require_gbits(bn.gbits);
+                        }
+                        else {
+                            failed_on_missed_sload |= bn.missed_sload;
                         }
                         handle_blockhash_effect(bn.v);
                         st.stack.push_back(CVal{});
@@ -3173,7 +3275,7 @@ namespace
                             st.stack.push_back(w);
                         }
                         else {
-                            st.stack.push_back(CVal{});
+                            st.stack.push_back(unknown_cval(off.missed_sload));
                         }
                         break;
                     }
@@ -3184,22 +3286,21 @@ namespace
                             auto const o = static_cast<size_t>(*off);
                             if (val.has_value()) {
                                 auto const wb = store_be_as<bytes32_t>(*val);
-                                uint32_t const gb = off.gbits | val.gbits;
+                                taint_range(st, o, 32, off.gbits | val.gbits, false);
                                 for (size_t i = 0;
                                      i < 32 && o + i < STAGE2_MEM_BYTES;
                                      ++i) {
                                     st.mem[o + i] = CByte{
-                                        .val = wb.bytes[i],
-                                        .known = true,
-                                        .gbits = gb};
+                                        .val = wb.bytes[i], .known = true};
                                 }
                             }
                             else {
+                                taint_range(st, o, 32, 0u, val.missed_sload);
                                 for (size_t i = 0;
                                      i < 32 && o + i < STAGE2_MEM_BYTES;
                                      ++i) {
-                                    st.mem[o + i] = CByte{
-                                        .val = 0, .known = false, .gbits = 0};
+                                    st.mem[o + i] =
+                                        CByte{.val = 0, .known = false};
                                 }
                             }
                         }
@@ -3214,15 +3315,17 @@ namespace
                             require_gbits(off.gbits);
                             auto const o = static_cast<size_t>(*off);
                             if (o < STAGE2_MEM_BYTES) {
+                                taint_range(
+                                    st,
+                                    o,
+                                    1,
+                                    val ? (off.gbits | val.gbits) : 0u,
+                                    !val && val.missed_sload);
                                 st.mem[o] =
                                     val ? CByte{.val = static_cast<uint8_t>(
                                                     *val & 0xffu),
-                                                .known = true,
-                                                .gbits = off.gbits | val.gbits}
-                                        : CByte{
-                                              .val = 0,
-                                              .known = false,
-                                              .gbits = 0};
+                                                .known = true}
+                                        : CByte{.val = 0, .known = false};
                             }
                         }
                         else {
@@ -3244,17 +3347,18 @@ namespace
                             auto const d = static_cast<size_t>(*dst);
                             auto const s = static_cast<size_t>(*src);
                             auto const l = static_cast<size_t>(*len);
+                            taint_range(
+                                st,
+                                d,
+                                l,
+                                cgb | range_gbits(st, s, l),
+                                range_missed(st, s, l));
                             std::vector<CByte> tmp(l);
                             for (size_t i = 0; i < l; ++i) {
-                                if (s + i < STAGE2_MEM_BYTES &&
-                                    st.mem[s + i].known) {
-                                    tmp[i] = st.mem[s + i];
-                                    tmp[i].gbits |= cgb;
-                                }
-                                else {
-                                    tmp[i] = CByte{
-                                        .val = 0, .known = false, .gbits = 0};
-                                }
+                                tmp[i] = (s + i < STAGE2_MEM_BYTES &&
+                                          st.mem[s + i].known)
+                                             ? st.mem[s + i]
+                                             : CByte{.val = 0, .known = false};
                             }
                             for (size_t i = 0;
                                  i < l && d + i < STAGE2_MEM_BYTES;
@@ -3281,6 +3385,7 @@ namespace
                             auto const d = static_cast<size_t>(*dst);
                             auto const s = static_cast<size_t>(*src);
                             auto const l = static_cast<size_t>(*len);
+                            taint_range(st, d, l, cgb, false);
                             for (size_t i = 0;
                                  i < l && d + i < STAGE2_MEM_BYTES;
                                  ++i) {
@@ -3289,8 +3394,8 @@ namespace
                                         (s + i < fctx.calldata.raw.size())
                                             ? fctx.calldata.raw[s + i]
                                             : uint8_t{0};
-                                    st.mem[d + i] = CByte{
-                                        .val = bv, .known = true, .gbits = cgb};
+                                    st.mem[d + i] =
+                                        CByte{.val = bv, .known = true};
                                 }
                                 else {
                                     uint64_t const pos = s + i;
@@ -3301,14 +3406,11 @@ namespace
                                             store_be_as<bytes32_t>(*w);
                                         st.mem[d + i] = CByte{
                                             .val = wb.bytes[pos & 31ULL],
-                                            .known = true,
-                                            .gbits = cgb};
+                                            .known = true};
                                     }
                                     else {
-                                        st.mem[d + i] = CByte{
-                                            .val = 0,
-                                            .known = false,
-                                            .gbits = 0};
+                                        st.mem[d + i] =
+                                            CByte{.val = 0, .known = false};
                                     }
                                 }
                             }
@@ -3332,6 +3434,7 @@ namespace
                             auto const d = static_cast<size_t>(*dst);
                             auto const s = static_cast<size_t>(*src);
                             auto const l = static_cast<size_t>(*len);
+                            taint_range(st, d, l, cgb, false);
                             for (size_t i = 0;
                                  i < l && d + i < STAGE2_MEM_BYTES;
                                  ++i) {
@@ -3339,8 +3442,7 @@ namespace
                                     (s + i < code_view.size())
                                         ? code_view[s + i]
                                         : uint8_t{0};
-                                st.mem[d + i] = CByte{
-                                    .val = bv, .known = true, .gbits = cgb};
+                                st.mem[d + i] = CByte{.val = bv, .known = true};
                             }
                         }
                         else {
@@ -3363,8 +3465,7 @@ namespace
                             for (size_t i = 0;
                                  i < l && d + i < STAGE2_MEM_BYTES;
                                  ++i) {
-                                st.mem[d + i] =
-                                    CByte{.val = 0, .known = false, .gbits = 0};
+                                st.mem[d + i] = CByte{.val = 0, .known = false};
                             }
                         }
                         else {
@@ -3375,6 +3476,7 @@ namespace
                     case OpCode::SLoad: {
                         auto const sk_u = pop1();
                         if (!sk_u) {
+                            failed_on_missed_sload |= sk_u.missed_sload;
                             mark_inf();
                             st.stack.push_back(CVal{});
                         }
@@ -3390,7 +3492,8 @@ namespace
                             if (sv.has_value() && def_g.has_value()) {
                                 gb |= register_s2_guard(*def_g);
                             }
-                            st.stack.push_back(CVal{sv, gb});
+                            st.stack.push_back(
+                                CVal{sv, gb, /*ms=*/!sv.has_value()});
                         }
                         break;
                     }
@@ -3402,6 +3505,7 @@ namespace
                             break;
                         }
                         if (!sk_u) {
+                            failed_on_missed_sload |= sk_u.missed_sload;
                             mark_inf();
                         }
                         else {
@@ -3434,6 +3538,7 @@ namespace
                         auto const ret_off = pop1(), ret_len = pop1();
 
                         if (!addr_u) {
+                            failed_on_missed_sload |= addr_u.missed_sload;
                             mark_inf();
                         }
                         else {
@@ -3455,16 +3560,14 @@ namespace
                                 auto const io = static_cast<size_t>(*in_off);
                                 auto const il = static_cast<size_t>(*in_len);
                                 bool all_known = true;
-                                uint32_t mem_gb = 0u;
                                 for (size_t i = 0; i < il; ++i) {
                                     if (!st.mem[io + i].known) {
                                         all_known = false;
                                         break;
                                     }
-                                    mem_gb |= st.mem[io + i].gbits;
                                 }
                                 if (all_known) {
-                                    require_gbits(mem_gb);
+                                    require_gbits(range_gbits(st, io, il));
                                     exact_sub_buf.resize(il);
                                     for (size_t i = 0; i < il; ++i) {
                                         exact_sub_buf[i] = st.mem[io + i].val;
@@ -3480,11 +3583,7 @@ namespace
                                         st.mem[io + 1].known &&
                                         st.mem[io + 2].known &&
                                         st.mem[io + 3].known) {
-                                        require_gbits(
-                                            st.mem[io].gbits |
-                                            st.mem[io + 1].gbits |
-                                            st.mem[io + 2].gbits |
-                                            st.mem[io + 3].gbits);
+                                        require_gbits(range_gbits(st, io, 4));
                                         sub_cd.has_known_selector = true;
                                         sub_cd.selector =
                                             (static_cast<uint32_t>(
@@ -3539,8 +3638,7 @@ namespace
                             for (size_t i = 0;
                                  i < rl && ro + i < STAGE2_MEM_BYTES;
                                  ++i) {
-                                st.mem[ro + i] =
-                                    CByte{.val = 0, .known = false, .gbits = 0};
+                                st.mem[ro + i] = CByte{.val = 0, .known = false};
                             }
                         }
                         else if (ret_off && *ret_off < STAGE2_MEM_BYTES) {
@@ -3583,6 +3681,7 @@ namespace
                     st.stack.pop_back();
                     if (!dst || *dst > code_view.size()) {
                         if (!dst) {
+                            failed_on_missed_sload |= dst.missed_sload;
                             mark_inf();
                         }
                         else {
@@ -3608,6 +3707,10 @@ namespace
                     auto const cond = st.stack.back();
                     st.stack.pop_back();
 
+                    if (!cond.has_value() && cond.missed_sload) {
+                        failed_on_missed_sload = true;
+                    }
+
                     bool const take_true = !cond.has_value() || *cond != 0;
                     bool const take_false = !cond.has_value() || *cond == 0;
                     if (cond.has_value() && cond.gbits != 0u) {
@@ -3628,7 +3731,7 @@ namespace
                                         static_cast<uint32_t>(jit->second));
                                 }
                                 else {
-                                    pruned_pure = true; // invalid jumpdest reverts!
+                                    pruned_pure = true;
                                 }
                             }
                             if (!pruned_pure) {
@@ -3644,6 +3747,7 @@ namespace
                     }
                     if (take_true) {
                         if (!dst) {
+                            failed_on_missed_sload |= dst.missed_sload;
                             mark_inf();
                             break;
                         }
@@ -3672,17 +3776,16 @@ namespace
                 }
             }
 
-            if (rcache != nullptr && sel_idx < rcache->num_summaries) {
+            if (rcache != nullptr) {
                 if (!fp.infinite) {
-                    rcache->stage2_fail_streak[sel_idx].store(
+                    rcache->stage2_fail_streak[sel_slot].store(
                         0u, std::memory_order_relaxed);
                 }
-                else if (!hit_cache_miss && !sload_dirty_or_missed &&
-                         !sload_cache_missed) {
-                    uint8_t const cur = rcache->stage2_fail_streak[sel_idx].load(
+                else if (!hit_cache_miss && !failed_on_missed_sload) {
+                    uint8_t const cur = rcache->stage2_fail_streak[sel_slot].load(
                         std::memory_order_relaxed);
-                    if (cur < 4u) {
-                        rcache->stage2_fail_streak[sel_idx].store(
+                    if (cur < 2u) {
+                        rcache->stage2_fail_streak[sel_slot].store(
                             static_cast<uint8_t>(cur + 1u),
                             std::memory_order_relaxed);
                     }
