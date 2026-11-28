@@ -2091,8 +2091,9 @@ namespace
         void emit_meta_read(Address const &addr, ResolvedAccount const &ra)
         {
             if (addr == env.fee_recipient) {
-                if (ra.status == AcctStatus::KnownAliveImmutableMeta ||
-                    ra.status == AcctStatus::KnownAliveMutableMeta) {
+                if (!env.is_monad_chain &&
+                    (ra.status == AcctStatus::KnownAliveImmutableMeta ||
+                     ra.status == AcctStatus::KnownAliveMutableMeta)) {
                     fp.reads.push_back(hash_account_key(addr));
                 }
                 else {
@@ -2101,8 +2102,14 @@ namespace
                 return;
             }
             fp.reads.push_back(hash_account_key(addr));
-            if (ra.status != AcctStatus::KnownAliveImmutableMeta &&
-                ra.status != AcctStatus::KnownAliveMutableMeta) {
+            // On Monad (MONAD_FOUR+), dipped_into_reserve checks balance on
+            // every EOA (code_hash == NULL_HASH) in state.current_.
+            bool const monad_rb_eoa =
+                env.is_monad_chain &&
+                (!ra.acct.has_value() || ra.acct->code_hash == NULL_HASH);
+            if (monad_rb_eoa ||
+                (ra.status != AcctStatus::KnownAliveImmutableMeta &&
+                 ra.status != AcctStatus::KnownAliveMutableMeta)) {
                 fp.reads.push_back(hash_acct_bal_exact_key(addr));
             }
         }
