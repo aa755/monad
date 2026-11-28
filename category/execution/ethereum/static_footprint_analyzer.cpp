@@ -101,13 +101,13 @@ namespace
         'M', 'S', 'U', 'M', '_', 'V', '0', '1'};
 
     constexpr size_t STAGE1_MEM_BYTES = 512;
-    constexpr size_t STAGE2_MEM_BYTES = 768;
+    constexpr size_t STAGE2_MEM_BYTES = 256;
     constexpr size_t MAX_SELECTORS_PER_CONTRACT = 96;
     constexpr size_t MAX_STAGE1_STATES = 384;
     constexpr size_t MAX_STAGE1_STEPS = 800;
     constexpr size_t MAX_STAGE1_EXPRS = 4096;
-    constexpr size_t MAX_STAGE2_STATES = 384;
-    constexpr size_t MAX_STAGE2_STEPS = 768;
+    constexpr size_t MAX_STAGE2_STATES = 192;
+    constexpr size_t MAX_STAGE2_STEPS = 256;
     constexpr uint32_t MAX_SUBCALL_DEPTH = 5;
     constexpr uint32_t MAX_SUBCALLS_PER_TX = 20;
     constexpr size_t MAX_KECCAK_LEN = 192;
@@ -4787,9 +4787,6 @@ void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
         }
         mmap_offsets_.try_emplace(ch, entry_off);
     }
-#ifdef MADV_DONTNEED
-    (void)::madvise(const_cast<uint8_t *>(mmap_base_), mmap_size_, MADV_DONTNEED);
-#endif
 }
 
 size_t build_static_summary_file(

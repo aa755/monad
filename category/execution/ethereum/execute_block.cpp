@@ -280,6 +280,70 @@ Result<std::vector<Receipt>> execute_block_transactions(
             }
         }
         else if (pcfg.static_summaries != nullptr) {
+            // Parallel io_uring pre-warm of deduplicated cold EOA transfer
+            // recipients (`tx.data.empty()`) so cold ETH transfers are
+            // predicted finite without stalling on cold contract calls:
+            struct ColdTarget
+            {
+                Address addr{};
+                uint32_t first_idx{0};
+            };
+            thread_local std::vector<ColdTarget> cold_targets;
+            cold_targets.clear();
+            for (uint32_t i = 0; i < txn_count; ++i) {
+                if (!transactions[i].to.has_value()) {
+                    continue;
+                }
+                Address const &to = *transactions[i].to;
+                std::optional<Account> tmp;
+                bool need = false;
+                if (!block_state.try_read_account_cached(to, tmp)) {
+                    if (transactions[i].data.empty()) {
+                        need = true;
+                    }
+                }
+                else if (
+                    tmp.has_value() && tmp->code_hash != NULL_HASH &&
+                    pcfg.static_summaries->find(tmp->code_hash) == nullptr &&
+                    block_state.try_find_intercode_cached(tmp->code_hash) ==
+                        nullptr) {
+                    need = true;
+                }
+                if (need) {
+                    bool dup = false;
+                    for (auto const &ct : cold_targets) {
+                        if (ct.addr == to) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        cold_targets.push_back(ColdTarget{to, i});
+                    }
+                }
+            }
+            if (!cold_targets.empty()) {
+                BlockCompletionLatch prewarm_latch{
+                    .remaining = static_cast<uint32_t>(cold_targets.size())};
+                for (auto const &ct : cold_targets) {
+                    priority_pool.submit(
+                        ct.first_idx,
+                        [addr = ct.addr,
+                         &block_state,
+                         summaries = pcfg.static_summaries,
+                         &prewarm_latch]() {
+                            auto const acct = block_state.read_account(addr);
+                            if (acct.has_value() &&
+                                acct->code_hash != NULL_HASH &&
+                                summaries->find(acct->code_hash) == nullptr) {
+                                (void)block_state.read_code(acct->code_hash);
+                            }
+                            prewarm_latch.count_down();
+                        });
+                }
+                prewarm_latch.wait();
+            }
+
             BlockStaticEnv const static_env{
                 .chain_id = chain.get_chain_id(),
                 .is_monad_chain = ::monad::is_monad_trait_v<traits>,
