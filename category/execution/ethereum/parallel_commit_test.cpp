@@ -1250,6 +1250,17 @@ TYPED_TEST(TraitsTest, LiveStaticAnalysisParallelCommitAndSoundnessDifferential)
     auto const proxy_hash = to_bytes(keccak256(proxy_code));
     auto const proxy_icode = vm::make_shared_intercode(proxy_code);
 
+    // Contract that invokes STATICCALL(0x01, ecrecover) + CALL(0x02, val=0, sha256)
+    byte_string const precomp_caller_code = {
+        0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x01,
+        0x5a, 0xfa, 0x50, // STATICCALL(GAS, 0x01, 0, 0, 0, 32); POP
+        0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
+        0x60, 0x02, 0x5a, 0xf1, 0x50, // CALL(GAS, 0x02, 0, 0, 0, 0, 32); POP
+        0x00};
+    auto const precomp_caller_hash = to_bytes(keccak256(precomp_caller_code));
+    auto const precomp_caller_icode =
+        vm::make_shared_intercode(precomp_caller_code);
+
     static constexpr Address beneficiary = make_addr(0xbeefcafe);
     static constexpr Address oracle_addr = make_addr(0xaa01);
     static constexpr Address counter_addr = make_addr(0xbb02);
@@ -1257,7 +1268,8 @@ TYPED_TEST(TraitsTest, LiveStaticAnalysisParallelCommitAndSoundnessDifferential)
     static constexpr Address slot_map_addr = make_addr(0xdd04);
     static constexpr Address usdc_proxy_addr = make_addr(0xee05);
     static constexpr Address usdc_impl_addr = make_addr(0xee06);
-    constexpr size_t NUM_TXS = 24;
+    static constexpr Address precomp_caller_addr = make_addr(0xff07);
+    constexpr size_t NUM_TXS = 28;
 
     auto const balance_slot_for = [](Address const &who) {
         uint8_t buf[64]{};
@@ -1309,6 +1321,16 @@ TYPED_TEST(TraitsTest, LiveStaticAnalysisParallelCommitAndSoundnessDifferential)
                  .account =
                      {std::nullopt,
                       Account{.balance = 0, .code_hash = erc20_impl_hash, .nonce = 1}}}},
+            {precomp_caller_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = precomp_caller_hash, .nonce = 1}}}},
+            {Address{0x01},
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 1, .code_hash = NULL_HASH, .nonce = 0}}}},
             {WITHDRAWAL_REQUEST_ADDRESS,
              StateDelta{
                  .account =
@@ -1356,6 +1378,7 @@ TYPED_TEST(TraitsTest, LiveStaticAnalysisParallelCommitAndSoundnessDifferential)
                 {SLOT_MAP_CODE_HASH, SLOT_MAP_ICODE},
                 {erc20_impl_hash, erc20_impl_icode},
                 {proxy_hash, proxy_icode},
+                {precomp_caller_hash, precomp_caller_icode},
                 {SYSTEM_STUB_CODE_HASH, SYSTEM_STUB_ICODE}},
             BlockHeader{.number = 0});
     };
@@ -1405,30 +1428,34 @@ TYPED_TEST(TraitsTest, LiveStaticAnalysisParallelCommitAndSoundnessDifferential)
             .max_priority_fee_per_gas = 1'000'000'000ULL * (1 + (i % 4)),
         };
 
-        if (i % 6 == 0) {
+        if (i % 7 == 0) {
             // EIP-1967 proxy ERC-20 transfer!
             tx.to = usdc_proxy_addr;
             tx.data = encode_erc20_transfer(make_addr(0x9500 + i), 100 + i);
         }
-        else if (i % 6 == 1) {
+        else if (i % 7 == 1) {
             // Disjoint slot-map write with alternating WETH-style ETH value!
             tx.to = slot_map_addr;
             tx.value = (i % 2 == 1) ? uint256_t{5'000 + i} : uint256_t{0};
             auto const k = make_slot(0x700 + i);
             tx.data = byte_string{k.bytes, k.bytes + 32};
         }
-        else if (i % 6 == 2) {
+        else if (i % 7 == 2) {
             // Shared counter slot RAW conflict!
             tx.to = counter_addr;
         }
-        else if (i % 6 == 3) {
+        else if (i % 7 == 3) {
             // COINBASE.balance exact reader!
             tx.to = cb_reader_addr;
         }
-        else if (i % 6 == 4) {
+        else if (i % 7 == 4) {
             // Direct ETH bribe to beneficiary!
             tx.to = beneficiary;
             tx.value = 10'000 + i;
+        }
+        else if (i % 7 == 5) {
+            // Precompile caller: alive 0x01 STATICCALL + dead 0x02 zero-val CALL!
+            tx.to = precomp_caller_addr;
         }
         else {
             // New dead EOA ETH transfer!

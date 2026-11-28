@@ -716,6 +716,12 @@ try {
         TrieDb ro_db{db, false};
         write_to_file(ro_db.to_json(), dump_snapshot, block_num);
     }
+    if (static_fp_stats.soundness_violations.load() > 0) {
+        LOG_ERROR(
+            "Static footprint soundness check failed with {} violation(s)",
+            static_fp_stats.soundness_violations.load());
+        return EXIT_FAILURE;
+    }
     return result.has_error() ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 catch (monad::MonadException const &e) {

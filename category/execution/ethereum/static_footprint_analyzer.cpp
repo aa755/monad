@@ -55,6 +55,7 @@
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <system_error>
 #include <thread>
@@ -1343,9 +1344,6 @@ namespace
                                 }
                             }
                             if (st.has_forwarded_calldata &&
-                                off < static_cast<uint64_t>(
-                                          st.forward_dest_off) +
-                                          256u &&
                                 off + 32 > st.forward_dest_off) {
                                 st.has_forwarded_calldata = false;
                             }
@@ -1709,9 +1707,7 @@ namespace
                                 st.mem[ro + i] = SymByte{};
                             }
                             if (st.has_forwarded_calldata &&
-                                ro < static_cast<uint64_t>(
-                                         st.forward_dest_off) +
-                                         256u) {
+                                ro + rl > st.forward_dest_off) {
                                 st.has_forwarded_calldata = false;
                             }
                         }
@@ -3270,6 +3266,8 @@ namespace
             auto const ra = resolve_account(BLOCK_HISTORY_ADDRESS);
             emit_meta_read(BLOCK_HISTORY_ADDRESS, ra);
             if (env.eip_2935_active ||
+                ra.status == AcctStatus::CacheMiss ||
+                ra.status == AcctStatus::UnknownMaybeCreatedOrDestroyed ||
                 (ra.acct.has_value() && ra.acct->code_hash != NULL_HASH)) {
                 if (bn.has_value()) {
                     uint256_t const idx = *bn % 8191u;
@@ -3304,21 +3302,45 @@ namespace
             }
 
             bool const is_zero_val = val_opt.has_value() && *val_opt == 0;
+            bool const definitely_nonzero_val =
+                val_opt.has_value() && *val_opt > 0;
 
             // Pure precompile fast path:
+            // Note that in execute_call_message -> pre_call, STATICCALL calls
+            // state.touch(target) and CALL(val=0) calls state.add_to_balance(target, 0),
+            // both of which read `target` into state.original_[target]! Only
+            // DELEGATECALL (or a reverting nonzero-value CALL inside STATICCALL)
+            // avoids touching state.original_[target].
             if (is_pure_precompile(target)) {
-                if (kind == StaticSubCallKind::Call && !is_zero_val) {
-                    if (parent_ctx.is_static) {
-                        return;
-                    }
-                    // Positive/unknown ETH transfer to precompile:
-                    auto const ra = resolve_account(target);
-                    if (ra.status == AcctStatus::CacheMiss) {
-                        mark_inf(/*cache_miss=*/true);
-                        return;
-                    }
-                    emit_value_transfer(parent_ctx.self_addr, target, ra, val_opt);
+                if (kind == StaticSubCallKind::DelegateCall) {
+                    return;
                 }
+                if (kind == StaticSubCallKind::StaticCall) {
+                    auto const ra = resolve_account(target);
+                    emit_meta_read(target, ra);
+                    return;
+                }
+                // StaticSubCallKind::Call
+                if (parent_ctx.is_static) {
+                    if (definitely_nonzero_val) {
+                        return;
+                    }
+                    auto const ra = resolve_account(target);
+                    emit_meta_read(target, ra);
+                    return;
+                }
+                if (is_zero_val) {
+                    auto const ra = resolve_account(target);
+                    emit_meta_read(target, ra);
+                    return;
+                }
+                // Positive/unknown ETH transfer to precompile:
+                auto const ra = resolve_account(target);
+                if (ra.status == AcctStatus::CacheMiss) {
+                    mark_inf(/*cache_miss=*/true);
+                    return;
+                }
+                emit_value_transfer(parent_ctx.self_addr, target, ra, val_opt);
                 return;
             }
 
@@ -3372,12 +3394,17 @@ namespace
             }
 
             // StaticSubCallKind::Call
-            if (parent_ctx.is_static && !is_zero_val) {
-                // Non-zero value CALL inside STATICCALL reverts immediately!
+            if (parent_ctx.is_static && definitely_nonzero_val) {
+                // Non-zero value CALL inside STATICCALL reverts in call.cpp:124
+                // AFTER ctx->host->access_account(target) in call.cpp:86!
+                if (!(env.eip_3651_active && target == header.beneficiary)) {
+                    emit_meta_read(target, ra);
+                }
                 return;
             }
 
-            if (is_zero_val) {
+            bool const effective_zero_val = is_zero_val || parent_ctx.is_static;
+            if (effective_zero_val) {
                 if (ra.status == AcctStatus::KnownDead) {
                     // Touching a dead/empty account with 0 value:
                     if (target == env.fee_recipient) {
@@ -3406,7 +3433,8 @@ namespace
             child.self_addr = target;
             child.caller = parent_ctx.self_addr;
             child.origin = parent_ctx.origin;
-            child.call_value = val_opt;
+            child.call_value =
+                effective_zero_val ? std::optional<uint256_t>{0} : val_opt;
             child.calldata = sub_cd;
             child.depth = parent_ctx.depth + 1u;
             child.is_static = parent_ctx.is_static;
@@ -3660,6 +3688,47 @@ namespace
             std::memcpy(out.data(), data + off, bytes);
             off += bytes;
         }
+    }
+
+    template <typename T>
+    void skip_vec_pod(uint8_t const *const data, size_t const sz, size_t &off)
+    {
+        static_assert(std::is_trivially_copyable_v<T>);
+        uint32_t const n = read_pod_buf<uint32_t>(data, sz, off);
+        size_t const bytes = static_cast<size_t>(n) * sizeof(T);
+        MONAD_ASSERT_THROW(off + bytes <= sz, "truncated summary vec");
+        off += bytes;
+    }
+
+    StaticContractSummary decode_contract_summary(
+        uint8_t const *const data, size_t const sz, size_t off)
+    {
+        StaticContractSummary cs{};
+        cs.code_hash = read_pod_buf<bytes32_t>(data, sz, off);
+        cs.code_size = read_pod_buf<uint32_t>(data, sz, off);
+        uint8_t const cflags = read_pod_buf<uint8_t>(data, sz, off);
+        cs.can_be_destroyed = (cflags & 1u) != 0;
+        cs.is_trivial_empty = (cflags & 2u) != 0;
+        cs.empty_calldata_idx = read_pod_buf<uint32_t>(data, sz, off);
+        cs.unmatched_selector_idx = read_pod_buf<uint32_t>(data, sz, off);
+        read_vec_pod(data, sz, off, cs.selectors);
+        read_vec_pod(data, sz, off, cs.bytecode);
+
+        uint32_t const n_sums = read_pod_buf<uint32_t>(data, sz, off);
+        cs.summaries.resize(n_sums);
+        for (uint32_t k = 0; k < n_sums; ++k) {
+            auto &s = cs.summaries[k];
+            uint8_t const sflags = read_pod_buf<uint8_t>(data, sz, off);
+            s.is_infinite = (sflags & 1u) != 0;
+            s.needs_concrete_eval = (sflags & 2u) != 0;
+            read_vec_pod(data, sz, off, s.exprs);
+            read_vec_pod(data, sz, off, s.keccak_slices);
+            read_vec_pod(data, sz, off, s.acct_effects);
+            read_vec_pod(data, sz, off, s.slot_effects);
+            read_vec_pod(data, sz, off, s.subcalls);
+            read_vec_pod(data, sz, off, s.subcall_arg_words);
+        }
+        return cs;
     }
     bool compact_selector_summary(StaticSelectorSummary &s)
     {
@@ -3937,6 +4006,15 @@ StaticSummaryStore::StaticSummaryStore(std::filesystem::path const &path)
     load_from_file(path);
 }
 
+StaticSummaryStore::~StaticSummaryStore()
+{
+    if (mmap_base_ != nullptr) {
+        (void)::munmap(const_cast<uint8_t *>(mmap_base_), mmap_size_);
+        mmap_base_ = nullptr;
+        mmap_size_ = 0;
+    }
+}
+
 void StaticSummaryStore::insert_preloaded(StaticContractSummary &&summary)
 {
     if (preloaded_index_.contains(summary.code_hash)) {
@@ -3954,10 +4032,23 @@ StaticSummaryStore::find(bytes32_t const &code_hash) const noexcept
         it != preloaded_index_.end()) {
         return &preloaded_summaries_[it->second];
     }
-    std::shared_lock<std::shared_mutex> const rlock{dynamic_mutex_};
-    if (auto const dit = dynamic_cache_.find(code_hash);
-        dit != dynamic_cache_.end()) {
-        return dit->second.get();
+    {
+        std::shared_lock<std::shared_mutex> const rlock{dynamic_mutex_};
+        if (auto const dit = dynamic_cache_.find(code_hash);
+            dit != dynamic_cache_.end()) {
+            return dit->second.get();
+        }
+    }
+    if (mmap_base_ != nullptr) {
+        if (auto const mit = mmap_offsets_.find(code_hash);
+            mit != mmap_offsets_.end()) {
+            auto decoded = std::make_shared<StaticContractSummary const>(
+                decode_contract_summary(mmap_base_, mmap_size_, mit->second));
+            std::unique_lock<std::shared_mutex> const wlock{dynamic_mutex_};
+            auto const [it, _] =
+                dynamic_cache_.emplace(code_hash, std::move(decoded));
+            return it->second.get();
+        }
     }
     return nullptr;
 }
@@ -4043,76 +4134,76 @@ void StaticSummaryStore::save_to_file(std::filesystem::path const &path) const
 
 void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
 {
+    if (mmap_base_ != nullptr) {
+        (void)::munmap(const_cast<uint8_t *>(mmap_base_), mmap_size_);
+        mmap_base_ = nullptr;
+        mmap_size_ = 0;
+    }
+    preloaded_summaries_.clear();
+    preloaded_index_.clear();
+    mmap_offsets_.clear();
+    {
+        std::unique_lock<std::shared_mutex> const wlock{dynamic_mutex_};
+        dynamic_cache_.clear();
+    }
+
     int const fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         throw std::system_error(errno, std::generic_category());
     }
     struct stat st{};
     if (::fstat(fd, &st) != 0) {
+        int const err = errno;
         ::close(fd);
-        throw std::system_error(errno, std::generic_category());
+        throw std::system_error(err, std::generic_category());
     }
     size_t const file_sz = static_cast<size_t>(st.st_size);
-    std::vector<uint8_t> raw(file_sz);
-    size_t pos = 0;
-    while (pos < file_sz) {
-        ssize_t const r = ::read(fd, raw.data() + pos, file_sz - pos);
-        if (r < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            ::close(fd);
-            throw std::system_error(errno, std::generic_category());
-        }
-        if (r == 0) {
-            break;
-        }
-        pos += static_cast<size_t>(r);
-    }
+    MONAD_ASSERT_THROW(file_sz >= 16u, "summary header too short");
+
+    void *const mapped =
+        ::mmap(nullptr, file_sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    int const mmap_err = errno;
     ::close(fd);
+    if (mapped == MAP_FAILED) {
+        throw std::system_error(mmap_err, std::generic_category());
+    }
+
+    auto const *const base = static_cast<uint8_t const *>(mapped);
+    mmap_base_ = base;
+    mmap_size_ = file_sz;
 
     size_t off = 0;
-    MONAD_ASSERT_THROW(off + 16 <= file_sz, "summary header too short");
     MONAD_ASSERT_THROW(
-        std::memcmp(raw.data(), SUMMARY_FILE_MAGIC, 8) == 0,
+        std::memcmp(base, SUMMARY_FILE_MAGIC, 8) == 0,
         "invalid static summary magic");
     off += 8;
-    uint64_t const count = read_pod_buf<uint64_t>(raw.data(), file_sz, off);
-
-    preloaded_summaries_.clear();
-    preloaded_summaries_.reserve(count);
-    preloaded_index_.clear();
-    preloaded_index_.reserve(count);
+    uint64_t const count = read_pod_buf<uint64_t>(base, file_sz, off);
+    mmap_offsets_.reserve(count);
 
     for (uint64_t i = 0; i < count; ++i) {
-        StaticContractSummary cs{};
-        cs.code_hash = read_pod_buf<bytes32_t>(raw.data(), file_sz, off);
-        cs.code_size = read_pod_buf<uint32_t>(raw.data(), file_sz, off);
-        uint8_t const cflags = read_pod_buf<uint8_t>(raw.data(), file_sz, off);
-        cs.can_be_destroyed = (cflags & 1u) != 0;
-        cs.is_trivial_empty = (cflags & 2u) != 0;
-        cs.empty_calldata_idx = read_pod_buf<uint32_t>(raw.data(), file_sz, off);
-        cs.unmatched_selector_idx =
-            read_pod_buf<uint32_t>(raw.data(), file_sz, off);
-        read_vec_pod(raw.data(), file_sz, off, cs.selectors);
-        read_vec_pod(raw.data(), file_sz, off, cs.bytecode);
+        size_t const entry_off = off;
+        bytes32_t const ch = read_pod_buf<bytes32_t>(base, file_sz, off);
+        constexpr size_t FIXED_META_BYTES =
+            sizeof(uint32_t) + sizeof(uint8_t) + sizeof(uint32_t) +
+            sizeof(uint32_t);
+        MONAD_ASSERT_THROW(
+            off + FIXED_META_BYTES <= file_sz, "truncated summary metadata");
+        off += FIXED_META_BYTES;
+        skip_vec_pod<StaticSelectorMapEntry>(base, file_sz, off);
+        skip_vec_pod<uint8_t>(base, file_sz, off);
 
-        uint32_t const n_sums = read_pod_buf<uint32_t>(raw.data(), file_sz, off);
-        cs.summaries.resize(n_sums);
+        uint32_t const n_sums = read_pod_buf<uint32_t>(base, file_sz, off);
         for (uint32_t k = 0; k < n_sums; ++k) {
-            auto &s = cs.summaries[k];
-            uint8_t const sflags =
-                read_pod_buf<uint8_t>(raw.data(), file_sz, off);
-            s.is_infinite = (sflags & 1u) != 0;
-            s.needs_concrete_eval = (sflags & 2u) != 0;
-            read_vec_pod(raw.data(), file_sz, off, s.exprs);
-            read_vec_pod(raw.data(), file_sz, off, s.keccak_slices);
-            read_vec_pod(raw.data(), file_sz, off, s.acct_effects);
-            read_vec_pod(raw.data(), file_sz, off, s.slot_effects);
-            read_vec_pod(raw.data(), file_sz, off, s.subcalls);
-            read_vec_pod(raw.data(), file_sz, off, s.subcall_arg_words);
+            MONAD_ASSERT_THROW(off + 1u <= file_sz, "truncated sflags");
+            off += 1u;
+            skip_vec_pod<StaticExprNode>(base, file_sz, off);
+            skip_vec_pod<StaticKeccakSlice>(base, file_sz, off);
+            skip_vec_pod<StaticAcctEffect>(base, file_sz, off);
+            skip_vec_pod<StaticSlotEffect>(base, file_sz, off);
+            skip_vec_pod<StaticSubCallEffect>(base, file_sz, off);
+            skip_vec_pod<uint16_t>(base, file_sz, off);
         }
-        insert_preloaded(std::move(cs));
+        mmap_offsets_.try_emplace(ch, entry_off);
     }
 }
 
@@ -4335,14 +4426,15 @@ void instantiate_block_static_footprints(
         }
         else if (inst.is_pure_precompile(to)) {
             is_plain_eoa = true;
-            if (tx.value > 0) {
-                auto const to_ra = inst.resolve_account(to);
-                if (to_ra.status == Instantiator::AcctStatus::CacheMiss) {
-                    inst.mark_inf(/*cache_miss=*/true);
-                }
-                else {
-                    inst.emit_value_transfer(sender, to, to_ra, tx.value);
-                }
+            auto const to_ra = inst.resolve_account(to);
+            if (tx.value == 0) {
+                inst.emit_meta_read(to, to_ra);
+            }
+            else if (to_ra.status == Instantiator::AcctStatus::CacheMiss) {
+                inst.mark_inf(/*cache_miss=*/true);
+            }
+            else {
+                inst.emit_value_transfer(sender, to, to_ra, tx.value);
             }
         }
         else {
@@ -4480,6 +4572,9 @@ uint64_t verify_static_footprints_against_ideal(
     MONAD_ASSERT(static_fps.size() == ideal_views.size());
     uint64_t violations = 0;
 
+    static std::atomic<uint64_t> total_logged_violations{0};
+    constexpr uint64_t MAX_LOGGED_VIOLATIONS = 64;
+
     ankerl::unordered_dense::set<uint64_t> s_reads{};
     ankerl::unordered_dense::set<uint64_t> s_writes{};
 
@@ -4491,22 +4586,28 @@ uint64_t verify_static_footprints_against_ideal(
         }
 
         if (ifp.infinite) {
-            LOG_ERROR(
-                "SOUNDNESS VIOLATION block={} tx={}: ideal is infinite but "
-                "static is finite!",
-                block_number,
-                i);
+            if (total_logged_violations.fetch_add(1u, std::memory_order_relaxed) <
+                MAX_LOGGED_VIOLATIONS) {
+                LOG_ERROR(
+                    "SOUNDNESS VIOLATION block={} tx={}: ideal is infinite but "
+                    "static is finite!",
+                    block_number,
+                    i);
+            }
             ++violations;
             continue;
         }
 
         if (ifp.touches_fee_recipient && !sfp.touches_fee_recipient) {
-            LOG_ERROR(
-                "SOUNDNESS VIOLATION block={} tx={} to={}: missed "
-                "touches_fee_recipient!",
-                block_number,
-                i,
-                transactions[i].to.value_or(Address{}));
+            if (total_logged_violations.fetch_add(1u, std::memory_order_relaxed) <
+                MAX_LOGGED_VIOLATIONS) {
+                LOG_ERROR(
+                    "SOUNDNESS VIOLATION block={} tx={} to={}: missed "
+                    "touches_fee_recipient!",
+                    block_number,
+                    i,
+                    transactions[i].to.value_or(Address{}));
+            }
             ++violations;
             continue;
         }
@@ -4524,33 +4625,9 @@ uint64_t verify_static_footprints_against_ideal(
         for (uint64_t const iw : ifp.writes) {
             uint64_t const ck = canonical_commit_key(iw);
             if (!s_writes.contains(ck)) {
-                uint32_t const sel =
-                    transactions[i].data.size() >= 4
-                        ? ((static_cast<uint32_t>(transactions[i].data[0])
-                            << 24) |
-                           (static_cast<uint32_t>(transactions[i].data[1])
-                            << 16) |
-                           (static_cast<uint32_t>(transactions[i].data[2])
-                            << 8) |
-                           static_cast<uint32_t>(transactions[i].data[3]))
-                        : 0u;
-                LOG_ERROR(
-                    "SOUNDNESS VIOLATION block={} tx={} to={} sel=0x{:08x}: "
-                    "missed WRITE key 0x{:016x} (tag={})",
-                    block_number,
-                    i,
-                    transactions[i].to.value_or(Address{}),
-                    sel,
-                    iw,
-                    iw >> 62);
-                bad = true;
-                break;
-            }
-        }
-        if (!bad) {
-            for (uint64_t const ir_k : ifp.reads) {
-                uint64_t const ck = canonical_commit_key(ir_k);
-                if (!s_reads.contains(ck) && !s_writes.contains(ck)) {
+                if (total_logged_violations.fetch_add(
+                        1u, std::memory_order_relaxed) <
+                    MAX_LOGGED_VIOLATIONS) {
                     uint32_t const sel =
                         transactions[i].data.size() >= 4
                             ? ((static_cast<uint32_t>(transactions[i].data[0])
@@ -4563,13 +4640,49 @@ uint64_t verify_static_footprints_against_ideal(
                             : 0u;
                     LOG_ERROR(
                         "SOUNDNESS VIOLATION block={} tx={} to={} sel=0x{:08x}: "
-                        "missed READ key 0x{:016x} (tag={})",
+                        "missed WRITE key 0x{:016x} (tag={})",
                         block_number,
                         i,
                         transactions[i].to.value_or(Address{}),
                         sel,
-                        ir_k,
-                        ir_k >> 62);
+                        iw,
+                        iw >> 62);
+                }
+                bad = true;
+                break;
+            }
+        }
+        if (!bad) {
+            for (uint64_t const ir_k : ifp.reads) {
+                uint64_t const ck = canonical_commit_key(ir_k);
+                if (!s_reads.contains(ck) && !s_writes.contains(ck)) {
+                    if (total_logged_violations.fetch_add(
+                            1u, std::memory_order_relaxed) <
+                        MAX_LOGGED_VIOLATIONS) {
+                        uint32_t const sel =
+                            transactions[i].data.size() >= 4
+                                ? ((static_cast<uint32_t>(
+                                        transactions[i].data[0])
+                                    << 24) |
+                                   (static_cast<uint32_t>(
+                                        transactions[i].data[1])
+                                    << 16) |
+                                   (static_cast<uint32_t>(
+                                        transactions[i].data[2])
+                                    << 8) |
+                                   static_cast<uint32_t>(
+                                       transactions[i].data[3]))
+                                : 0u;
+                        LOG_ERROR(
+                            "SOUNDNESS VIOLATION block={} tx={} to={} "
+                            "sel=0x{:08x}: missed READ key 0x{:016x} (tag={})",
+                            block_number,
+                            i,
+                            transactions[i].to.value_or(Address{}),
+                            sel,
+                            ir_k,
+                            ir_k >> 62);
+                    }
                     bad = true;
                     break;
                 }

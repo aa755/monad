@@ -207,6 +207,11 @@ class StaticSummaryStore final
         preloaded_index_{};
     std::vector<StaticContractSummary> preloaded_summaries_{};
 
+    uint8_t const *mmap_base_{nullptr};
+    size_t mmap_size_{0};
+    ankerl::unordered_dense::map<bytes32_t, size_t, Bytes32Hash>
+        mmap_offsets_{};
+
     mutable std::shared_mutex dynamic_mutex_{};
     mutable ankerl::unordered_dense::map<
         bytes32_t, std::shared_ptr<StaticContractSummary const>, Bytes32Hash>
@@ -215,6 +220,10 @@ class StaticSummaryStore final
 public:
     StaticSummaryStore() = default;
     explicit StaticSummaryStore(std::filesystem::path const &path);
+    ~StaticSummaryStore();
+
+    StaticSummaryStore(StaticSummaryStore const &) = delete;
+    StaticSummaryStore &operator=(StaticSummaryStore const &) = delete;
 
     void insert_preloaded(StaticContractSummary &&summary);
     void save_to_file(std::filesystem::path const &path) const;
@@ -222,7 +231,7 @@ public:
 
     [[nodiscard]] size_t size() const noexcept
     {
-        return preloaded_summaries_.size();
+        return preloaded_summaries_.size() + mmap_offsets_.size();
     }
 
     [[nodiscard]] StaticContractSummary const *

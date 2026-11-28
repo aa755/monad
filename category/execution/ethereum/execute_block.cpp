@@ -260,6 +260,7 @@ Result<std::vector<Receipt>> execute_block_transactions(
                 pcfg.static_stats);
             MONAD_ASSERT(owned_footprints.size() == txn_count);
 
+            bool fallback_to_ideal = false;
             if (pcfg.verify_ideal_reader != nullptr) {
                 thread_local std::vector<TxFootprintView> ideal_views;
                 if (pcfg.verify_ideal_reader->load_block_views(
@@ -279,20 +280,23 @@ Result<std::vector<Receipt>> execute_block_transactions(
                         pcfg.static_stats->soundness_violations.fetch_add(
                             viol, std::memory_order_relaxed);
                     }
-                    MONAD_ASSERT_THROW(
-                        viol == 0,
-                        "static footprint soundness violation detected");
+                    if (viol > 0) {
+                        footprint_views = ideal_views;
+                        fallback_to_ideal = true;
+                    }
                 }
             }
 
-            footprint_views.resize(txn_count);
-            for (size_t i = 0; i < txn_count; ++i) {
-                footprint_views[i] = TxFootprintView{
-                    .infinite = owned_footprints[i].infinite,
-                    .touches_fee_recipient =
-                        owned_footprints[i].touches_fee_recipient,
-                    .reads = owned_footprints[i].reads,
-                    .writes = owned_footprints[i].writes};
+            if (!fallback_to_ideal) {
+                footprint_views.resize(txn_count);
+                for (size_t i = 0; i < txn_count; ++i) {
+                    footprint_views[i] = TxFootprintView{
+                        .infinite = owned_footprints[i].infinite,
+                        .touches_fee_recipient =
+                            owned_footprints[i].touches_fee_recipient,
+                        .reads = owned_footprints[i].reads,
+                        .writes = owned_footprints[i].writes};
+                }
             }
         }
         else if (
