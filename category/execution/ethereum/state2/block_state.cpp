@@ -296,12 +296,25 @@ void BlockState::init_parallel_fee_recipient(
     Address const &fee_recipient, uint64_t const block_number,
     size_t const txn_count)
 {
-    (void)read_account(fee_recipient);
+    auto const init_acct = read_account(fee_recipient);
+    fee_recipient_initially_dead_ = is_dead(init_acct);
+    fee_recipient_immortal_eoa_ =
+        init_acct.has_value() && init_acct->code_hash == NULL_HASH &&
+        init_acct->nonce > 0;
     parallel_fee_enabled_ = true;
     fee_recipient_ = fee_recipient;
     block_number_ = block_number;
     flushed_up_to_ = 0;
     fee_entries_.assign(txn_count, DeferredFeeEntry{});
+}
+
+void BlockState::set_footprint_writer(
+    IdealFootprintWriter *const writer, Address const &fee_recipient)
+{
+    footprint_writer_ = writer;
+    footprint_fee_recipient_ = fee_recipient;
+    footprint_fee_initially_dead_ =
+        writer != nullptr ? is_dead(read_account(fee_recipient)) : false;
 }
 
 void BlockState::record_deferred_fee(

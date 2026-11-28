@@ -247,13 +247,18 @@ Result<std::vector<Receipt>> execute_block_transactions(
         }
         MONAD_ASSERT(footprint_views.size() == txn_count);
 
+        block_state.init_parallel_fee_recipient(
+            fee_recipient, header.number, txn_count);
+
         auto const dag_begin = std::chrono::steady_clock::now();
         ParallelCommitSystem pcs{
             static_cast<uint32_t>(txn_count),
             std::span<TxFootprintView const>{footprint_views.data(), txn_count},
             fee_recipient,
             pcfg.exec_gate,
-            /*strict_account_exec_gate=*/false};
+            /*strict_account_exec_gate=*/false,
+            block_state.fee_recipient_initially_dead(),
+            block_state.fee_recipient_immortal_eoa()};
         auto const dag_ns =
             static_cast<uint64_t>(std::chrono::duration_cast<
                                       std::chrono::nanoseconds>(
@@ -261,8 +266,6 @@ Result<std::vector<Receipt>> execute_block_transactions(
                                       dag_begin)
                                       .count());
 
-        block_state.init_parallel_fee_recipient(
-            fee_recipient, header.number, txn_count);
         block_state.set_parallel_commit_system(&pcs);
 
         struct PcsScopeReset

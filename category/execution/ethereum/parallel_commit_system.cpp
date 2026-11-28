@@ -160,10 +160,14 @@ namespace
 
 FeeSinkDeferralInfo evaluate_fee_sink_before_reward(
     State const &state, Address const &fee_sink,
-    bool const had_fee_sink_before_fee) noexcept
+    bool const had_fee_sink_before_fee,
+    bool const fee_sink_initially_dead) noexcept
 {
     if (!had_fee_sink_before_fee) {
         return {.can_defer = true, .modified_before_fee = false};
+    }
+    if (fee_sink_initially_dead) {
+        return {.can_defer = false, .modified_before_fee = true};
     }
 
     auto const &original = state.original();
@@ -344,7 +348,9 @@ ParallelCommitSystem::ParallelCommitSystem(
     uint32_t const txn_count,
     std::span<TxFootprintView const> const footprints,
     Address const &fee_recipient, bool const enable_exec_gate,
-    bool const strict_account_exec_gate)
+    bool const strict_account_exec_gate,
+    bool const fee_recipient_initially_dead,
+    bool const fee_recipient_immortal_eoa)
     : txn_count_{txn_count}
     , enable_exec_gate_{enable_exec_gate}
     , pending_deps_{std::make_unique<std::atomic<uint32_t>[]>(txn_count)}
@@ -354,13 +360,20 @@ ParallelCommitSystem::ParallelCommitSystem(
     , must_sync_fee_recipient_{
           std::make_unique_for_overwrite<uint8_t[]>(txn_count)}
 {
-    init_from_views(footprints, fee_recipient, strict_account_exec_gate);
+    init_from_views(
+        footprints,
+        fee_recipient,
+        strict_account_exec_gate,
+        fee_recipient_initially_dead,
+        fee_recipient_immortal_eoa);
 }
 
 ParallelCommitSystem::ParallelCommitSystem(
     uint32_t const txn_count, std::span<TxFootprint const> const footprints,
     Address const &fee_recipient, bool const enable_exec_gate,
-    bool const strict_account_exec_gate)
+    bool const strict_account_exec_gate,
+    bool const fee_recipient_initially_dead,
+    bool const fee_recipient_immortal_eoa)
     : txn_count_{txn_count}
     , enable_exec_gate_{enable_exec_gate}
     , pending_deps_{std::make_unique<std::atomic<uint32_t>[]>(txn_count)}
@@ -379,12 +392,19 @@ ParallelCommitSystem::ParallelCommitSystem(
             .reads = footprints[i].reads,
             .writes = footprints[i].writes};
     }
-    init_from_views(views, fee_recipient, strict_account_exec_gate);
+    init_from_views(
+        views,
+        fee_recipient,
+        strict_account_exec_gate,
+        fee_recipient_initially_dead,
+        fee_recipient_immortal_eoa);
 }
 
 void ParallelCommitSystem::init_from_views(
     std::span<TxFootprintView const> const footprints,
-    Address const &fee_recipient, bool const strict_account_exec_gate)
+    Address const &fee_recipient, bool const strict_account_exec_gate,
+    bool const fee_recipient_initially_dead,
+    bool const fee_recipient_immortal_eoa)
 {
     uint32_t const txn_count = txn_count_;
     MONAD_ASSERT(footprints.size() == txn_count);
@@ -444,6 +464,7 @@ void ParallelCommitSystem::init_from_views(
 
     int32_t last_inf = -1;
     int32_t last_prefix_barrier = -1;
+    bool fee_maybe_dead = fee_recipient_initially_dead;
 
     for (uint32_t i = 0; i < txn_count; ++i) {
         auto const &fp = footprints[i];
@@ -469,8 +490,31 @@ void ParallelCommitSystem::init_from_views(
             }
         };
 
-        bool const sync_fee = fp.infinite || fp.touches_fee_recipient;
+        bool touches_fee = fp.touches_fee_recipient;
+        if (!touches_fee && !fp.infinite && fee_maybe_dead) {
+            for (uint64_t const raw_k : fp.reads) {
+                uint64_t const ck = canonical_commit_key(raw_k);
+                if (ck == fee_meta_key || ck == fee_bal_key) {
+                    touches_fee = true;
+                    break;
+                }
+            }
+            if (!touches_fee) {
+                for (uint64_t const raw_k : fp.writes) {
+                    uint64_t const ck = canonical_commit_key(raw_k);
+                    if (ck == fee_meta_key || ck == fee_bal_key) {
+                        touches_fee = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        bool const sync_fee = fp.infinite || touches_fee;
         if (sync_fee) {
+            if (!fee_recipient_immortal_eoa) {
+                fee_maybe_dead = true;
+            }
             must_sync_fee_recipient_[i] = 1u;
             ++fee_sync_txs_;
 

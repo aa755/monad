@@ -151,7 +151,8 @@ struct FeeSinkDeferralInfo
 
 [[nodiscard]] FeeSinkDeferralInfo evaluate_fee_sink_before_reward(
     State const &state, Address const &fee_sink,
-    bool had_fee_sink_before_fee) noexcept;
+    bool had_fee_sink_before_fee,
+    bool fee_sink_initially_dead = false) noexcept;
 
 TxFootprint extract_tx_footprint(
     State const &state, Address const &sender, Address const &fee_recipient,
@@ -192,20 +193,25 @@ class ParallelCommitSystem final
 
     void init_from_views(
         std::span<TxFootprintView const> footprints,
-        Address const &fee_recipient, bool strict_account_exec_gate);
+        Address const &fee_recipient, bool strict_account_exec_gate,
+        bool fee_recipient_initially_dead, bool fee_recipient_immortal_eoa);
 
 public:
     ParallelCommitSystem(
         uint32_t txn_count, std::span<TxFootprintView const> footprints,
         Address const &fee_recipient = Address{},
         bool enable_exec_gate = false,
-        bool strict_account_exec_gate = false);
+        bool strict_account_exec_gate = false,
+        bool fee_recipient_initially_dead = false,
+        bool fee_recipient_immortal_eoa = true);
 
     ParallelCommitSystem(
         uint32_t txn_count, std::span<TxFootprint const> footprints,
         Address const &fee_recipient = Address{},
         bool enable_exec_gate = false,
-        bool strict_account_exec_gate = false);
+        bool strict_account_exec_gate = false,
+        bool fee_recipient_initially_dead = false,
+        bool fee_recipient_immortal_eoa = true);
 
     ParallelCommitSystem(ParallelCommitSystem const &) = delete;
     ParallelCommitSystem &operator=(ParallelCommitSystem const &) = delete;

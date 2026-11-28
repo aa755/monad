@@ -407,7 +407,11 @@ Receipt ExecuteTransaction<traits>::execute_final(
     bool const had_fee_sink = state.original().contains(fee_sink);
     FeeSinkDeferralInfo const fee_info =
         (block_state_.footprint_writer() != nullptr)
-            ? evaluate_fee_sink_before_reward(state, fee_sink, had_fee_sink)
+            ? evaluate_fee_sink_before_reward(
+                  state,
+                  fee_sink,
+                  had_fee_sink,
+                  block_state_.footprint_fee_initially_dead())
             : FeeSinkDeferralInfo{};
 
     auto const *const pcs = block_state_.parallel_commit_system();

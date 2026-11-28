@@ -69,6 +69,8 @@ class BlockState final
     std::mutex self_destruct_mutex_{};
 
     bool parallel_fee_enabled_{false};
+    bool fee_recipient_initially_dead_{false};
+    bool fee_recipient_immortal_eoa_{false};
     Address fee_recipient_{};
     uint64_t block_number_{0};
     uint64_t flushed_up_to_{0};
@@ -76,6 +78,7 @@ class BlockState final
     ParallelCommitSystem *pcs_{nullptr};
     IdealFootprintWriter *footprint_writer_{nullptr};
     Address footprint_fee_recipient_{};
+    bool footprint_fee_initially_dead_{false};
 
 public:
     BlockState(Db &, vm::VM &);
@@ -103,6 +106,16 @@ public:
         return parallel_fee_enabled_;
     }
 
+    [[nodiscard]] bool fee_recipient_initially_dead() const noexcept
+    {
+        return fee_recipient_initially_dead_;
+    }
+
+    [[nodiscard]] bool fee_recipient_immortal_eoa() const noexcept
+    {
+        return fee_recipient_immortal_eoa_;
+    }
+
     [[nodiscard]] Address const &fee_recipient() const noexcept
     {
         return fee_recipient_;
@@ -125,12 +138,7 @@ public:
     }
 
     void set_footprint_writer(
-        IdealFootprintWriter *const writer,
-        Address const &fee_recipient) noexcept
-    {
-        footprint_writer_ = writer;
-        footprint_fee_recipient_ = fee_recipient;
-    }
+        IdealFootprintWriter *writer, Address const &fee_recipient);
 
     [[nodiscard]] IdealFootprintWriter *footprint_writer() const noexcept
     {
@@ -140,6 +148,11 @@ public:
     [[nodiscard]] Address const &footprint_fee_recipient() const noexcept
     {
         return footprint_fee_recipient_;
+    }
+
+    [[nodiscard]] bool footprint_fee_initially_dead() const noexcept
+    {
+        return footprint_fee_initially_dead_;
     }
 
     struct ReleasedState
