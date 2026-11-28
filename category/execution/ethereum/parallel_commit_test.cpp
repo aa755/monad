@@ -1999,3 +1999,441 @@ TYPED_TEST(
     std::filesystem::remove(fp_path);
     std::filesystem::remove(sum_path);
 }
+
+TYPED_TEST(
+    TraitsTest, StaticCallReadWriteSlotAndStage2IntraFrameSStoreSoundness)
+{
+    using Trait = typename TestFixture::Trait;
+
+    Address const beneficiary = make_addr(0x7099);
+    Address const proxy_addr = make_addr(0x7010);
+    Address const impl_addr = make_addr(0x7011);
+    Address const caller_contract_addr = make_addr(0x7012);
+    Address const deposit_contract_addr = make_addr(0x7013);
+
+    // 1. impl_addr: reads slot 0x05 and returns 1
+    byte_string const impl_code{
+        0x60, 0x05, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3};
+    auto const impl_hash = to_bytes(keccak256(impl_code));
+    auto const impl_icode = vm::make_shared_intercode(impl_code);
+
+    // 2. proxy_addr: unconditionally SLOADs admin_slot (0xaa), branches on
+    // CALLER == admin: if admin, SSTOREs admin_slot (0xaa) from calldata(4)
+    // (co-occurring read + write on slot 0xaa in Stage-1 summary!); else
+    // SLOADs impl_slot (0xbb) and DELEGATECALLs impl_addr.
+    byte_string proxy_code{};
+    {
+        auto op = [&](uint8_t b) { proxy_code.push_back(b); };
+        auto push1 = [&](uint8_t v) {
+            op(0x60);
+            op(v);
+        };
+        push1(0xaa);
+        op(0x54); // SLOAD(0xaa)
+        op(0x33); // CALLER
+        op(0x14); // EQ
+        size_t const jumpi_admin_pos = proxy_code.size();
+        push1(0x00); // placeholder for admin JUMPDEST
+        op(0x57);    // JUMPI
+
+        // Fallback path: DELEGATECALL(GAS, SLOAD(0xbb), 0, 0, 0, 0)
+        push1(0x00);
+        push1(0x00);
+        push1(0x00);
+        push1(0x00);
+        push1(0xbb);
+        op(0x54); // SLOAD(0xbb)
+        op(0x5a); // GAS
+        op(0xf4); // DELEGATECALL
+        push1(0x20);
+        push1(0x00);
+        push1(0x00);
+        op(0x3e); // RETURNDATACOPY
+        push1(0x20);
+        push1(0x00);
+        op(0xf3); // RETURN
+
+        proxy_code[jumpi_admin_pos + 1] =
+            static_cast<uint8_t>(proxy_code.size());
+        op(0x5b); // JUMPDEST (admin path)
+        push1(0x04);
+        op(0x35); // CALLDATALOAD(4)
+        push1(0xaa);
+        op(0x55); // SSTORE(0xaa, new_admin)
+        op(0x00); // STOP
+    }
+    auto const proxy_hash = to_bytes(keccak256(proxy_code));
+    auto const proxy_icode = vm::make_shared_intercode(proxy_code);
+
+    // 3. caller_contract_addr: STATICCALLs proxy_addr with selector 0x8da5cb5b
+    byte_string caller_code{};
+    {
+        auto op = [&](uint8_t b) { caller_code.push_back(b); };
+        auto push1 = [&](uint8_t v) {
+            op(0x60);
+            op(v);
+        };
+        op(0x63);
+        op(0x8d);
+        op(0xa5);
+        op(0xcb);
+        op(0x5b);
+        push1(0x00);
+        op(0x52); // MSTORE(0, 0x8da5cb5b)
+        push1(0x20);
+        push1(0x00);
+        push1(0x04);
+        push1(0x1c);
+        op(0x73);
+        caller_code.append(proxy_addr.bytes, 20);
+        op(0x5a);
+        op(0xfa); // STATICCALL
+        op(0x50);
+        push1(0x01);
+        push1(0x01);
+        op(0x55); // SSTORE(1, 1)
+        op(0x00);
+    }
+    auto const caller_hash = to_bytes(keccak256(caller_code));
+    auto const caller_icode = vm::make_shared_intercode(caller_code);
+
+    // 4. deposit_contract_addr (Stage-2 intra-frame SSTORE -> SLOAD hazard):
+    // Forces Stage-2 via calldata-dependent loop/branch, then branches on
+    // SELFBALANCE: fallthrough writes SSTORE(slot 0, 1) and falls into join;
+    // true-jump skips directly to join; join reads SLOAD(slot 0) and if != 0
+    // reads SLOAD(slot 2) and writes SSTORE(slot 3, val).
+    byte_string deposit_code{};
+    {
+        auto op = [&](uint8_t b) { deposit_code.push_back(b); };
+        auto push1 = [&](uint8_t v) {
+            op(0x60);
+            op(v);
+        };
+        // Dynamic CALLDATALOAD(CALLDATALOAD(4)) so Stage-1 marks needs_concrete_eval
+        push1(0x04);
+        op(0x35);
+        op(0x35);
+        op(0x50);
+
+        // JUMPI(join_pc, LT(GAS, 100)): GAS is Unknown in Stage 2 (so JUMPI
+        // enqueues join_pc on top of LIFO worklist!), while at runtime GAS > 100
+        // so LT(GAS, 100) == 0 and execution falls through to SSTORE(slot 0, 1).
+        push1(100);
+        op(0x5a); // GAS
+        op(0x10); // LT
+        size_t const jumpi_join_pos = deposit_code.size();
+        push1(0x00);
+        op(0x57); // JUMPI -> pushed top of LIFO worklist!
+
+        // Fallthrough: SSTORE(slot 0, 1)
+        push1(0x01);
+        push1(0x00);
+        op(0x55);
+
+        // Join JUMPDEST: SLOAD(slot 0); ISZERO; JUMPI(done_pc)
+        deposit_code[jumpi_join_pos + 1] =
+            static_cast<uint8_t>(deposit_code.size());
+        op(0x5b); // JUMPDEST
+        push1(0x00);
+        op(0x54); // SLOAD(slot 0) — pre-block value is 0, but SSTORE above wrote 1!
+        op(0x15); // ISZERO
+        size_t const jumpi_done_pos = deposit_code.size();
+        push1(0x00);
+        op(0x57); // JUMPI
+
+        // Conditional read of slot 2 + write of slot 3:
+        push1(0x02);
+        op(0x54); // SLOAD(slot 2) — MUST NOT BE MISSED!
+        push1(0x03);
+        op(0x55); // SSTORE(slot 3)
+
+        deposit_code[jumpi_done_pos + 1] =
+            static_cast<uint8_t>(deposit_code.size());
+        op(0x5b);
+        op(0x00);
+    }
+    auto const deposit_hash = to_bytes(keccak256(deposit_code));
+    auto const deposit_icode = vm::make_shared_intercode(deposit_code);
+
+    constexpr size_t NUM_TXS = 2;
+    auto const init_db = [&](TrieDb &tdb) {
+        bytes32_t const admin_slot = store_be_as<bytes32_t>(uint256_t{0xaa});
+        bytes32_t const admin_val = store_be_as<bytes32_t>(
+            vm::runtime::uint256_from_address(make_addr(0x9999)));
+        bytes32_t const impl_slot = store_be_as<bytes32_t>(uint256_t{0xbb});
+        bytes32_t const impl_val = store_be_as<bytes32_t>(
+            vm::runtime::uint256_from_address(impl_addr));
+        bytes32_t const slot2 = store_be_as<bytes32_t>(uint256_t{0x02});
+        bytes32_t const slot2_val = store_be_as<bytes32_t>(uint256_t{0x42});
+
+        StateDeltas deltas{
+            {beneficiary,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 1_ether, .code_hash = NULL_HASH, .nonce = 1}}}},
+            {impl_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = impl_hash, .nonce = 1}},
+                 .storage =
+                     {{store_be_as<bytes32_t>(uint256_t{0x05}),
+                       {bytes32_t{}, store_be_as<bytes32_t>(uint256_t{7})}}}}},
+            {proxy_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = proxy_hash, .nonce = 1}},
+                 .storage =
+                     {{admin_slot, {bytes32_t{}, admin_val}},
+                      {impl_slot, {bytes32_t{}, impl_val}}}}},
+            {caller_contract_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = caller_hash, .nonce = 1}}}},
+            {deposit_contract_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = deposit_hash, .nonce = 1}},
+                 .storage = {{slot2, {bytes32_t{}, slot2_val}}}}},
+            {WITHDRAWAL_REQUEST_ADDRESS,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = SYSTEM_STUB_CODE_HASH, .nonce = 1}}}},
+            {CONSOLIDATION_REQUEST_ADDRESS,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = SYSTEM_STUB_CODE_HASH, .nonce = 1}}}}};
+        for (size_t i = 0; i < NUM_TXS; ++i) {
+            deltas.emplace(
+                make_addr(0x7100 + i),
+                StateDelta{
+                    .account = {
+                        std::nullopt,
+                        Account{
+                            .balance = 50_ether,
+                            .code_hash = NULL_HASH,
+                            .nonce = 1}}});
+        }
+        commit_sequential(
+            tdb,
+            std::move(deltas),
+            Code{
+                {impl_hash, impl_icode},
+                {proxy_hash, proxy_icode},
+                {caller_hash, caller_icode},
+                {deposit_hash, deposit_icode},
+                {SYSTEM_STUB_CODE_HASH, SYSTEM_STUB_ICODE}},
+            BlockHeader{.number = 0});
+    };
+
+    static constexpr uint64_t BASE_FEE = 10'000'000'000ULL;
+    Block block{};
+    block.header.number = constants::EARLIEST_SUPPORTED_ETH_BLOCK_NUMBER;
+    block.header.beneficiary = beneficiary;
+    block.header.gas_limit = 30'000'000;
+    if constexpr (Trait::eip_1559_header_active()) {
+        block.header.base_fee_per_gas = BASE_FEE;
+    }
+    if constexpr (Trait::eip_4895_active()) {
+        block.withdrawals = std::vector<Withdrawal>{};
+    }
+    if constexpr (Trait::eip_4844_header_active()) {
+        block.header.blob_gas_used = 0;
+        block.header.excess_blob_gas = 0;
+    }
+    if constexpr (Trait::eip_4788_active()) {
+        block.header.parent_beacon_block_root = bytes32_t{};
+    }
+    if constexpr (Trait::eip_7685_active()) {
+        block.header.requests_hash = EMPTY_REQUESTS_HASH;
+    }
+    if constexpr (Trait::eip_7928_active()) {
+        block.header.block_access_list_hash = bytes32_t{};
+    }
+    if constexpr (Trait::eip_7843_active()) {
+        block.header.block_access_list_hash = bytes32_t{};
+        block.header.slot_number = 0;
+    }
+
+    std::vector<Address> senders{make_addr(0x7100), make_addr(0x7101)};
+    std::vector<std::vector<std::optional<Address>>> const authorities(NUM_TXS);
+    block.transactions.resize(NUM_TXS);
+    {
+        Transaction tx0{
+            .sc = {.signature = {.r = 1, .s = 10}},
+            .nonce = 1,
+            .max_fee_per_gas = BASE_FEE + 2'000'000'000ULL,
+            .gas_limit = 250'000,
+            .value = 0,
+            .to = caller_contract_addr,
+            .type = Trait::eip_1559_header_active() ? TransactionType::eip1559
+                                                    : TransactionType::legacy,
+            .max_priority_fee_per_gas = 1'000'000'000ULL,
+        };
+        byte_string cd1(36, 0);
+        cd1[0] = 0xd7;
+        cd1[1] = 0xbb;
+        cd1[2] = 0x99;
+        cd1[3] = 0xba;
+        cd1[35] = 0x04;
+        Transaction tx1{
+            .sc = {.signature = {.r = 1, .s = 11}},
+            .nonce = 1,
+            .max_fee_per_gas = BASE_FEE + 2'000'000'000ULL,
+            .gas_limit = 250'000,
+            .value = 1000, // pushes SELFBALANCE >= 100 -> executes SSTORE(0,1) + SLOAD(2)!
+            .to = deposit_contract_addr,
+            .type = Trait::eip_1559_header_active() ? TransactionType::eip1559
+                                                    : TransactionType::legacy,
+            .max_priority_fee_per_gas = 1'000'000'000ULL,
+        };
+        tx1.data = std::move(cd1);
+        block.transactions[0] = std::move(tx0);
+        block.transactions[1] = std::move(tx1);
+    }
+
+    auto const run_block = [&](TrieDb &tdb) {
+        BlockHashBufferFinalized block_hash_buffer;
+        block_hash_buffer.set(
+            block.header.number - 1, block.header.parent_hash);
+        vm::VM vm;
+        BlockState bs{tdb, vm};
+        BlockMetrics metrics;
+        fiber::PriorityPool pool{4, 16};
+        std::vector<std::vector<CallFrame>> call_frames(NUM_TXS);
+        std::vector<std::unique_ptr<CallTracerBase>> call_tracers;
+        std::vector<std::unique_ptr<trace::StateTracer>> state_tracers;
+        trace::StateTracer system_call_state_tracer{std::monostate{}};
+        for (size_t i = 0; i < NUM_TXS; ++i) {
+            call_tracers.emplace_back(std::make_unique<NoopCallTracer>());
+            state_tracers.emplace_back(
+                std::make_unique<trace::StateTracer>(std::monostate{}));
+        }
+        auto const senders_and_authorities =
+            combine_senders_and_authorities(senders, authorities);
+        ChainContext<Trait> const chain_ctx = [&] {
+            auto const empty = ChainContext<Trait>::debug_empty();
+            if constexpr (is_monad_trait_v<Trait>) {
+                return ChainContext<Trait>{
+                    .grandparent_senders_and_authorities =
+                        empty.grandparent_senders_and_authorities,
+                    .parent_senders_and_authorities =
+                        empty.parent_senders_and_authorities,
+                    .senders_and_authorities = senders_and_authorities,
+                    .senders = senders,
+                    .authorities = authorities};
+            }
+            else {
+                return empty;
+            }
+        }();
+        auto const receipts_res = [&] {
+            if constexpr (is_monad_trait_v<Trait>) {
+                MonadMainnet const chain{};
+                return execute_block<Trait>(
+                    chain,
+                    block,
+                    senders,
+                    authorities,
+                    bs,
+                    block_hash_buffer,
+                    pool.fiber_group(),
+                    metrics,
+                    call_tracers,
+                    state_tracers,
+                    system_call_state_tracer,
+                    chain_ctx,
+                    nullptr);
+            }
+            else {
+                EthereumMainnet const chain{};
+                return execute_block<Trait>(
+                    chain,
+                    block,
+                    senders,
+                    authorities,
+                    bs,
+                    block_hash_buffer,
+                    pool.fiber_group(),
+                    metrics,
+                    call_tracers,
+                    state_tracers,
+                    system_call_state_tracer,
+                    chain_ctx,
+                    nullptr);
+            }
+        }();
+        MONAD_ASSERT(!receipts_res.has_error());
+        bytes32_t const block_id{1};
+        auto [state, code, _] = std::move(bs).release();
+        commit_simple(
+            tdb,
+            *state,
+            code,
+            block_id,
+            BlockHeader{.number = 1},
+            receipts_res.value(),
+            call_frames,
+            senders,
+            block.transactions);
+        tdb.finalize(1, block_id);
+        tdb.set_block_and_prefix(1);
+        return receipts_res.value();
+    };
+
+    auto const fp_path =
+        std::filesystem::temp_directory_path() /
+        ("monad_static_v34_ideal_" + std::to_string(::getpid()) + ".bin");
+    mpt::Db raw_seq{std::make_unique<InMemoryMachine>()};
+    TrieDb tdb_seq{raw_seq};
+    init_db(tdb_seq);
+    std::vector<Receipt> seq_receipts;
+    {
+        IdealFootprintWriter writer{fp_path};
+        ScopedParallelCommitConfig const guard{false, nullptr, &writer};
+        seq_receipts = run_block(tdb_seq);
+        writer.flush_header();
+    }
+
+    auto const sum_path =
+        std::filesystem::temp_directory_path() /
+        ("monad_static_v34_sum_" + std::to_string(::getpid()) + ".bin");
+    ASSERT_GT(build_static_summary_file(sum_path, {}, &tdb_seq, 2), 0u);
+    StaticSummaryStore store{sum_path};
+    IdealFootprintReader ideal_reader{fp_path};
+
+    mpt::Db raw_par{std::make_unique<InMemoryMachine>()};
+    TrieDb tdb_par{raw_par};
+    init_db(tdb_par);
+    StaticFootprintStats stats{};
+    {
+        ScopedParallelCommitConfig const guard{
+            /*enabled=*/true,
+            /*reader=*/nullptr,
+            /*writer=*/nullptr,
+            /*provider=*/{},
+            /*exec_gate=*/false,
+            &store,
+            &ideal_reader,
+            &stats};
+        auto const par_receipts = run_block(tdb_par);
+        ASSERT_EQ(par_receipts.size(), seq_receipts.size());
+        for (size_t i = 0; i < NUM_TXS; ++i) {
+            EXPECT_EQ(par_receipts[i].status, seq_receipts[i].status);
+            EXPECT_EQ(par_receipts[i].gas_used, seq_receipts[i].gas_used);
+        }
+    }
+
+    EXPECT_EQ(tdb_par.state_root(), tdb_seq.state_root());
+    EXPECT_EQ(stats.soundness_violations.load(), 0u);
+    EXPECT_EQ(stats.predicted_txs.load(), 2u);
+
+    std::filesystem::remove(fp_path);
+    std::filesystem::remove(sum_path);
+}

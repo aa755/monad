@@ -98,7 +98,7 @@ namespace
     using vm::compiler::basic_blocks::Terminator;
 
     constexpr char SUMMARY_FILE_MAGIC[8] = {
-        'M', 'S', 'U', 'M', '_', 'V', '0', '1'};
+        'M', 'S', 'U', 'M', '_', 'V', '0', '2'};
 
     constexpr size_t STAGE1_MEM_BYTES = 512;
     constexpr size_t STAGE2_MEM_BYTES = 256;
@@ -230,6 +230,7 @@ namespace
         std::vector<uint16_t> stack{};
         std::array<SymByte, STAGE1_MEM_BYTES> mem{};
         bool has_forwarded_calldata{false};
+        bool saw_sstore{false};
         uint16_t forward_dest_off{0};
         uint16_t forward_src_off{0};
     };
@@ -549,6 +550,40 @@ namespace
                             return zero_id;
                         }
                     }
+                    uint256_t const low224_mask =
+                        (uint256_t{1} << 224) - 1u;
+                    auto const is_top4_masked = [&](uint16_t const x) {
+                        auto const &xe = sum.exprs[x];
+                        uint256_t const top4 =
+                            uint256_t{0xffffffffULL} << 224;
+                        return xe.op == StaticExprOp::And &&
+                               ((is_calldata_zero_load(xe.a) &&
+                                 is_const(xe.b) && const_val(xe.b) == top4) ||
+                                (is_calldata_zero_load(xe.b) &&
+                                 is_const(xe.a) && const_val(xe.a) == top4));
+                    };
+                    if (is_top4_masked(a) && is_const(b) &&
+                        (const_val(b) & low224_mask) == 0) {
+                        auto const s =
+                            static_cast<uint32_t>(const_val(b) >> 224);
+                        if (std::find(
+                                all_known_selectors.begin(),
+                                all_known_selectors.end(),
+                                s) != all_known_selectors.end()) {
+                            return zero_id;
+                        }
+                    }
+                    if (is_top4_masked(b) && is_const(a) &&
+                        (const_val(a) & low224_mask) == 0) {
+                        auto const s =
+                            static_cast<uint32_t>(const_val(a) >> 224);
+                        if (std::find(
+                                all_known_selectors.begin(),
+                                all_known_selectors.end(),
+                                s) != all_known_selectors.end()) {
+                            return zero_id;
+                        }
+                    }
                 }
             }
 
@@ -832,11 +867,16 @@ namespace
                     if (is_write) {
                         ex.is_write = true;
                     }
+                    else {
+                        ex.is_read = true;
+                    }
                     return;
                 }
             }
-            sum.slot_effects.push_back(
-                StaticSlotEffect{.slot_expr = slot_expr, .is_write = is_write});
+            sum.slot_effects.push_back(StaticSlotEffect{
+                .slot_expr = slot_expr,
+                .is_read = !is_write,
+                .is_write = is_write});
         }
 
         uint64_t compute_return_pc_sig(Stage1State const &st) const noexcept
@@ -883,6 +923,10 @@ namespace
                 dst.has_forwarded_calldata = false;
                 changed = true;
             }
+            if (!dst.saw_sstore && src.saw_sstore) {
+                dst.saw_sstore = true;
+                changed = true;
+            }
             return changed;
         }
 
@@ -915,6 +959,7 @@ namespace
             ankerl::unordered_dense::map<StateKey, Stage1State, StateKeyHash>
                 states{};
             std::vector<StateKey> worklist{};
+            size_t worklist_head = 0;
             ankerl::unordered_dense::set<StateKey, StateKeyHash> in_queue{};
 
             auto const enqueue = [&](uint32_t const bid,
@@ -955,7 +1000,7 @@ namespace
             (void)enqueue(0u, init);
 
             size_t steps = 0;
-            while (!worklist.empty()) {
+            while (worklist_head < worklist.size()) {
                 if (sum.is_infinite && mode != AnalyzeModeKind::DiscoverSelectors) {
                     break;
                 }
@@ -967,8 +1012,14 @@ namespace
                     break;
                 }
 
-                StateKey const cur_key = worklist.back();
-                worklist.pop_back();
+                StateKey cur_key{};
+                if (mode == AnalyzeModeKind::DiscoverSelectors) {
+                    cur_key = worklist[worklist_head++];
+                }
+                else {
+                    cur_key = worklist.back();
+                    worklist.pop_back();
+                }
                 in_queue.erase(cur_key);
 
                 Stage1State st = states.at(cur_key);
@@ -1567,8 +1618,15 @@ namespace
                             }
                             else {
                                 add_slot_effect(slot_e, /*is_write=*/false);
-                                st.stack.push_back(push_node(StaticExprNode{
-                                    .op = StaticExprOp::SLoad, .a = slot_e}));
+                                if (!st.saw_sstore) {
+                                    st.stack.push_back(push_node(StaticExprNode{
+                                        .op = StaticExprOp::SLoad,
+                                        .a = slot_e}));
+                                }
+                                else {
+                                    saw_calldata_branch = true;
+                                    st.stack.push_back(STATIC_EXPR_INVALID);
+                                }
                             }
                         }
                         else {
@@ -1579,6 +1637,7 @@ namespace
                     case OpCode::SStore: {
                         auto const slot_e = pop1();
                         (void)pop1(); // val
+                        st.saw_sstore = true;
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
                             if (slot_e == STATIC_EXPR_INVALID) {
                                 sum.is_infinite = true;
@@ -1599,6 +1658,7 @@ namespace
                         for (uint8_t k = 0; k < n; ++k) {
                             (void)pop1();
                         }
+                        st.saw_sstore = true;
                         st.stack.push_back(STATIC_EXPR_INVALID);
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
                             sum.is_infinite = true;
@@ -1616,6 +1676,9 @@ namespace
                         auto const in_len_e = pop1();
                         auto const ret_off_e = pop1();
                         auto const ret_len_e = pop1();
+                        if (ins.opcode() != OpCode::StaticCall) {
+                            st.saw_sstore = true;
+                        }
 
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
                             if (addr_e == STATIC_EXPR_INVALID) {
@@ -2055,6 +2118,14 @@ namespace
             StaticContractSummary const *contract{nullptr};
         };
 
+        [[nodiscard]] bool is_pending_meta_dirty(Address const &addr) const noexcept
+        {
+            return std::find(
+                       pending_dirty.meta_dirty_accts.begin(),
+                       pending_dirty.meta_dirty_accts.end(),
+                       addr) != pending_dirty.meta_dirty_accts.end();
+        }
+
         ResolvedAccount resolve_account(Address const &addr)
         {
             ResolvedAccount r{};
@@ -2079,6 +2150,7 @@ namespace
 
             if (is_dead(r.acct)) {
                 if (block_dirty.created_or_meta_dirty_accts.contains(addr) ||
+                    is_pending_meta_dirty(addr) ||
                     (addr == env.fee_recipient && tx_index > 0)) {
                     r.status = AcctStatus::UnknownMaybeCreatedOrDestroyed;
                 }
@@ -2098,7 +2170,8 @@ namespace
 
             // Account is alive in pre-block state! Could an earlier tx in this
             // block have destroyed it or changed its code_hash?
-            if (block_dirty.created_or_meta_dirty_accts.contains(addr)) {
+            if (block_dirty.created_or_meta_dirty_accts.contains(addr) ||
+                is_pending_meta_dirty(addr)) {
                 r.status = AcctStatus::UnknownMaybeCreatedOrDestroyed;
                 return r;
             }
@@ -2221,7 +2294,8 @@ namespace
                 sload_dirty_or_missed = true;
                 return std::nullopt;
             }
-            if (block_dirty.is_slot_dirty(addr, slot)) {
+            if (block_dirty.is_slot_dirty(addr, slot) ||
+                is_pending_meta_dirty(addr)) {
                 sload_dirty_or_missed = true;
                 return std::nullopt;
             }
@@ -2670,6 +2744,41 @@ namespace
                 std::array<CByte, STAGE2_MEM_BYTES> mem{};
                 std::array<uint32_t, STAGE2_MEM_CHUNKS> chunk_gbits{};
                 std::array<uint8_t, STAGE2_MEM_CHUNKS> chunk_missed{};
+                uint64_t written_mask{0};
+            };
+
+            std::vector<DirtySlotKey> s2_dirty_items{};
+            auto const record_s2_mutations = [&](CState &st,
+                                                 size_t const prev_ws,
+                                                 size_t const prev_ma) {
+                auto const add_item = [&](DirtySlotKey const &dk) {
+                    for (size_t idx = 0; idx < s2_dirty_items.size(); ++idx) {
+                        if (s2_dirty_items[idx] == dk) {
+                            st.written_mask |=
+                                (1ULL << static_cast<uint32_t>(idx));
+                            return;
+                        }
+                    }
+                    size_t const idx = s2_dirty_items.size();
+                    if (idx >= 64u) {
+                        mark_inf();
+                        return;
+                    }
+                    s2_dirty_items.push_back(dk);
+                    st.written_mask |= (1ULL << static_cast<uint32_t>(idx));
+                };
+                for (size_t k = prev_ws;
+                     k < pending_dirty.written_slots.size() && !fp.infinite;
+                     ++k) {
+                    add_item(pending_dirty.written_slots[k]);
+                }
+                for (size_t k = prev_ma;
+                     k < pending_dirty.meta_dirty_accts.size() && !fp.infinite;
+                     ++k) {
+                    add_item(DirtySlotKey{
+                        .addr = pending_dirty.meta_dirty_accts[k],
+                        .slot = bytes32_t{0xff}});
+                }
             };
 
             struct CKey
@@ -2786,6 +2895,10 @@ namespace
                         dst.chunk_missed[c] = 1u;
                         changed = true;
                     }
+                }
+                if ((st.written_mask & ~dst.written_mask) != 0ULL) {
+                    dst.written_mask |= st.written_mask;
+                    changed = true;
                 }
                 if (changed && !in_queue.contains(key)) {
                     worklist.push_back(key);
@@ -3514,10 +3627,15 @@ namespace
                         }
                         else {
                             require_gbits(sk_u.gbits);
+                            size_t const prev_ws =
+                                pending_dirty.written_slots.size();
+                            size_t const prev_ma =
+                                pending_dirty.meta_dirty_accts.size();
                             emit_slot_access(
                                 fctx.self_addr,
                                 store_be_as<bytes32_t>(*sk_u),
                                 /*is_write=*/true);
+                            record_s2_mutations(st, prev_ws, prev_ma);
                         }
                         break;
                     }
@@ -3623,12 +3741,17 @@ namespace
                                 sub_cd.has_known_size = false;
                             }
 
+                            size_t const prev_ws =
+                                pending_dirty.written_slots.size();
+                            size_t const prev_ma =
+                                pending_dirty.meta_dirty_accts.size();
                             dispatch_subcall(
                                 fctx,
                                 kind,
                                 u256_to_address(*addr_u),
                                 val_u.v,
                                 sub_cd);
+                            record_s2_mutations(st, prev_ws, prev_ma);
                         }
 
                         if (ret_len && *ret_len == 0) {
@@ -4125,8 +4248,10 @@ namespace
                 }
             }
 
+            std::vector<DirtySlotKey> frame_written_slots{};
             for (auto const &se : sel_sum->slot_effects) {
-                if (se.is_write && fctx.is_static) {
+                bool const eff_write = se.is_write && !fctx.is_static;
+                if (!eff_write && !se.is_read) {
                     continue;
                 }
                 auto const slot_u = eval_summary_expr(
@@ -4140,10 +4265,22 @@ namespace
                     mark_inf(sload_cache_missed);
                     return;
                 }
-                emit_slot_access(
-                    fctx.self_addr,
-                    store_be_as<bytes32_t>(*slot_u),
-                    se.is_write);
+                bytes32_t const sk = store_be_as<bytes32_t>(*slot_u);
+                if (fctx.self_addr == env.fee_recipient) {
+                    fp.touches_fee_recipient = true;
+                }
+                uint64_t const hsk = hash_slot_key(fctx.self_addr, sk);
+                if (eff_write) {
+                    fp.writes.push_back(hsk);
+                    frame_written_slots.push_back(
+                        DirtySlotKey{fctx.self_addr, sk});
+                }
+                else {
+                    fp.reads.push_back(hsk);
+                }
+            }
+            for (auto const &ws : frame_written_slots) {
+                pending_dirty.written_slots.push_back(ws);
             }
 
             for (auto const &sc : sel_sum->subcalls) {

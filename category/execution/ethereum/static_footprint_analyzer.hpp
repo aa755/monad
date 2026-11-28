@@ -125,8 +125,10 @@ struct StaticAcctEffect
 struct StaticSlotEffect
 {
     uint16_t slot_expr{STATIC_EXPR_INVALID};
+    bool is_read{false};
     bool is_write{false};
 };
+static_assert(sizeof(StaticSlotEffect) == 4);
 
 enum class StaticSubCallKind : uint8_t
 {
