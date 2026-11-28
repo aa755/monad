@@ -168,6 +168,8 @@ struct StaticSelectorMapEntry
     uint32_t summary_idx{0};
 };
 
+struct StaticContractRuntimeCache;
+
 struct StaticContractSummary
 {
     bytes32_t code_hash{};
@@ -179,6 +181,13 @@ struct StaticContractSummary
     std::vector<StaticSelectorMapEntry> selectors{};
     std::vector<StaticSelectorSummary> summaries{};
     std::vector<uint8_t> bytecode{};
+    std::shared_ptr<StaticContractRuntimeCache> runtime_cache{};
+
+    [[nodiscard]] uint32_t
+    lookup_calldata_idx(std::span<uint8_t const> calldata) const noexcept;
+
+    [[nodiscard]] uint32_t
+    lookup_selector_idx(uint32_t selector) const noexcept;
 
     [[nodiscard]] StaticSelectorSummary const &
     lookup_calldata(std::span<uint8_t const> calldata) const noexcept;
@@ -287,14 +296,16 @@ struct BlockStaticEnv
     uint256_t chain_id{1};
     bool is_monad_chain{false};
     bool eip_3651_active{true};
+    bool eip_6780_active{false};
     bool eip_7702_active{false};
+    bool eip_8246_active{false};
     bool eip_2935_active{false};
     bool (*is_pure_precompile)(Address const &){nullptr};
     Address fee_recipient{};
 };
 
 void instantiate_block_static_footprints(
-    StaticSummaryStore const &store, BlockState const &block_state,
+    StaticSummaryStore const &store, BlockState &block_state,
     BlockHeader const &header, BlockStaticEnv const &env,
     std::span<Transaction const> transactions,
     std::span<Address const> senders,

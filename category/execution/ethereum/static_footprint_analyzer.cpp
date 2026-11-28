@@ -66,6 +66,25 @@
 
 MONAD_NAMESPACE_BEGIN
 
+struct StaticContractRuntimeCache
+{
+    std::mutex ir_mtx{};
+    std::unique_ptr<vm::compiler::basic_blocks::BasicBlocksIR> ir{};
+    std::vector<uint8_t> code_bytes{};
+    bool ir_attempted{false};
+    std::unique_ptr<std::atomic<uint8_t>[]> stage2_fail_streak{};
+    uint32_t num_summaries{0};
+
+    explicit StaticContractRuntimeCache(uint32_t const n_sums)
+        : stage2_fail_streak{std::make_unique<std::atomic<uint8_t>[]>(n_sums)}
+        , num_summaries{n_sums}
+    {
+        for (uint32_t i = 0; i < n_sums; ++i) {
+            stage2_fail_streak[i].store(0u, std::memory_order_relaxed);
+        }
+    }
+};
+
 namespace
 {
     using vm::compiler::Instruction;
@@ -1959,7 +1978,7 @@ namespace
     struct Instantiator
     {
         StaticSummaryStore const &store;
-        BlockState const &block_state;
+        BlockState &block_state;
         BlockHeader const &header;
         BlockStaticEnv const &env;
         BlockDirtyTracker const &block_dirty;
@@ -1969,6 +1988,7 @@ namespace
         uint32_t subcall_count{0};
         bool hit_cache_miss{false};
         bool sload_cache_missed{false};
+        bool sload_dirty_or_missed{false};
         bool used_concrete_eval{false};
 
         [[nodiscard]] bool is_pure_precompile(Address const &a) const noexcept
@@ -1985,8 +2005,8 @@ namespace
             }
         }
 
-        // Look up account in pre-block DbCache and check whether its liveness /
-        // code_hash can be trusted across prior txs in this block.
+        // Look up account in pre-block BlockState/DbCache and check whether its
+        // liveness / code_hash can be trusted across prior txs in this block.
         enum class AcctStatus : uint8_t
         {
             CacheMiss = 0,
@@ -2007,17 +2027,19 @@ namespace
         {
             ResolvedAccount r{};
             if (!block_state.try_read_account_cached(addr, r.acct)) {
-                r.status = AcctStatus::CacheMiss;
-                return r;
+                r.acct = block_state.read_account(addr);
             }
 
             if (r.acct.has_value() && r.acct->code_hash != NULL_HASH) {
                 r.contract = store.find(r.acct->code_hash);
                 if (r.contract == nullptr) {
-                    if (auto const icode =
-                            block_state.try_find_intercode_cached(
-                                r.acct->code_hash);
-                        icode != nullptr) {
+                    auto icode =
+                        block_state.try_find_intercode_cached(r.acct->code_hash);
+                    if (icode == nullptr) {
+                        icode =
+                            block_state.read_code(r.acct->code_hash)->intercode();
+                    }
+                    if (icode != nullptr) {
                         r.contract = store.find_or_analyze(
                             r.acct->code_hash,
                             {icode->code(), *icode->code_size()});
@@ -2036,7 +2058,7 @@ namespace
                 return r;
             }
 
-            // Account is alive in pre-block cache! Could an earlier tx in this
+            // Account is alive in pre-block state! Could an earlier tx in this
             // block have destroyed it or changed its code_hash?
             if (env.eip_7702_active &&
                 block_dirty.created_or_meta_dirty_accts.contains(addr)) {
@@ -2063,7 +2085,15 @@ namespace
                 return r;
             }
 
-            // Alive contract:
+            // Alive contract: under EIP-6780 (post-Cancun, pre-EIP-8246),
+            // pre-existing contracts (incarnation from an earlier block) CANNOT
+            // be destroyed by SELFDESTRUCT!
+            if (env.eip_6780_active && !env.eip_8246_active &&
+                !env.eip_7702_active) {
+                r.status = AcctStatus::KnownAliveImmutableMeta;
+                return r;
+            }
+
             if (r.contract == nullptr) {
                 if (block_dirty.has_prior_inf) {
                     r.status = AcctStatus::UnknownMaybeCreatedOrDestroyed;
@@ -2143,26 +2173,29 @@ namespace
         try_read_clean_sload(Address const &addr, bytes32_t const &slot)
         {
             if (block_dirty.is_slot_dirty(addr, slot)) {
+                sload_dirty_or_missed = true;
                 return std::nullopt;
             }
             // Also check if THIS tx already wrote (addr, slot) in an earlier
             // subcall!
             for (auto const &ws : pending_dirty.written_slots) {
                 if (ws.addr == addr && ws.slot == slot) {
+                    sload_dirty_or_missed = true;
                     return std::nullopt;
                 }
             }
             std::optional<Account> acct;
-            if (!block_state.try_read_account_cached(addr, acct) ||
-                !acct.has_value()) {
-                sload_cache_missed = true;
-                return std::nullopt;
+            if (!block_state.try_read_account_cached(addr, acct)) {
+                acct = block_state.read_account(addr);
+            }
+            if (!acct.has_value()) {
+                return uint256_t{0};
             }
             bytes32_t val{};
             if (!block_state.try_read_storage_cached(
                     addr, acct->incarnation, slot, val)) {
-                sload_cache_missed = true;
-                return std::nullopt;
+                (void)block_state.read_account(addr);
+                val = block_state.read_storage(addr, acct->incarnation, slot);
             }
             return load_be<uint256_t>(val);
         }
@@ -2348,16 +2381,60 @@ namespace
         // Stage 2: Concrete-Calldata + DbCache Kildall Evaluator for selectors
         // with calldata-dependent loops/branches (e.g. UniswapV2Router).
         void execute_concrete_eval(
-            StaticContractSummary const &contract, FrameCtx const &fctx)
+            StaticContractSummary const &contract, uint32_t const sel_idx,
+            FrameCtx const &fctx)
         {
-            if (contract.bytecode.empty()) {
+            auto *const rcache = contract.runtime_cache.get();
+            if (rcache != nullptr && sel_idx < rcache->num_summaries &&
+                rcache->stage2_fail_streak[sel_idx].load(
+                    std::memory_order_relaxed) >= 8u) {
                 mark_inf();
                 return;
             }
-            used_concrete_eval = true;
 
-            auto const ir = BasicBlocksIR::unsafe_from<EvmTraits<MONAD_ETH_PRAGUE>>(
-                contract.bytecode);
+            BasicBlocksIR const *ir_ptr = nullptr;
+            std::span<uint8_t const> code_view{};
+            if (rcache != nullptr) {
+                std::lock_guard<std::mutex> const lk{rcache->ir_mtx};
+                if (!rcache->ir_attempted) {
+                    rcache->ir_attempted = true;
+                    if (!contract.bytecode.empty()) {
+                        rcache->code_bytes = contract.bytecode;
+                    }
+                    else if (contract.code_size > 0 &&
+                             contract.code_size <= 24'576u) {
+                        auto icode = block_state.try_find_intercode_cached(
+                            contract.code_hash);
+                        if (icode == nullptr) {
+                            icode = block_state.read_code(contract.code_hash)
+                                        ->intercode();
+                        }
+                        if (icode != nullptr && *icode->code_size() > 0 &&
+                            *icode->code_size() <= 24'576u) {
+                            rcache->code_bytes.assign(
+                                icode->code(),
+                                icode->code() + *icode->code_size());
+                        }
+                    }
+                    if (!rcache->code_bytes.empty()) {
+                        rcache->ir = std::make_unique<BasicBlocksIR>(
+                            BasicBlocksIR::unsafe_from<
+                                EvmTraits<MONAD_ETH_PRAGUE>>(
+                                rcache->code_bytes));
+                    }
+                }
+                if (rcache->ir != nullptr) {
+                    ir_ptr = rcache->ir.get();
+                    code_view = rcache->code_bytes;
+                }
+            }
+            if (ir_ptr == nullptr) {
+                mark_inf();
+                return;
+            }
+
+            used_concrete_eval = true;
+            BasicBlocksIR const &ir = *ir_ptr;
             if (ir.blocks().empty()) {
                 return;
             }
@@ -2399,7 +2476,7 @@ namespace
                 uint32_t found = 0;
                 for (size_t idx = st.stack.size(); idx > 0 && found < 2; --idx) {
                     auto const &el = st.stack[idx - 1];
-                    if (el.has_value() && *el <= contract.bytecode.size() &&
+                    if (el.has_value() && *el <= code_view.size() &&
                         ir.jump_dests().contains(
                             static_cast<vm::compiler::byte_offset>(
                                 static_cast<uint64_t>(*el)))) {
@@ -2722,7 +2799,7 @@ namespace
                                 : std::nullopt);
                         break;
                     case OpCode::CodeSize:
-                        st.stack.push_back(uint256_t{contract.bytecode.size()});
+                        st.stack.push_back(uint256_t{code_view.size()});
                         break;
                     case OpCode::Coinbase:
                         st.stack.push_back(address_to_u256(header.beneficiary));
@@ -3002,8 +3079,8 @@ namespace
                                  i < l && d + i < STAGE2_MEM_BYTES;
                                  ++i) {
                                 uint8_t const bv =
-                                    (s + i < contract.bytecode.size())
-                                        ? contract.bytecode[s + i]
+                                    (s + i < code_view.size())
+                                        ? code_view[s + i]
                                         : uint8_t{0};
                                 st.mem[d + i] = CByte{.val = bv, .known = true};
                             }
@@ -3219,7 +3296,7 @@ namespace
                     }
                     auto const dst = st.stack.back();
                     st.stack.pop_back();
-                    if (!dst || *dst > contract.bytecode.size()) {
+                    if (!dst || *dst > code_view.size()) {
                         if (!dst) {
                             mark_inf();
                         }
@@ -3252,7 +3329,7 @@ namespace
                             mark_inf();
                             break;
                         }
-                        if (*dst <= contract.bytecode.size()) {
+                        if (*dst <= code_view.size()) {
                             auto const jit = ir.jump_dests().find(
                                 static_cast<vm::compiler::byte_offset>(
                                     static_cast<uint64_t>(*dst)));
@@ -3264,6 +3341,22 @@ namespace
                     }
                     break;
                 }
+                }
+            }
+
+            if (rcache != nullptr && sel_idx < rcache->num_summaries) {
+                if (!fp.infinite) {
+                    rcache->stage2_fail_streak[sel_idx].store(
+                        0u, std::memory_order_relaxed);
+                }
+                else if (!hit_cache_miss && !sload_dirty_or_missed) {
+                    uint8_t const cur = rcache->stage2_fail_streak[sel_idx].load(
+                        std::memory_order_relaxed);
+                    if (cur < 8u) {
+                        rcache->stage2_fail_streak[sel_idx].store(
+                            static_cast<uint8_t>(cur + 1u),
+                            std::memory_order_relaxed);
+                    }
                 }
             }
         }
@@ -3509,25 +3602,28 @@ namespace
                 return;
             }
 
+            uint32_t sel_idx = UINT32_MAX;
             StaticSelectorSummary const *sel_sum = nullptr;
             if (fctx.calldata.exact_bytes) {
-                sel_sum = &contract.lookup_calldata(fctx.calldata.raw);
+                sel_idx = contract.lookup_calldata_idx(fctx.calldata.raw);
+                sel_sum = &contract.summaries[sel_idx];
             }
             else if (fctx.calldata.has_known_size && fctx.calldata.size == 0) {
-                sel_sum = &contract.summaries[contract.empty_calldata_idx];
+                sel_idx = contract.empty_calldata_idx;
+                sel_sum = &contract.summaries[sel_idx];
             }
             else if (fctx.calldata.has_known_selector) {
-                sel_sum = &contract.lookup_selector(fctx.calldata.selector);
+                sel_idx = contract.lookup_selector_idx(fctx.calldata.selector);
+                sel_sum = &contract.summaries[sel_idx];
             }
 
             if (sel_sum == nullptr) {
-                execute_concrete_eval(contract, fctx);
+                execute_concrete_eval(contract, sel_idx, fctx);
                 return;
             }
             if (sel_sum->is_infinite) {
-                if (sel_sum->needs_concrete_eval &&
-                    !contract.bytecode.empty()) {
-                    execute_concrete_eval(contract, fctx);
+                if (sel_sum->needs_concrete_eval) {
+                    execute_concrete_eval(contract, sel_idx, fctx);
                 }
                 else {
                     mark_inf();
@@ -3549,9 +3645,9 @@ namespace
                 auto const addr_u = eval_summary_expr(
                     *sel_sum, fctx, ae.addr_expr, memo, memo_vis);
                 if (!addr_u.has_value()) {
-                    if (!sload_cache_missed && fctx.calldata.exact_bytes &&
-                        !contract.bytecode.empty()) {
-                        execute_concrete_eval(contract, fctx);
+                    if (!sload_dirty_or_missed && !sload_cache_missed &&
+                        fctx.calldata.exact_bytes) {
+                        execute_concrete_eval(contract, sel_idx, fctx);
                         return;
                     }
                     mark_inf(sload_cache_missed);
@@ -3573,9 +3669,9 @@ namespace
                 auto const slot_u = eval_summary_expr(
                     *sel_sum, fctx, se.slot_expr, memo, memo_vis);
                 if (!slot_u.has_value()) {
-                    if (!sload_cache_missed && fctx.calldata.exact_bytes &&
-                        !contract.bytecode.empty()) {
-                        execute_concrete_eval(contract, fctx);
+                    if (!sload_dirty_or_missed && !sload_cache_missed &&
+                        fctx.calldata.exact_bytes) {
+                        execute_concrete_eval(contract, sel_idx, fctx);
                         return;
                     }
                     mark_inf(sload_cache_missed);
@@ -3591,9 +3687,9 @@ namespace
                 auto const target_u = eval_summary_expr(
                     *sel_sum, fctx, sc.target_expr, memo, memo_vis);
                 if (!target_u.has_value()) {
-                    if (!sload_cache_missed && fctx.calldata.exact_bytes &&
-                        !contract.bytecode.empty()) {
-                        execute_concrete_eval(contract, fctx);
+                    if (!sload_dirty_or_missed && !sload_cache_missed &&
+                        fctx.calldata.exact_bytes) {
+                        execute_concrete_eval(contract, sel_idx, fctx);
                         return;
                     }
                     mark_inf(sload_cache_missed);
@@ -3735,6 +3831,7 @@ namespace
             read_vec_pod(data, sz, off, s.subcalls);
             read_vec_pod(data, sz, off, s.subcall_arg_words);
         }
+        cs.runtime_cache = std::make_shared<StaticContractRuntimeCache>(n_sums);
         return cs;
     }
     bool compact_selector_summary(StaticSelectorSummary &s)
@@ -3868,24 +3965,24 @@ namespace
     }
 } // namespace
 
-StaticSelectorSummary const &StaticContractSummary::lookup_calldata(
+uint32_t StaticContractSummary::lookup_calldata_idx(
     std::span<uint8_t const> const calldata) const noexcept
 {
     if (calldata.size() < 4) {
         if (calldata.empty()) {
-            return summaries[empty_calldata_idx];
+            return empty_calldata_idx;
         }
-        return summaries[unmatched_selector_idx];
+        return unmatched_selector_idx;
     }
     uint32_t const sel = (static_cast<uint32_t>(calldata[0]) << 24) |
                          (static_cast<uint32_t>(calldata[1]) << 16) |
                          (static_cast<uint32_t>(calldata[2]) << 8) |
                          static_cast<uint32_t>(calldata[3]);
-    return lookup_selector(sel);
+    return lookup_selector_idx(sel);
 }
 
-StaticSelectorSummary const &
-StaticContractSummary::lookup_selector(uint32_t const selector) const noexcept
+uint32_t StaticContractSummary::lookup_selector_idx(
+    uint32_t const selector) const noexcept
 {
     auto const it = std::lower_bound(
         selectors.begin(),
@@ -3895,9 +3992,21 @@ StaticContractSummary::lookup_selector(uint32_t const selector) const noexcept
             return p.selector < s;
         });
     if (it != selectors.end() && it->selector == selector) {
-        return summaries[it->summary_idx];
+        return it->summary_idx;
     }
-    return summaries[unmatched_selector_idx];
+    return unmatched_selector_idx;
+}
+
+StaticSelectorSummary const &StaticContractSummary::lookup_calldata(
+    std::span<uint8_t const> const calldata) const noexcept
+{
+    return summaries[lookup_calldata_idx(calldata)];
+}
+
+StaticSelectorSummary const &
+StaticContractSummary::lookup_selector(uint32_t const selector) const noexcept
+{
+    return summaries[lookup_selector_idx(selector)];
 }
 
 StaticContractSummary analyze_contract_bytecode(
@@ -3912,6 +4021,7 @@ StaticContractSummary analyze_contract_bytecode(
         StaticSelectorSummary empty_sum{};
         empty_sum.is_infinite = false;
         res.summaries.push_back(std::move(empty_sum));
+        res.runtime_cache = std::make_shared<StaticContractRuntimeCache>(1u);
         return res;
     }
 
@@ -4004,6 +4114,8 @@ StaticContractSummary analyze_contract_bytecode(
     if (all_noop) {
         res.is_trivial_empty = true;
     }
+    res.runtime_cache = std::make_shared<StaticContractRuntimeCache>(
+        static_cast<uint32_t>(res.summaries.size()));
 
     return res;
 }
@@ -4348,7 +4460,7 @@ size_t build_static_summary_file(
 }
 
 void instantiate_block_static_footprints(
-    StaticSummaryStore const &store, BlockState const &block_state,
+    StaticSummaryStore const &store, BlockState &block_state,
     BlockHeader const &header, BlockStaticEnv const &env,
     std::span<Transaction const> const transactions,
     std::span<Address const> const senders,

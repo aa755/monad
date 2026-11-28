@@ -223,6 +223,44 @@ Result<std::vector<Receipt>> execute_block_transactions(
 
         auto const tx_exec_begin = std::chrono::steady_clock::now();
 
+        static constexpr uint32_t LATCH_WAIT_BIT = 0x8000'0000u;
+        static constexpr uint32_t LATCH_COUNT_MASK = ~LATCH_WAIT_BIT;
+        struct BlockCompletionLatch
+        {
+            std::atomic<uint32_t> remaining;
+            boost::fibers::mutex mtx{};
+            boost::fibers::condition_variable cv{};
+
+            void count_down() noexcept
+            {
+                uint32_t const prev =
+                    remaining.fetch_sub(1u, std::memory_order_acq_rel);
+                if (MONAD_UNLIKELY(prev == (LATCH_WAIT_BIT | 1u))) {
+                    {
+                        std::lock_guard<boost::fibers::mutex> const lk{mtx};
+                    }
+                    cv.notify_one();
+                }
+            }
+
+            void wait() noexcept
+            {
+                if ((remaining.load(std::memory_order_acquire) &
+                     LATCH_COUNT_MASK) == 0u) {
+                    return;
+                }
+                std::unique_lock<boost::fibers::mutex> lk{mtx};
+                uint32_t const prev =
+                    remaining.fetch_or(LATCH_WAIT_BIT, std::memory_order_acq_rel);
+                if ((prev & LATCH_COUNT_MASK) != 0u) {
+                    cv.wait(lk, [this] {
+                        return (remaining.load(std::memory_order_acquire) &
+                                LATCH_COUNT_MASK) == 0u;
+                    });
+                }
+            }
+        };
+
         thread_local std::vector<TxFootprintView> footprint_views;
         thread_local std::vector<TxFootprint> owned_footprints;
         if (pcfg.custom_provider) {
@@ -240,11 +278,89 @@ Result<std::vector<Receipt>> execute_block_transactions(
             }
         }
         else if (pcfg.static_summaries != nullptr) {
+            // Parallel io_uring pre-warm of cold top-level accounts & contract
+            // bytecodes before static footprint instantiation:
+            thread_local std::vector<uint32_t> cold_tx_indices;
+            cold_tx_indices.clear();
+            for (uint32_t i = 0; i < txn_count; ++i) {
+                std::optional<Account> tmp;
+                bool need =
+                    !block_state.try_read_account_cached(senders[i], tmp);
+                if (!need && transactions[i].to.has_value()) {
+                    if (!block_state.try_read_account_cached(
+                            *transactions[i].to, tmp)) {
+                        need = true;
+                    }
+                    else if (
+                        tmp.has_value() && tmp->code_hash != NULL_HASH &&
+                        pcfg.static_summaries->find(tmp->code_hash) ==
+                            nullptr &&
+                        block_state.try_find_intercode_cached(
+                            tmp->code_hash) == nullptr) {
+                        need = true;
+                    }
+                }
+                if (!need) {
+                    for (auto const &ae : transactions[i].access_list) {
+                        if (!block_state.try_read_account_cached(ae.a, tmp)) {
+                            need = true;
+                            break;
+                        }
+                    }
+                }
+                if (need) {
+                    cold_tx_indices.push_back(i);
+                }
+            }
+            if (!cold_tx_indices.empty()) {
+                BlockCompletionLatch prewarm_latch{
+                    .remaining =
+                        static_cast<uint32_t>(cold_tx_indices.size())};
+                for (uint32_t const idx : cold_tx_indices) {
+                    priority_pool.submit(
+                        idx,
+                        [idx,
+                         &block_state,
+                         &transactions,
+                         &senders,
+                         summaries = pcfg.static_summaries,
+                         &prewarm_latch]() {
+                            (void)block_state.read_account(senders[idx]);
+                            auto const &tx = transactions[idx];
+                            if (tx.to.has_value()) {
+                                auto const acct =
+                                    block_state.read_account(*tx.to);
+                                if (acct.has_value() &&
+                                    acct->code_hash != NULL_HASH &&
+                                    summaries->find(acct->code_hash) ==
+                                        nullptr) {
+                                    (void)block_state.read_code(
+                                        acct->code_hash);
+                                }
+                            }
+                            for (auto const &ae : tx.access_list) {
+                                auto const acct =
+                                    block_state.read_account(ae.a);
+                                if (acct.has_value()) {
+                                    for (auto const &k : ae.keys) {
+                                        (void)block_state.read_storage(
+                                            ae.a, acct->incarnation, k);
+                                    }
+                                }
+                            }
+                            prewarm_latch.count_down();
+                        });
+                }
+                prewarm_latch.wait();
+            }
+
             BlockStaticEnv const static_env{
                 .chain_id = chain.get_chain_id(),
                 .is_monad_chain = ::monad::is_monad_trait_v<traits>,
                 .eip_3651_active = traits::eip_3651_active(),
+                .eip_6780_active = traits::eip_6780_active(),
                 .eip_7702_active = traits::eip_7702_active(),
+                .eip_8246_active = traits::eip_8246_active(),
                 .eip_2935_active = traits::eip_2935_active(),
                 .is_pure_precompile = &::monad::is_eth_precompile<traits>,
                 .fee_recipient = fee_recipient};
@@ -347,43 +463,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
             dummy_ready_promise.get_future();
 
         std::vector<std::exception_ptr> exceptions(txn_count, nullptr);
-        static constexpr uint32_t LATCH_WAIT_BIT = 0x8000'0000u;
-        static constexpr uint32_t LATCH_COUNT_MASK = ~LATCH_WAIT_BIT;
-        struct BlockCompletionLatch
-        {
-            std::atomic<uint32_t> remaining;
-            boost::fibers::mutex mtx{};
-            boost::fibers::condition_variable cv{};
-
-            void count_down() noexcept
-            {
-                uint32_t const prev =
-                    remaining.fetch_sub(1u, std::memory_order_acq_rel);
-                if (MONAD_UNLIKELY(prev == (LATCH_WAIT_BIT | 1u))) {
-                    {
-                        std::lock_guard<boost::fibers::mutex> const lk{mtx};
-                    }
-                    cv.notify_one();
-                }
-            }
-
-            void wait() noexcept
-            {
-                if ((remaining.load(std::memory_order_acquire) &
-                     LATCH_COUNT_MASK) == 0u) {
-                    return;
-                }
-                std::unique_lock<boost::fibers::mutex> lk{mtx};
-                uint32_t const prev =
-                    remaining.fetch_or(LATCH_WAIT_BIT, std::memory_order_acq_rel);
-                if ((prev & LATCH_COUNT_MASK) != 0u) {
-                    cv.wait(lk, [this] {
-                        return (remaining.load(std::memory_order_acquire) &
-                                LATCH_COUNT_MASK) == 0u;
-                    });
-                }
-            }
-        } completion_latch{.remaining = static_cast<uint32_t>(txn_count)};
+        BlockCompletionLatch completion_latch{
+            .remaining = static_cast<uint32_t>(txn_count)};
 
         struct ParallelExecCtx
         {
