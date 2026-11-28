@@ -73,15 +73,19 @@ struct StaticContractRuntimeCache
     std::vector<uint8_t> code_bytes{};
     bool ir_attempted{false};
     std::unique_ptr<std::atomic<uint8_t>[]> stage2_fail_streak{};
+    std::unique_ptr<std::atomic<uint8_t>[]> stage2_seen_count{};
     uint32_t num_summaries{0};
 
     explicit StaticContractRuntimeCache(uint32_t const n_sums)
         : stage2_fail_streak{
               std::make_unique<std::atomic<uint8_t>[]>(n_sums + 1u)}
+        , stage2_seen_count{
+              std::make_unique<std::atomic<uint8_t>[]>(n_sums + 1u)}
         , num_summaries{n_sums}
     {
         for (uint32_t i = 0; i <= n_sums; ++i) {
             stage2_fail_streak[i].store(0u, std::memory_order_relaxed);
+            stage2_seen_count[i].store(0u, std::memory_order_relaxed);
         }
     }
 };
@@ -4050,12 +4054,38 @@ namespace
             }
 
             if (sel_sum == nullptr) {
+                auto *const rc = contract.runtime_cache.get();
+                if (rc != nullptr && store.size() > 1024u) {
+                    uint8_t const seen =
+                        rc->stage2_seen_count[rc->num_summaries].load(
+                            std::memory_order_relaxed);
+                    if (seen < 3u) {
+                        rc->stage2_seen_count[rc->num_summaries].store(
+                            static_cast<uint8_t>(seen + 1u),
+                            std::memory_order_relaxed);
+                        mark_inf();
+                        return;
+                    }
+                }
                 execute_concrete_eval(contract, sel_idx, fctx);
                 return;
             }
             if (sel_sum->is_infinite) {
                 if (fctx.calldata.exact_bytes ||
                     fctx.calldata.has_known_selector) {
+                    auto *const rc = contract.runtime_cache.get();
+                    if (!sel_sum->needs_concrete_eval && rc != nullptr &&
+                        sel_idx < rc->num_summaries && store.size() > 1024u) {
+                        uint8_t const seen = rc->stage2_seen_count[sel_idx].load(
+                            std::memory_order_relaxed);
+                        if (seen < 3u) {
+                            rc->stage2_seen_count[sel_idx].store(
+                                static_cast<uint8_t>(seen + 1u),
+                                std::memory_order_relaxed);
+                            mark_inf();
+                            return;
+                        }
+                    }
                     execute_concrete_eval(contract, sel_idx, fctx);
                 }
                 else {
@@ -4757,6 +4787,9 @@ void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
         }
         mmap_offsets_.try_emplace(ch, entry_off);
     }
+#ifdef MADV_DONTNEED
+    (void)::madvise(const_cast<uint8_t *>(mmap_base_), mmap_size_, MADV_DONTNEED);
+#endif
 }
 
 size_t build_static_summary_file(
