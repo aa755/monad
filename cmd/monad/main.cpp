@@ -168,6 +168,7 @@ try {
     fs::path code_snapshot_path;
     fs::path static_summaries_path;
     fs::path verify_static_footprints_path;
+    StaticAnalysisMode static_mode = StaticAnalysisMode::Phase1Routers;
     auto log_level = quill::LogLevel::Info;
 
     std::unordered_map<std::string, monad_chain_config> const CHAIN_CONFIG_MAP =
@@ -261,6 +262,16 @@ try {
         "--static-summaries,--static_summaries",
         static_summaries_path,
         "path to precomputed static contract summaries file");
+    std::unordered_map<std::string, StaticAnalysisMode> const STATIC_MODE_MAP =
+        {{"phase1", StaticAnalysisMode::Phase1Base},
+         {"phase1-routers", StaticAnalysisMode::Phase1Routers},
+         {"phase1_routers", StaticAnalysisMode::Phase1Routers}};
+    cli.add_option(
+           "--static-mode,--static_mode",
+           static_mode,
+           "Phase-1 static analysis mode: phase1 (Variant A) or phase1-routers "
+           "(Variant B)")
+        ->transform(CLI::CheckedTransformer(STATIC_MODE_MAP, CLI::ignore_case));
     cli.add_option(
         "--verify-static-footprints,--verify_static_footprints",
         verify_static_footprints_path,
@@ -470,7 +481,8 @@ try {
             build_static_summaries_path,
             code_snapshot_path,
             db_in_memory ? nullptr : &triedb,
-            nthreads);
+            nthreads,
+            static_mode);
         return EXIT_SUCCESS;
     }
 

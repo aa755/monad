@@ -54,6 +54,7 @@
 #include <format>
 #include <fstream>
 #include <mutex>
+#include <queue>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -68,26 +69,6 @@ MONAD_NAMESPACE_BEGIN
 
 struct StaticContractRuntimeCache
 {
-    std::mutex ir_mtx{};
-    std::unique_ptr<vm::compiler::basic_blocks::BasicBlocksIR> ir{};
-    std::vector<uint8_t> code_bytes{};
-    bool ir_attempted{false};
-    std::unique_ptr<std::atomic<uint8_t>[]> stage2_fail_streak{};
-    std::unique_ptr<std::atomic<uint8_t>[]> stage2_seen_count{};
-    uint32_t num_summaries{0};
-
-    explicit StaticContractRuntimeCache(uint32_t const n_sums)
-        : stage2_fail_streak{
-              std::make_unique<std::atomic<uint8_t>[]>(n_sums + 1u)}
-        , stage2_seen_count{
-              std::make_unique<std::atomic<uint8_t>[]>(n_sums + 1u)}
-        , num_summaries{n_sums}
-    {
-        for (uint32_t i = 0; i <= n_sums; ++i) {
-            stage2_fail_streak[i].store(0u, std::memory_order_relaxed);
-            stage2_seen_count[i].store(0u, std::memory_order_relaxed);
-        }
-    }
 };
 
 namespace
@@ -98,16 +79,18 @@ namespace
     using vm::compiler::basic_blocks::Terminator;
 
     constexpr char SUMMARY_FILE_MAGIC[8] = {
-        'M', 'S', 'U', 'M', '_', 'V', '0', '2'};
+        'M', 'S', 'U', 'M', '_', 'V', '0', '3'};
 
-    constexpr size_t STAGE1_MEM_BYTES = 512;
-    constexpr size_t STAGE2_MEM_BYTES = 256;
+    constexpr size_t STAGE1_BASE_MEM_BYTES = 512;
+    constexpr size_t STAGE1_ROUTER_MEM_BYTES = 1024;
+    constexpr size_t STAGE1_ROUTER_SPEC_MEM_BYTES = 3072;
+    constexpr size_t SYM_REL_MEM_BYTES = 4096;
     constexpr size_t MAX_SELECTORS_PER_CONTRACT = 96;
-    constexpr size_t MAX_STAGE1_STATES = 384;
-    constexpr size_t MAX_STAGE1_STEPS = 800;
+    constexpr size_t MAX_STAGE1_BASE_STATES = 384;
+    constexpr size_t MAX_STAGE1_ROUTER_STATES = 768;
+    constexpr size_t MAX_STAGE1_BASE_STEPS = 800;
+    constexpr size_t MAX_STAGE1_ROUTER_STEPS = 1600;
     constexpr size_t MAX_STAGE1_EXPRS = 4096;
-    constexpr size_t MAX_STAGE2_STATES = 192;
-    constexpr size_t MAX_STAGE2_STEPS = 256;
     constexpr uint32_t MAX_SUBCALL_DEPTH = 5;
     constexpr uint32_t MAX_SUBCALLS_PER_TX = 20;
     constexpr size_t MAX_KECCAK_LEN = 192;
@@ -225,14 +208,130 @@ namespace
         }
     };
 
+    struct PathLit
+    {
+        uint16_t expr{STATIC_EXPR_INVALID};
+        bool is_zero{false};
+
+        constexpr bool operator==(PathLit const &) const noexcept = default;
+    };
+
+    struct CallDataSpecConfig
+    {
+        bool active{false};
+        uint32_t exact_cd_size{0};
+        uint16_t head_off{0};
+        uint16_t rel_off{0};
+        uint16_t elem_len{0};
+        std::span<uint8_t const> fixed_raw{};
+    };
+
+    [[nodiscard]] std::vector<uint32_t>
+    compute_rpo_ranks(BasicBlocksIR const &ir, size_t const code_size)
+    {
+        size_t const n = ir.blocks().size();
+        std::vector<uint32_t> ranks(n, 0u);
+        if (n == 0) {
+            return ranks;
+        }
+        std::vector<uint8_t> state(n, 0u); // 0=unvisited, 1=active, 2=done
+        std::vector<uint32_t> post_order{};
+        post_order.reserve(n);
+
+        struct Frame
+        {
+            uint32_t bid;
+            uint8_t step;
+        };
+        std::vector<Frame> stk{};
+        stk.reserve(64);
+
+        auto const static_jump_target = [&](uint32_t const bid) -> int64_t {
+            auto const &blk = ir.blocks()[bid];
+            if ((blk.terminator != Terminator::Jump &&
+                 blk.terminator != Terminator::JumpI) ||
+                blk.instrs.empty()) {
+                return -1;
+            }
+            auto const &last = blk.instrs.back();
+            if (last.opcode() != OpCode::Push) {
+                return -1;
+            }
+            auto const &imm = last.immediate_value();
+            if (imm > code_size) {
+                return -1;
+            }
+            auto const jit = ir.jump_dests().find(
+                static_cast<vm::compiler::byte_offset>(
+                    static_cast<uint64_t>(imm)));
+            if (jit == ir.jump_dests().end() || jit->second >= n) {
+                return -1;
+            }
+            return static_cast<int64_t>(jit->second);
+        };
+
+        for (uint32_t root = 0; root < n; ++root) {
+            if (state[root] != 0u) {
+                continue;
+            }
+            stk.push_back(Frame{root, 0u});
+            state[root] = 1u;
+            while (!stk.empty()) {
+                auto &f = stk.back();
+                auto const &blk = ir.blocks()[f.bid];
+                if (f.step == 0u) {
+                    f.step = 1u;
+                    if ((blk.terminator == Terminator::FallThrough ||
+                         blk.terminator == Terminator::JumpI) &&
+                        static_cast<size_t>(blk.fallthrough_dest) < n) {
+                        uint32_t const nxt =
+                            static_cast<uint32_t>(blk.fallthrough_dest);
+                        if (state[nxt] == 0u) {
+                            state[nxt] = 1u;
+                            stk.push_back(Frame{nxt, 0u});
+                            continue;
+                        }
+                    }
+                }
+                if (f.step == 1u) {
+                    f.step = 2u;
+                    int64_t const jt = static_jump_target(f.bid);
+                    if (jt >= 0 && state[static_cast<size_t>(jt)] == 0u) {
+                        auto const nxt = static_cast<uint32_t>(jt);
+                        state[nxt] = 1u;
+                        stk.push_back(Frame{nxt, 0u});
+                        continue;
+                    }
+                }
+                state[f.bid] = 2u;
+                post_order.push_back(f.bid);
+                stk.pop_back();
+            }
+        }
+
+        uint32_t const total = static_cast<uint32_t>(post_order.size());
+        for (uint32_t idx = 0; idx < total; ++idx) {
+            ranks[post_order[total - 1u - idx]] = idx;
+        }
+        return ranks;
+    }
+
     struct Stage1State
     {
         std::vector<uint16_t> stack{};
-        std::array<SymByte, STAGE1_MEM_BYTES> mem{};
+        std::vector<SymByte> mem{};
+        std::vector<SymByte> sym_rel_mem{};
+        uint16_t sym_base_expr{STATIC_EXPR_INVALID};
+        uint16_t last_rds_expr{STATIC_EXPR_INVALID};
         bool has_forwarded_calldata{false};
-        bool saw_sstore{false};
+        bool saw_arbitrary_write_or_call{false};
+        bool saw_keccak_sstore{false};
+        uint64_t const_written_mask{0};
         uint16_t forward_dest_off{0};
         uint16_t forward_src_off{0};
+        bool path_valid{true};
+        uint8_t num_path_lits{0};
+        std::array<PathLit, 16> path_lits{};
     };
 
     struct Stage1Builder
@@ -243,23 +342,46 @@ namespace
         uint32_t target_selector{0};
         std::vector<uint32_t> const &all_known_selectors;
         std::vector<uint32_t> *out_discovered_selectors{nullptr};
+        bool enable_router_templates{false};
+        std::vector<uint32_t> const *rpo_ranks{nullptr};
+        CallDataSpecConfig const *cd_spec{nullptr};
+        size_t mem_bytes{STAGE1_BASE_MEM_BYTES};
 
         StaticSelectorSummary sum{};
+        std::vector<uint64_t> expr_lo{};
+        std::vector<uint64_t> expr_hi{};
+        uint32_t next_opaque_id{1};
+        uint64_t pending_opaque_lo{0};
+        uint64_t pending_opaque_hi{UINT64_MAX};
         uint16_t zero_id{STATIC_EXPR_INVALID};
         uint16_t one_id{STATIC_EXPR_INVALID};
         bool saw_calldata_branch{false};
+        std::vector<uint256_t> const_written_slots{};
+        std::vector<uint16_t> dynamic_head_offsets{};
+        uint16_t min_tuple_bytes{0};
 
         Stage1Builder(
             BasicBlocksIR const &ir_, std::span<uint8_t const> const bc,
             AnalyzeModeKind const m, uint32_t const sel,
             std::vector<uint32_t> const &known_sels,
-            std::vector<uint32_t> *const disc = nullptr)
+            std::vector<uint32_t> *const disc = nullptr,
+            bool const router_tmpls = false,
+            std::vector<uint32_t> const *const rpo = nullptr,
+            CallDataSpecConfig const *const spec = nullptr)
             : ir{ir_}
             , bytecode{bc}
             , mode{m}
             , target_selector{sel}
             , all_known_selectors{known_sels}
             , out_discovered_selectors{disc}
+            , enable_router_templates{router_tmpls}
+            , rpo_ranks{rpo}
+            , cd_spec{spec}
+            , mem_bytes{
+                  (spec != nullptr && spec->active)
+                      ? STAGE1_ROUTER_SPEC_MEM_BYTES
+                      : (router_tmpls ? STAGE1_ROUTER_MEM_BYTES
+                                      : STAGE1_BASE_MEM_BYTES)}
         {
             sum.is_infinite = false;
             sum.needs_concrete_eval = false;
@@ -384,6 +506,7 @@ namespace
             case StaticExprOp::ChainId:
             case StaticExprOp::BaseFee:
             case StaticExprOp::CodeSize:
+            case StaticExprOp::OpaqueSym:
                 cd_dep = 0u;
                 break;
             default:
@@ -396,21 +519,160 @@ namespace
             }
             node.pad = cd_dep;
 
-            // Deduplicate small pool entries to keep expression DAG tiny
-            size_t const scan_limit = std::min<size_t>(sum.exprs.size(), 256u);
-            for (size_t i = 0; i < scan_limit; ++i) {
-                auto const &ex = sum.exprs[i];
-                if (ex.op == node.op && ex.a == node.a && ex.b == node.b &&
-                    ex.c == node.c && ex.imm == node.imm) {
-                    return static_cast<uint16_t>(i);
+            // Deduplicate against recent + base pool entries (backwards so
+            // byte-loop repeats hit in O(1) on the very first check!)
+            if (node.op != StaticExprOp::OpaqueSym) {
+                size_t const n_cur = sum.exprs.size();
+                size_t const min_recent = (n_cur > 256u) ? (n_cur - 256u) : 0u;
+                for (size_t idx = n_cur; idx > min_recent; --idx) {
+                    size_t const i = idx - 1u;
+                    auto const &ex = sum.exprs[i];
+                    if (ex.op == node.op && ex.a == node.a && ex.b == node.b &&
+                        ex.c == node.c && ex.imm == node.imm) {
+                        return static_cast<uint16_t>(i);
+                    }
+                }
+                size_t const base_lim = std::min<size_t>(min_recent, 64u);
+                for (size_t i = 0; i < base_lim; ++i) {
+                    auto const &ex = sum.exprs[i];
+                    if (ex.op == node.op && ex.a == node.a && ex.b == node.b &&
+                        ex.c == node.c && ex.imm == node.imm) {
+                        return static_cast<uint16_t>(i);
+                    }
                 }
             }
             if (sum.exprs.size() >= MAX_STAGE1_EXPRS) {
                 return STATIC_EXPR_INVALID;
             }
+
+            uint64_t lo = 0;
+            uint64_t hi = UINT64_MAX;
+            switch (node.op) {
+            case StaticExprOp::Const:
+                if (node.imm <= 0x3fffffffULL) {
+                    lo = hi = static_cast<uint64_t>(node.imm);
+                }
+                break;
+            case StaticExprOp::OpaqueSym:
+                lo = pending_opaque_lo;
+                hi = pending_opaque_hi;
+                break;
+            case StaticExprOp::Add:
+                if (node.a != STATIC_EXPR_INVALID &&
+                    node.b != STATIC_EXPR_INVALID &&
+                    expr_hi[node.a] <= 0x3fffffffULL &&
+                    expr_hi[node.b] <= 0x3fffffffULL) {
+                    lo = expr_lo[node.a] + expr_lo[node.b];
+                    hi = expr_hi[node.a] + expr_hi[node.b];
+                }
+                break;
+            case StaticExprOp::Sub:
+                if (node.a != STATIC_EXPR_INVALID &&
+                    node.b != STATIC_EXPR_INVALID &&
+                    expr_hi[node.a] <= 0x3fffffffULL &&
+                    expr_hi[node.b] <= expr_lo[node.a]) {
+                    lo = expr_lo[node.a] - expr_hi[node.b];
+                    hi = expr_hi[node.a] - expr_lo[node.b];
+                }
+                break;
+            case StaticExprOp::Mul:
+                if (node.a != STATIC_EXPR_INVALID &&
+                    node.b != STATIC_EXPR_INVALID &&
+                    expr_hi[node.a] <= 0x3fffffffULL &&
+                    expr_hi[node.b] <= 0x3fffffffULL) {
+                    auto const prod_hi =
+                        static_cast<unsigned __int128>(expr_hi[node.a]) *
+                        static_cast<unsigned __int128>(expr_hi[node.b]);
+                    if (prod_hi <= 0x3fffffffULL) {
+                        lo = expr_lo[node.a] * expr_lo[node.b];
+                        hi = static_cast<uint64_t>(prod_hi);
+                    }
+                }
+                break;
+            case StaticExprOp::Shl: {
+                uint64_t sh = 0;
+                if (is_const_u64(node.a, sh) && sh <= 20u &&
+                    node.b != STATIC_EXPR_INVALID &&
+                    expr_hi[node.b] <= (0x3fffffffULL >> sh)) {
+                    lo = expr_lo[node.b] << sh;
+                    hi = expr_hi[node.b] << sh;
+                }
+                break;
+            }
+            case StaticExprOp::Shr: {
+                uint64_t sh = 0;
+                if (is_const_u64(node.a, sh) &&
+                    node.b != STATIC_EXPR_INVALID &&
+                    expr_hi[node.b] <= 0x3fffffffULL) {
+                    lo = (sh >= 64u) ? 0ULL : (expr_lo[node.b] >> sh);
+                    hi = (sh >= 64u) ? 0ULL : (expr_hi[node.b] >> sh);
+                }
+                break;
+            }
+            case StaticExprOp::And: {
+                uint64_t const ha = (node.a != STATIC_EXPR_INVALID)
+                                        ? expr_hi[node.a]
+                                        : UINT64_MAX;
+                uint64_t const hb = (node.b != STATIC_EXPR_INVALID)
+                                        ? expr_hi[node.b]
+                                        : UINT64_MAX;
+                lo = 0;
+                hi = std::min(ha, hb);
+                auto const try_align_mask = [&](uint16_t const m_id,
+                                                uint16_t const x_id) {
+                    if (!is_const(m_id) || x_id == STATIC_EXPR_INVALID ||
+                        expr_hi[x_id] > 0x3fffffffULL) {
+                        return;
+                    }
+                    uint256_t const inv = ~const_val(m_id);
+                    if (inv <= 0xffffULL) {
+                        uint64_t const low_m = static_cast<uint64_t>(inv);
+                        if ((low_m & (low_m + 1ULL)) == 0ULL) {
+                            lo = expr_lo[x_id] & ~low_m;
+                            hi = expr_hi[x_id] & ~low_m;
+                        }
+                    }
+                };
+                try_align_mask(node.a, node.b);
+                try_align_mask(node.b, node.a);
+                break;
+            }
+            case StaticExprOp::Or:
+                if (node.a != STATIC_EXPR_INVALID &&
+                    node.b != STATIC_EXPR_INVALID &&
+                    expr_hi[node.a] <= 0x1fffffffULL &&
+                    expr_hi[node.b] <= 0x1fffffffULL) {
+                    lo = std::max(expr_lo[node.a], expr_lo[node.b]);
+                    hi = expr_hi[node.a] + expr_hi[node.b];
+                }
+                break;
+            case StaticExprOp::Select:
+                if (node.b != STATIC_EXPR_INVALID &&
+                    node.c != STATIC_EXPR_INVALID &&
+                    expr_hi[node.b] < UINT64_MAX &&
+                    expr_hi[node.c] < UINT64_MAX) {
+                    lo = std::min(expr_lo[node.b], expr_lo[node.c]);
+                    hi = std::max(expr_hi[node.b], expr_hi[node.c]);
+                }
+                break;
+            default:
+                break;
+            }
+
             auto const id = static_cast<uint16_t>(sum.exprs.size());
             sum.exprs.push_back(node);
+            expr_lo.push_back(lo);
+            expr_hi.push_back(hi);
             return id;
+        }
+
+        uint16_t make_opaque_sym(uint64_t const lo, uint64_t const hi)
+        {
+            pending_opaque_lo = lo;
+            pending_opaque_hi = hi;
+            return push_node(StaticExprNode{
+                .op = StaticExprOp::OpaqueSym,
+                .imm = uint256_t{next_opaque_id++}});
         }
 
         uint16_t make_const(uint256_t const &v)
@@ -421,9 +683,13 @@ namespace
 
         uint16_t make_nullary(StaticExprOp const op)
         {
-            if (op == StaticExprOp::CallDataSize &&
-                mode == AnalyzeModeKind::EmptyCalldata) {
-                return zero_id;
+            if (op == StaticExprOp::CallDataSize) {
+                if (mode == AnalyzeModeKind::EmptyCalldata) {
+                    return zero_id;
+                }
+                if (cd_spec != nullptr && cd_spec->active) {
+                    return make_const(uint256_t{cd_spec->exact_cd_size});
+                }
             }
             if (op == StaticExprOp::CodeSize) {
                 return make_const(uint256_t{bytecode.size()});
@@ -438,6 +704,24 @@ namespace
             }
             if (mode == AnalyzeModeKind::EmptyCalldata) {
                 return zero_id;
+            }
+            if (cd_spec != nullptr && cd_spec->active) {
+                uint64_t off = 0;
+                if (is_const_u64(off_expr, off)) {
+                    if (!cd_spec->fixed_raw.empty()) {
+                        return make_const(
+                            load_calldata_word(cd_spec->fixed_raw, off));
+                    }
+                    if (off == cd_spec->head_off) {
+                        return make_const(uint256_t{cd_spec->rel_off});
+                    }
+                    if (off == 4u + static_cast<uint64_t>(cd_spec->rel_off)) {
+                        return make_const(uint256_t{cd_spec->elem_len});
+                    }
+                    if (off >= cd_spec->exact_cd_size) {
+                        return zero_id;
+                    }
+                }
             }
             return push_node(StaticExprNode{
                 .op = StaticExprOp::CallDataLoad, .a = off_expr});
@@ -637,8 +921,66 @@ namespace
                     return a;
                 }
             }
-            if (op == StaticExprOp::Sub && b == zero_id) {
-                return a;
+            if (op == StaticExprOp::Sub) {
+                if (b == zero_id) {
+                    return a;
+                }
+                if (a == b) {
+                    return zero_id;
+                }
+                if (sum.exprs[a].op == StaticExprOp::Add) {
+                    if (sum.exprs[a].a == b) {
+                        return sum.exprs[a].b;
+                    }
+                    if (sum.exprs[a].b == b) {
+                        return sum.exprs[a].a;
+                    }
+                    if (sum.exprs[b].op == StaticExprOp::Add &&
+                        sum.exprs[a].a == sum.exprs[b].a &&
+                        is_const(sum.exprs[a].b) && is_const(sum.exprs[b].b)) {
+                        return make_const(
+                            const_val(sum.exprs[a].b) -
+                            const_val(sum.exprs[b].b));
+                    }
+                    // (x + k) - (x & c) == (x & ~c) + k
+                    if (sum.exprs[b].op == StaticExprOp::And) {
+                        uint16_t const xa = sum.exprs[a].a;
+                        uint16_t const ka = sum.exprs[a].b;
+                        if (sum.exprs[b].a == xa && is_const(sum.exprs[b].b)) {
+                            return make_binary(
+                                StaticExprOp::Add,
+                                make_binary(
+                                    StaticExprOp::And,
+                                    make_const(~const_val(sum.exprs[b].b)),
+                                    xa),
+                                ka);
+                        }
+                        if (sum.exprs[b].b == xa && is_const(sum.exprs[b].a)) {
+                            return make_binary(
+                                StaticExprOp::Add,
+                                make_binary(
+                                    StaticExprOp::And,
+                                    make_const(~const_val(sum.exprs[b].a)),
+                                    xa),
+                                ka);
+                        }
+                    }
+                }
+                // Bitwise identity (exact for all uint256): x - (x & c) == x & ~c
+                if (sum.exprs[b].op == StaticExprOp::And) {
+                    if (sum.exprs[b].a == a && is_const(sum.exprs[b].b)) {
+                        return make_binary(
+                            StaticExprOp::And,
+                            make_const(~const_val(sum.exprs[b].b)),
+                            a);
+                    }
+                    if (sum.exprs[b].b == a && is_const(sum.exprs[b].a)) {
+                        return make_binary(
+                            StaticExprOp::And,
+                            make_const(~const_val(sum.exprs[b].a)),
+                            a);
+                    }
+                }
             }
             if (op == StaticExprOp::Or) {
                 if (a == zero_id) {
@@ -656,6 +998,15 @@ namespace
                     return zero_id;
                 }
                 if (a == b) {
+                    return a;
+                }
+                uint256_t const low30{0x3fffffffULL};
+                if (is_const(a) && (const_val(a) & low30) == low30 &&
+                    expr_hi[b] <= 0x3fffffffULL) {
+                    return b;
+                }
+                if (is_const(b) && (const_val(b) & low30) == low30 &&
+                    expr_hi[a] <= 0x3fffffffULL) {
                     return a;
                 }
                 // AND(mask, AND(mask, x)) == AND(mask, x)
@@ -676,8 +1027,143 @@ namespace
                 a == zero_id) {
                 return b;
             }
+            if ((op == StaticExprOp::Shl || op == StaticExprOp::Shr) &&
+                b == zero_id) {
+                return zero_id;
+            }
+            if (op == StaticExprOp::Shr && expr_hi[b] <= 0x3fffffffULL &&
+                is_const(a) &&
+                (const_val(a) >= 30u ||
+                 (expr_hi[b] >> static_cast<uint64_t>(const_val(a))) == 0ULL)) {
+                return zero_id;
+            }
             if (op == StaticExprOp::Eq && a == b) {
                 return one_id;
+            }
+
+            if (enable_router_templates &&
+                mode == AnalyzeModeKind::KnownSelector &&
+                (cd_spec == nullptr || !cd_spec->active)) {
+                auto const record_dyn_head = [&](uint16_t const c_id,
+                                                 uint16_t x_id) {
+                    uint64_t cv = 0, hoff = 0;
+                    if (!is_const_u64(c_id, cv) || (cv != 4u && cv != 36u) ||
+                        x_id == STATIC_EXPR_INVALID) {
+                        return;
+                    }
+                    if (sum.exprs[x_id].op == StaticExprOp::And) {
+                        auto const &an = sum.exprs[x_id];
+                        if (is_const(an.a) && const_val(an.a) >= 0xffffffffULL) {
+                            x_id = an.b;
+                        }
+                        else if (
+                            is_const(an.b) && const_val(an.b) >= 0xffffffffULL) {
+                            x_id = an.a;
+                        }
+                    }
+                    if (x_id != STATIC_EXPR_INVALID &&
+                        sum.exprs[x_id].op == StaticExprOp::CallDataLoad &&
+                        is_const_u64(sum.exprs[x_id].a, hoff) && hoff >= 4u &&
+                        hoff <= 260u && ((hoff - 4u) % 32u == 0u)) {
+                        auto const h16 = static_cast<uint16_t>(hoff);
+                        if (std::find(
+                                dynamic_head_offsets.begin(),
+                                dynamic_head_offsets.end(),
+                                h16) == dynamic_head_offsets.end()) {
+                            dynamic_head_offsets.push_back(h16);
+                        }
+                    }
+                };
+                if (op == StaticExprOp::Add) {
+                    record_dyn_head(a, b);
+                    record_dyn_head(b, a);
+                }
+
+                if (min_tuple_bytes == 0u) {
+                    uint256_t const neg4 = ~uint256_t{3};
+                    auto const is_cds_minus_4 = [&](uint16_t const x) {
+                        if (x == STATIC_EXPR_INVALID) {
+                            return false;
+                        }
+                        auto const &xe = sum.exprs[x];
+                        if (xe.op == StaticExprOp::Sub &&
+                            xe.a != STATIC_EXPR_INVALID &&
+                            sum.exprs[xe.a].op == StaticExprOp::CallDataSize &&
+                            is_const(xe.b) && const_val(xe.b) == 4u) {
+                            return true;
+                        }
+                        if (xe.op == StaticExprOp::Add) {
+                            if (xe.a != STATIC_EXPR_INVALID &&
+                                sum.exprs[xe.a].op ==
+                                    StaticExprOp::CallDataSize &&
+                                is_const(xe.b) && const_val(xe.b) == neg4) {
+                                return true;
+                            }
+                            if (xe.b != STATIC_EXPR_INVALID &&
+                                sum.exprs[xe.b].op ==
+                                    StaticExprOp::CallDataSize &&
+                                is_const(xe.a) && const_val(xe.a) == neg4) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
+                    uint64_t cv = 0;
+                    if ((op == StaticExprOp::Lt || op == StaticExprOp::SLt) &&
+                        is_cds_minus_4(a) && is_const_u64(b, cv) &&
+                        cv >= 32u && cv <= 512u && (cv % 32u == 0u)) {
+                        min_tuple_bytes = static_cast<uint16_t>(cv);
+                    }
+                    else if (
+                        (op == StaticExprOp::Gt || op == StaticExprOp::SGt) &&
+                        is_const_u64(a, cv) && is_cds_minus_4(b) &&
+                        cv + 1u >= 32u && cv + 1u <= 512u &&
+                        ((cv + 1u) % 32u == 0u)) {
+                        min_tuple_bytes = static_cast<uint16_t>(cv + 1u);
+                    }
+                    else if (
+                        op == StaticExprOp::Lt &&
+                        sum.exprs[a].op == StaticExprOp::CallDataSize &&
+                        is_const_u64(b, cv) && cv >= 36u && cv <= 516u &&
+                        ((cv - 4u) % 32u == 0u)) {
+                        min_tuple_bytes = static_cast<uint16_t>(cv - 4u);
+                    }
+                    else if (
+                        op == StaticExprOp::Gt && is_const_u64(a, cv) &&
+                        sum.exprs[b].op == StaticExprOp::CallDataSize &&
+                        cv + 1u >= 36u && cv + 1u <= 516u &&
+                        (((cv + 1u) - 4u) % 32u == 0u)) {
+                        min_tuple_bytes = static_cast<uint16_t>((cv + 1u) - 4u);
+                    }
+                }
+            }
+
+            if (enable_router_templates && op == StaticExprOp::Add) {
+                uint16_t lhs = a;
+                uint16_t rhs = b;
+                if (is_const(lhs) && !is_const(rhs)) {
+                    std::swap(lhs, rhs);
+                }
+                if (!is_const(lhs) && is_const(rhs) &&
+                    sum.exprs[lhs].op == StaticExprOp::Add) {
+                    if (is_const(sum.exprs[lhs].b)) {
+                        return make_binary(
+                            StaticExprOp::Add,
+                            sum.exprs[lhs].a,
+                            make_const(
+                                const_val(sum.exprs[lhs].b) + const_val(rhs)));
+                    }
+                    if (is_const(sum.exprs[lhs].a)) {
+                        return make_binary(
+                            StaticExprOp::Add,
+                            sum.exprs[lhs].b,
+                            make_const(
+                                const_val(sum.exprs[lhs].a) + const_val(rhs)));
+                    }
+                }
+                return push_node(
+                    StaticExprNode{.op = op, .a = lhs, .b = rhs});
             }
 
             return push_node(StaticExprNode{.op = op, .a = a, .b = b});
@@ -690,6 +1176,14 @@ namespace
             if (a == STATIC_EXPR_INVALID || b == STATIC_EXPR_INVALID ||
                 c == STATIC_EXPR_INVALID) {
                 return STATIC_EXPR_INVALID;
+            }
+            if (op == StaticExprOp::Select) {
+                if (b == c) {
+                    return b;
+                }
+                if (is_const(a)) {
+                    return const_val(a) != 0 ? b : c;
+                }
             }
             if (is_const(a) && is_const(b) && is_const(c)) {
                 auto const &va = const_val(a);
@@ -711,28 +1205,132 @@ namespace
                 StaticExprNode{.op = op, .a = a, .b = b, .c = c});
         }
 
+        [[nodiscard]] bool decompose_sym_ptr(
+            uint16_t const off_e, uint16_t &base_out,
+            uint64_t &rel_out) const noexcept
+        {
+            if (!enable_router_templates || off_e == STATIC_EXPR_INVALID ||
+                is_const(off_e) || expr_hi[off_e] > 0x3fffffffULL) {
+                return false;
+            }
+            auto const &n = sum.exprs[off_e];
+            if (n.op == StaticExprOp::Add) {
+                uint64_t r = 0;
+                if (is_const_u64(n.b, r) && !is_const(n.a) &&
+                    r < SYM_REL_MEM_BYTES && expr_hi[n.a] <= 0x3fffffffULL) {
+                    base_out = n.a;
+                    rel_out = r;
+                    return true;
+                }
+                if (is_const_u64(n.a, r) && !is_const(n.b) &&
+                    r < SYM_REL_MEM_BYTES && expr_hi[n.b] <= 0x3fffffffULL) {
+                    base_out = n.b;
+                    rel_out = r;
+                    return true;
+                }
+            }
+            base_out = off_e;
+            rel_out = 0;
+            return true;
+        }
+
+        static void clear_sym_rel_mem(Stage1State &st) noexcept
+        {
+            st.sym_base_expr = STATIC_EXPR_INVALID;
+            st.sym_rel_mem.clear();
+        }
+
+        void invalidate_sym_rel_for_const_write(
+            Stage1State &st, uint64_t const off,
+            uint64_t const len) const noexcept
+        {
+            if (st.sym_base_expr == STATIC_EXPR_INVALID || len == 0 ||
+                st.sym_rel_mem.empty()) {
+                return;
+            }
+            uint64_t const base_lo = expr_lo[st.sym_base_expr];
+            uint64_t const base_hi = expr_hi[st.sym_base_expr];
+            uint64_t const w_end = off + len;
+            for (size_t r = 0; r < st.sym_rel_mem.size(); ++r) {
+                if (base_lo + r < w_end && base_hi + r >= off) {
+                    st.sym_rel_mem[r] = SymByte{};
+                }
+            }
+        }
+
         void wipe_mem(Stage1State &st, size_t const from = 0) const noexcept
         {
-            for (size_t i = from; i < STAGE1_MEM_BYTES; ++i) {
+            for (size_t i = from; i < mem_bytes; ++i) {
                 st.mem[i] = SymByte{};
+            }
+            if (from == 0) {
+                clear_sym_rel_mem(st);
+            }
+            else if (
+                st.sym_base_expr != STATIC_EXPR_INVALID &&
+                !st.sym_rel_mem.empty()) {
+                uint64_t const base_hi = expr_hi[st.sym_base_expr];
+                for (size_t r = 0; r < st.sym_rel_mem.size(); ++r) {
+                    if (base_hi + r >= from) {
+                        st.sym_rel_mem[r] = SymByte{};
+                    }
+                }
             }
             st.has_forwarded_calldata = false;
         }
 
-        uint16_t load_mem_word(Stage1State const &st, uint64_t const off)
+        void wipe_mem_from_expr(Stage1State &st, uint16_t const dst_e) const noexcept
         {
-            if (off + 32 > STAGE1_MEM_BYTES) {
+            if (enable_router_templates && dst_e != STATIC_EXPR_INVALID &&
+                expr_hi[dst_e] <= 0x3fffffffULL) {
+                uint64_t const d_lo = expr_lo[dst_e];
+                size_t const min_c =
+                    static_cast<size_t>(std::min<uint64_t>(mem_bytes, d_lo));
+                for (size_t i = min_c; i < mem_bytes; ++i) {
+                    st.mem[i] = SymByte{};
+                }
+                if (st.sym_base_expr != STATIC_EXPR_INVALID &&
+                    !st.sym_rel_mem.empty()) {
+                    uint16_t b = STATIC_EXPR_INVALID;
+                    uint64_t rel = 0;
+                    if (decompose_sym_ptr(dst_e, b, rel) &&
+                        b == st.sym_base_expr) {
+                        for (size_t r = static_cast<size_t>(rel);
+                             r < st.sym_rel_mem.size();
+                             ++r) {
+                            st.sym_rel_mem[r] = SymByte{};
+                        }
+                    }
+                    else {
+                        uint64_t const base_hi = expr_hi[st.sym_base_expr];
+                        for (size_t r = 0; r < st.sym_rel_mem.size(); ++r) {
+                            if (base_hi + r >= d_lo) {
+                                st.sym_rel_mem[r] = SymByte{};
+                            }
+                        }
+                    }
+                }
+                st.has_forwarded_calldata = false;
+                return;
+            }
+            wipe_mem(st);
+        }
+
+        uint16_t load_word_from_cells(
+            SymByte const *const cells, size_t const cap, uint64_t const off)
+        {
+            if (off + 32 > cap) {
                 return STATIC_EXPR_INVALID;
             }
             // Fast path: aligned 32-byte word
-            uint16_t const first = st.mem[off].expr;
+            uint16_t const first = cells[off].expr;
             if (first == STATIC_EXPR_INVALID) {
                 return STATIC_EXPR_INVALID;
             }
             bool aligned = true;
             bool all_const = true;
             for (uint8_t b = 0; b < 32; ++b) {
-                auto const cell = st.mem[off + b];
+                auto const cell = cells[off + b];
                 if (cell.expr == STATIC_EXPR_INVALID) {
                     return STATIC_EXPR_INVALID;
                 }
@@ -749,7 +1347,7 @@ namespace
             if (all_const) {
                 uint8_t buf[32]{};
                 for (uint8_t b = 0; b < 32; ++b) {
-                    auto const cell = st.mem[off + b];
+                    auto const cell = cells[off + b];
                     auto const wb =
                         store_be_as<bytes32_t>(const_val(cell.expr));
                     buf[b] = wb.bytes[cell.byte_idx];
@@ -760,12 +1358,12 @@ namespace
             uint16_t acc = zero_id;
             uint8_t pos = 0;
             while (pos < 32) {
-                uint16_t const e = st.mem[off + pos].expr;
-                uint8_t const b0 = st.mem[off + pos].byte_idx;
+                uint16_t const e = cells[off + pos].expr;
+                uint8_t const b0 = cells[off + pos].byte_idx;
                 uint8_t len = 1;
                 while (pos + len < 32 &&
-                       st.mem[off + pos + len].expr == e &&
-                       st.mem[off + pos + len].byte_idx == b0 + len) {
+                       cells[off + pos + len].expr == e &&
+                       cells[off + pos + len].byte_idx == b0 + len) {
                     ++len;
                 }
                 uint32_t const shr_bits = 8u * (32u - b0 - len);
@@ -791,29 +1389,35 @@ namespace
             return acc;
         }
 
-        uint16_t make_keccak_from_mem(
-            Stage1State const &st, uint64_t const off, uint64_t const len)
+        uint16_t load_mem_word(Stage1State const &st, uint64_t const off)
+        {
+            return load_word_from_cells(st.mem.data(), mem_bytes, off);
+        }
+
+        uint16_t make_keccak_from_cells(
+            SymByte const *const cells, size_t const cap, uint64_t const off,
+            uint64_t const len)
         {
             if (len == 0) {
                 auto const h = keccak256({});
                 return make_const(load_be<uint256_t>(h.bytes));
             }
-            if (len > MAX_KECCAK_LEN || off + len > STAGE1_MEM_BYTES) {
+            if (len > MAX_KECCAK_LEN || off + len > cap) {
                 return STATIC_EXPR_INVALID;
             }
             bool all_const = true;
             for (uint64_t i = 0; i < len; ++i) {
-                if (st.mem[off + i].expr == STATIC_EXPR_INVALID) {
+                if (cells[off + i].expr == STATIC_EXPR_INVALID) {
                     return STATIC_EXPR_INVALID;
                 }
-                if (!is_const(st.mem[off + i].expr)) {
+                if (!is_const(cells[off + i].expr)) {
                     all_const = false;
                 }
             }
             if (all_const) {
                 std::array<uint8_t, MAX_KECCAK_LEN> buf{};
                 for (uint64_t i = 0; i < len; ++i) {
-                    auto const cell = st.mem[off + i];
+                    auto const cell = cells[off + i];
                     auto const wb =
                         store_be_as<bytes32_t>(const_val(cell.expr));
                     buf[i] = wb.bytes[cell.byte_idx];
@@ -829,12 +1433,12 @@ namespace
             uint16_t count = 0;
             uint64_t pos = 0;
             while (pos < len) {
-                uint16_t const e = st.mem[off + pos].expr;
-                uint8_t const b0 = st.mem[off + pos].byte_idx;
+                uint16_t const e = cells[off + pos].expr;
+                uint8_t const b0 = cells[off + pos].byte_idx;
                 uint8_t run = 1;
                 while (pos + run < len && b0 + run <= 32 &&
-                       st.mem[off + pos + run].expr == e &&
-                       st.mem[off + pos + run].byte_idx == b0 + run) {
+                       cells[off + pos + run].expr == e &&
+                       cells[off + pos + run].byte_idx == b0 + run) {
                     ++run;
                 }
                 sum.keccak_slices.push_back(StaticKeccakSlice{
@@ -844,6 +1448,12 @@ namespace
             }
             return push_node(StaticExprNode{
                 .op = StaticExprOp::Keccak256, .a = start, .b = count});
+        }
+
+        uint16_t make_keccak_from_mem(
+            Stage1State const &st, uint64_t const off, uint64_t const len)
+        {
+            return make_keccak_from_cells(st.mem.data(), mem_bytes, off, len);
         }
 
         void add_acct_effect(
@@ -882,8 +1492,11 @@ namespace
         uint64_t compute_return_pc_sig(Stage1State const &st) const noexcept
         {
             uint64_t h = 0x9e3779b97f4a7c15ULL ^ st.stack.size();
+            uint32_t const max_found = enable_router_templates ? 64u : 4u;
             uint32_t found = 0;
-            for (size_t idx = st.stack.size(); idx > 0 && found < 2; --idx) {
+            for (size_t idx = st.stack.size();
+                 idx > 0 && found < max_found;
+                 --idx) {
                 uint16_t const eid = st.stack[idx - 1];
                 uint64_t v = 0;
                 if (is_const_u64(eid, v) && v <= bytecode.size() &&
@@ -894,6 +1507,203 @@ namespace
                 }
             }
             return h;
+        }
+
+        [[nodiscard]] static bool states_subsumed(
+            Stage1State const &dst, Stage1State const &src) noexcept
+        {
+            if (dst.stack != src.stack || dst.mem != src.mem ||
+                dst.last_rds_expr != src.last_rds_expr ||
+                dst.sym_base_expr != src.sym_base_expr ||
+                dst.sym_rel_mem != src.sym_rel_mem) {
+                return false;
+            }
+            if (!dst.has_forwarded_calldata != !src.has_forwarded_calldata) {
+                if (src.has_forwarded_calldata) {
+                    return false;
+                }
+            }
+            else if (
+                dst.has_forwarded_calldata &&
+                (dst.forward_dest_off != src.forward_dest_off ||
+                 dst.forward_src_off != src.forward_src_off)) {
+                return false;
+            }
+            if (src.saw_arbitrary_write_or_call &&
+                !dst.saw_arbitrary_write_or_call) {
+                return false;
+            }
+            if (src.saw_keccak_sstore && !dst.saw_keccak_sstore) {
+                return false;
+            }
+            if ((src.const_written_mask & ~dst.const_written_mask) != 0ULL) {
+                return false;
+            }
+            return true;
+        }
+
+        [[nodiscard]] static bool is_complementary_diamond(
+            Stage1State const &dst, Stage1State const &src,
+            uint8_t &out_diff_idx) noexcept
+        {
+            if (dst.stack.size() != src.stack.size() || !dst.path_valid ||
+                !src.path_valid || dst.num_path_lits != src.num_path_lits ||
+                dst.num_path_lits == 0u) {
+                return false;
+            }
+            uint8_t diffs = 0u;
+            uint8_t diff_idx = 0u;
+            for (uint8_t k = 0; k < dst.num_path_lits; ++k) {
+                if (!(dst.path_lits[k] == src.path_lits[k])) {
+                    if (dst.path_lits[k].expr != src.path_lits[k].expr ||
+                        dst.path_lits[k].is_zero == src.path_lits[k].is_zero) {
+                        return false;
+                    }
+                    ++diffs;
+                    diff_idx = k;
+                    if (diffs > 1u) {
+                        return false;
+                    }
+                }
+            }
+            if (diffs != 1u) {
+                return false;
+            }
+            out_diff_idx = diff_idx;
+            return true;
+        }
+
+        bool merge_diamond_into(
+            Stage1State &dst, Stage1State const &src, uint8_t const diff_idx)
+        {
+            uint16_t const cond = dst.path_lits[diff_idx].expr;
+            bool const dst_is_zero = dst.path_lits[diff_idx].is_zero;
+            bool value_changed = false;
+
+            for (size_t i = 0; i < dst.stack.size(); ++i) {
+                if (dst.stack[i] != src.stack[i]) {
+                    uint16_t merged = STATIC_EXPR_INVALID;
+                    if (dst.stack[i] != STATIC_EXPR_INVALID &&
+                        src.stack[i] != STATIC_EXPR_INVALID) {
+                        uint16_t const v_nz =
+                            dst_is_zero ? src.stack[i] : dst.stack[i];
+                        uint16_t const v_z =
+                            dst_is_zero ? dst.stack[i] : src.stack[i];
+                        merged = make_ternary(
+                            StaticExprOp::Select, cond, v_nz, v_z);
+                    }
+                    if (dst.stack[i] != merged) {
+                        dst.stack[i] = merged;
+                        value_changed = true;
+                    }
+                }
+            }
+
+            for (size_t i = 0; i < mem_bytes; ++i) {
+                if (!(dst.mem[i] == src.mem[i])) {
+                    SymByte merged{};
+                    if (dst.mem[i].expr != STATIC_EXPR_INVALID &&
+                        src.mem[i].expr != STATIC_EXPR_INVALID &&
+                        dst.mem[i].byte_idx == src.mem[i].byte_idx) {
+                        uint16_t const e_nz =
+                            dst_is_zero ? src.mem[i].expr : dst.mem[i].expr;
+                        uint16_t const e_z =
+                            dst_is_zero ? dst.mem[i].expr : src.mem[i].expr;
+                        uint16_t const sel_e = make_ternary(
+                            StaticExprOp::Select, cond, e_nz, e_z);
+                        if (sel_e != STATIC_EXPR_INVALID) {
+                            merged = SymByte{
+                                .expr = sel_e, .byte_idx = dst.mem[i].byte_idx};
+                        }
+                    }
+                    if (!(dst.mem[i] == merged)) {
+                        dst.mem[i] = merged;
+                        value_changed = true;
+                    }
+                }
+            }
+
+            if (dst.last_rds_expr != src.last_rds_expr) {
+                uint16_t merged_rds = STATIC_EXPR_INVALID;
+                if (dst.last_rds_expr != STATIC_EXPR_INVALID &&
+                    src.last_rds_expr != STATIC_EXPR_INVALID) {
+                    uint16_t const r_nz =
+                        dst_is_zero ? src.last_rds_expr : dst.last_rds_expr;
+                    uint16_t const r_z =
+                        dst_is_zero ? dst.last_rds_expr : src.last_rds_expr;
+                    merged_rds =
+                        make_ternary(StaticExprOp::Select, cond, r_nz, r_z);
+                }
+                if (dst.last_rds_expr != merged_rds) {
+                    dst.last_rds_expr = merged_rds;
+                    value_changed = true;
+                }
+            }
+
+            if (dst.sym_base_expr != src.sym_base_expr) {
+                if (dst.sym_base_expr != STATIC_EXPR_INVALID) {
+                    clear_sym_rel_mem(dst);
+                    value_changed = true;
+                }
+            }
+            else if (
+                dst.sym_base_expr != STATIC_EXPR_INVALID &&
+                dst.sym_rel_mem.size() == src.sym_rel_mem.size()) {
+                for (size_t i = 0; i < dst.sym_rel_mem.size(); ++i) {
+                    if (!(dst.sym_rel_mem[i] == src.sym_rel_mem[i])) {
+                        SymByte merged{};
+                        if (dst.sym_rel_mem[i].expr != STATIC_EXPR_INVALID &&
+                            src.sym_rel_mem[i].expr != STATIC_EXPR_INVALID &&
+                            dst.sym_rel_mem[i].byte_idx ==
+                                src.sym_rel_mem[i].byte_idx) {
+                            uint16_t const e_nz = dst_is_zero
+                                                      ? src.sym_rel_mem[i].expr
+                                                      : dst.sym_rel_mem[i].expr;
+                            uint16_t const e_z = dst_is_zero
+                                                     ? dst.sym_rel_mem[i].expr
+                                                     : src.sym_rel_mem[i].expr;
+                            uint16_t const sel_e = make_ternary(
+                                StaticExprOp::Select, cond, e_nz, e_z);
+                            if (sel_e != STATIC_EXPR_INVALID) {
+                                merged = SymByte{
+                                    .expr = sel_e,
+                                    .byte_idx = dst.sym_rel_mem[i].byte_idx};
+                            }
+                        }
+                        if (!(dst.sym_rel_mem[i] == merged)) {
+                            dst.sym_rel_mem[i] = merged;
+                            value_changed = true;
+                        }
+                    }
+                }
+            }
+
+            if (dst.has_forwarded_calldata &&
+                (!src.has_forwarded_calldata ||
+                 dst.forward_dest_off != src.forward_dest_off ||
+                 dst.forward_src_off != src.forward_src_off)) {
+                dst.has_forwarded_calldata = false;
+                value_changed = true;
+            }
+            if (!dst.saw_arbitrary_write_or_call &&
+                src.saw_arbitrary_write_or_call) {
+                dst.saw_arbitrary_write_or_call = true;
+                value_changed = true;
+            }
+            if (!dst.saw_keccak_sstore && src.saw_keccak_sstore) {
+                dst.saw_keccak_sstore = true;
+                value_changed = true;
+            }
+            if ((src.const_written_mask & ~dst.const_written_mask) != 0ULL) {
+                dst.const_written_mask |= src.const_written_mask;
+                value_changed = true;
+            }
+
+            for (uint8_t k = diff_idx; k + 1u < dst.num_path_lits; ++k) {
+                dst.path_lits[k] = dst.path_lits[k + 1u];
+            }
+            --dst.num_path_lits;
+            return value_changed;
         }
 
         bool join_into(Stage1State &dst, Stage1State const &src)
@@ -909,11 +1719,33 @@ namespace
                     changed = true;
                 }
             }
-            for (size_t i = 0; i < STAGE1_MEM_BYTES; ++i) {
+            for (size_t i = 0; i < mem_bytes; ++i) {
                 if (!(dst.mem[i] == src.mem[i]) &&
                     dst.mem[i].expr != STATIC_EXPR_INVALID) {
                     dst.mem[i] = SymByte{};
                     changed = true;
+                }
+            }
+            if (dst.last_rds_expr != src.last_rds_expr &&
+                dst.last_rds_expr != STATIC_EXPR_INVALID) {
+                dst.last_rds_expr = STATIC_EXPR_INVALID;
+                changed = true;
+            }
+            if (dst.sym_base_expr != src.sym_base_expr) {
+                if (dst.sym_base_expr != STATIC_EXPR_INVALID) {
+                    clear_sym_rel_mem(dst);
+                    changed = true;
+                }
+            }
+            else if (
+                dst.sym_base_expr != STATIC_EXPR_INVALID &&
+                dst.sym_rel_mem.size() == src.sym_rel_mem.size()) {
+                for (size_t i = 0; i < dst.sym_rel_mem.size(); ++i) {
+                    if (!(dst.sym_rel_mem[i] == src.sym_rel_mem[i]) &&
+                        dst.sym_rel_mem[i].expr != STATIC_EXPR_INVALID) {
+                        dst.sym_rel_mem[i] = SymByte{};
+                        changed = true;
+                    }
                 }
             }
             if (dst.has_forwarded_calldata &&
@@ -923,10 +1755,21 @@ namespace
                 dst.has_forwarded_calldata = false;
                 changed = true;
             }
-            if (!dst.saw_sstore && src.saw_sstore) {
-                dst.saw_sstore = true;
+            if (!dst.saw_arbitrary_write_or_call &&
+                src.saw_arbitrary_write_or_call) {
+                dst.saw_arbitrary_write_or_call = true;
                 changed = true;
             }
+            if (!dst.saw_keccak_sstore && src.saw_keccak_sstore) {
+                dst.saw_keccak_sstore = true;
+                changed = true;
+            }
+            if ((src.const_written_mask & ~dst.const_written_mask) != 0ULL) {
+                dst.const_written_mask |= src.const_written_mask;
+                changed = true;
+            }
+            dst.path_valid = false;
+            dst.num_path_lits = 0u;
             return changed;
         }
 
@@ -936,15 +1779,46 @@ namespace
                 return;
             }
 
+            size_t const max_states =
+                enable_router_templates ? MAX_STAGE1_ROUTER_STATES
+                                        : MAX_STAGE1_BASE_STATES;
+            size_t const max_steps =
+                enable_router_templates ? MAX_STAGE1_ROUTER_STEPS
+                                        : MAX_STAGE1_BASE_STEPS;
+            uint8_t const max_gen =
+                (enable_router_templates &&
+                 mode != AnalyzeModeKind::DiscoverSelectors)
+                    ? ((cd_spec != nullptr && cd_spec->active) ? 12u : 6u)
+                    : 1u;
+            bool const use_rpo_pq =
+                enable_router_templates && rpo_ranks != nullptr &&
+                mode != AnalyzeModeKind::DiscoverSelectors;
+
             Stage1State init{};
-            for (size_t i = 0; i < STAGE1_MEM_BYTES; ++i) {
-                init.mem[i] = SymByte{.expr = zero_id, .byte_idx = 31};
-            }
+            init.mem.assign(
+                mem_bytes, SymByte{.expr = zero_id, .byte_idx = 31});
+            init.last_rds_expr = zero_id;
+
+            struct BaseKey
+            {
+                uint32_t block_id;
+                uint64_t ret_sig;
+                bool operator==(BaseKey const &) const noexcept = default;
+            };
+            struct BaseKeyHash
+            {
+                size_t operator()(BaseKey const &k) const noexcept
+                {
+                    return fp_mix64(
+                        k.ret_sig ^ (static_cast<uint64_t>(k.block_id) << 32));
+                }
+            };
 
             struct StateKey
             {
                 uint32_t block_id;
                 uint64_t ret_sig;
+                uint8_t gen{0};
                 bool operator==(StateKey const &) const noexcept = default;
             };
             struct StateKeyHash
@@ -952,15 +1826,68 @@ namespace
                 size_t operator()(StateKey const &k) const noexcept
                 {
                     return fp_mix64(
-                        k.ret_sig ^ (static_cast<uint64_t>(k.block_id) << 32));
+                        k.ret_sig ^ (static_cast<uint64_t>(k.block_id) << 32) ^
+                        (static_cast<uint64_t>(k.gen) * 0x9e3779b97f4a7c15ULL));
+                }
+            };
+
+            struct PqItem
+            {
+                uint32_t rpo;
+                uint32_t seq;
+                StateKey key;
+                bool operator>(PqItem const &o) const noexcept
+                {
+                    return rpo != o.rpo ? (rpo > o.rpo) : (seq > o.seq);
                 }
             };
 
             ankerl::unordered_dense::map<StateKey, Stage1State, StateKeyHash>
                 states{};
+            ankerl::unordered_dense::map<BaseKey, uint8_t, BaseKeyHash>
+                gen_counts{};
             std::vector<StateKey> worklist{};
             size_t worklist_head = 0;
+            std::priority_queue<PqItem, std::vector<PqItem>, std::greater<PqItem>>
+                rpo_pq{};
+            uint32_t pq_seq = 0;
             ankerl::unordered_dense::set<StateKey, StateKeyHash> in_queue{};
+
+            auto const push_queue = [&](StateKey const &key) {
+                if (in_queue.contains(key)) {
+                    return;
+                }
+                in_queue.insert(key);
+                if (use_rpo_pq) {
+                    rpo_pq.push(
+                        PqItem{(*rpo_ranks)[key.block_id], pq_seq++, key});
+                }
+                else {
+                    worklist.push_back(key);
+                }
+            };
+
+            auto const queue_nonempty = [&]() noexcept {
+                return use_rpo_pq ? !rpo_pq.empty()
+                                  : (worklist_head < worklist.size());
+            };
+
+            auto const pop_queue = [&]() -> StateKey {
+                StateKey k{};
+                if (use_rpo_pq) {
+                    k = rpo_pq.top().key;
+                    rpo_pq.pop();
+                }
+                else if (mode == AnalyzeModeKind::DiscoverSelectors) {
+                    k = worklist[worklist_head++];
+                }
+                else {
+                    k = worklist.back();
+                    worklist.pop_back();
+                }
+                in_queue.erase(k);
+                return k;
+            };
 
             auto const enqueue = [&](uint32_t const bid,
                                      Stage1State const &st) -> bool {
@@ -968,31 +1895,104 @@ namespace
                     sum.is_infinite = true;
                     return false;
                 }
-                StateKey const key{bid, compute_return_pc_sig(st)};
-                auto const it = states.find(key);
-                if (it == states.end()) {
-                    if (states.size() >= MAX_STAGE1_STATES) {
+                uint64_t const rsig = compute_return_pc_sig(st);
+                BaseKey const bkey{bid, rsig};
+                uint8_t &cnt = gen_counts[bkey];
+
+                for (uint8_t g = 0; g < cnt; ++g) {
+                    StateKey const gk{bid, rsig, g};
+                    auto &dst = states.at(gk);
+                    if (dst_mismatch_stack(dst, st)) {
                         sum.is_infinite = true;
                         if (saw_calldata_branch) {
                             sum.needs_concrete_eval = true;
                         }
                         return false;
                     }
-                    states.emplace(key, st);
-                    worklist.push_back(key);
-                    in_queue.insert(key);
+                    if (enable_router_templates &&
+                        mode != AnalyzeModeKind::DiscoverSelectors) {
+                        uint8_t diff_idx = 0;
+                        if (is_complementary_diamond(dst, st, diff_idx)) {
+                            if (merge_diamond_into(dst, st, diff_idx)) {
+                                push_queue(gk);
+                            }
+                            return true;
+                        }
+                    }
+                    if (states_subsumed(dst, st)) {
+                        if (!enable_router_templates || !dst.path_valid) {
+                            return true;
+                        }
+                        if (in_queue.contains(gk)) {
+                            if (!st.path_valid) {
+                                dst.path_valid = false;
+                                dst.num_path_lits = 0u;
+                            }
+                            else {
+                                uint8_t out_k = 0u;
+                                for (uint8_t k = 0; k < dst.num_path_lits;
+                                     ++k) {
+                                    for (uint8_t j = 0; j < st.num_path_lits;
+                                         ++j) {
+                                        if (dst.path_lits[k] ==
+                                            st.path_lits[j]) {
+                                            dst.path_lits[out_k++] =
+                                                dst.path_lits[k];
+                                            break;
+                                        }
+                                    }
+                                }
+                                dst.num_path_lits = out_k;
+                            }
+                            return true;
+                        }
+                        if (st.path_valid) {
+                            bool subset = true;
+                            for (uint8_t k = 0; k < dst.num_path_lits; ++k) {
+                                bool found_l = false;
+                                for (uint8_t j = 0; j < st.num_path_lits; ++j) {
+                                    if (dst.path_lits[k] == st.path_lits[j]) {
+                                        found_l = true;
+                                        break;
+                                    }
+                                }
+                                if (!found_l) {
+                                    subset = false;
+                                    break;
+                                }
+                            }
+                            if (subset) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                if (cnt < max_gen) {
+                    if (states.size() >= max_states) {
+                        sum.is_infinite = true;
+                        if (saw_calldata_branch) {
+                            sum.needs_concrete_eval = true;
+                        }
+                        return false;
+                    }
+                    StateKey const nk{bid, rsig, cnt++};
+                    states.emplace(nk, st);
+                    push_queue(nk);
                     return true;
                 }
-                if (dst_mismatch_stack(it->second, st)) {
+
+                StateKey const wk{bid, rsig, static_cast<uint8_t>(max_gen - 1u)};
+                auto &wdst = states.at(wk);
+                if (dst_mismatch_stack(wdst, st)) {
                     sum.is_infinite = true;
                     if (saw_calldata_branch) {
                         sum.needs_concrete_eval = true;
                     }
                     return false;
                 }
-                if (join_into(it->second, st) && !in_queue.contains(key)) {
-                    worklist.push_back(key);
-                    in_queue.insert(key);
+                if (join_into(wdst, st)) {
+                    push_queue(wk);
                 }
                 return true;
             };
@@ -1000,11 +2000,11 @@ namespace
             (void)enqueue(0u, init);
 
             size_t steps = 0;
-            while (worklist_head < worklist.size()) {
+            while (queue_nonempty()) {
                 if (sum.is_infinite && mode != AnalyzeModeKind::DiscoverSelectors) {
                     break;
                 }
-                if (++steps > MAX_STAGE1_STEPS) {
+                if (++steps > max_steps) {
                     sum.is_infinite = true;
                     if (saw_calldata_branch) {
                         sum.needs_concrete_eval = true;
@@ -1012,15 +2012,7 @@ namespace
                     break;
                 }
 
-                StateKey cur_key{};
-                if (mode == AnalyzeModeKind::DiscoverSelectors) {
-                    cur_key = worklist[worklist_head++];
-                }
-                else {
-                    cur_key = worklist.back();
-                    worklist.pop_back();
-                }
-                in_queue.erase(cur_key);
+                StateKey const cur_key = pop_queue();
 
                 Stage1State st = states.at(cur_key);
                 auto const &blk = ir.blocks()[cur_key.block_id];
@@ -1214,10 +2206,23 @@ namespace
                     case OpCode::Sha3: {
                         auto const off_e = pop1(), len_e = pop1();
                         uint64_t off = 0, len = 0;
+                        uint16_t sym_b = STATIC_EXPR_INVALID;
+                        uint64_t sym_r = 0;
                         if (is_const_u64(off_e, off) &&
                             is_const_u64(len_e, len)) {
                             st.stack.push_back(
                                 make_keccak_from_mem(st, off, len));
+                        }
+                        else if (
+                            is_const_u64(len_e, len) &&
+                            decompose_sym_ptr(off_e, sym_b, sym_r) &&
+                            sym_b == st.sym_base_expr &&
+                            !st.sym_rel_mem.empty()) {
+                            st.stack.push_back(make_keccak_from_cells(
+                                st.sym_rel_mem.data(),
+                                st.sym_rel_mem.size(),
+                                sym_r,
+                                len));
                         }
                         else {
                             st.stack.push_back(STATIC_EXPR_INVALID);
@@ -1274,8 +2279,16 @@ namespace
                     case OpCode::Pc:
                         st.stack.push_back(make_const(uint256_t{ins.pc()}));
                         break;
-                    case OpCode::GasPrice:
                     case OpCode::ReturnDataSize:
+                        if (enable_router_templates &&
+                            mode != AnalyzeModeKind::DiscoverSelectors) {
+                            st.stack.push_back(st.last_rds_expr);
+                        }
+                        else {
+                            st.stack.push_back(STATIC_EXPR_INVALID);
+                        }
+                        break;
+                    case OpCode::GasPrice:
                     case OpCode::MSize:
                     case OpCode::Gas:
                     case OpCode::BlobBaseFee:
@@ -1368,10 +2381,11 @@ namespace
                             is_const_u64(dst_e, dst) &&
                             is_const_u64(len_e, len)) {
                             for (uint64_t i = 0;
-                                 i < len && dst + i < STAGE1_MEM_BYTES;
+                                 i < len && dst + i < mem_bytes;
                                  ++i) {
                                 st.mem[dst + i] = SymByte{};
                             }
+                            invalidate_sym_rel_for_const_write(st, dst, len);
                             st.has_forwarded_calldata = false;
                         }
                         else {
@@ -1379,7 +2393,7 @@ namespace
                                 depends_on_calldata(len_e)) {
                                 saw_calldata_branch = true;
                             }
-                            wipe_mem(st);
+                            wipe_mem_from_expr(st, dst_e);
                         }
                         break;
                     }
@@ -1397,8 +2411,19 @@ namespace
                     case OpCode::MLoad: {
                         auto const off_e = pop1();
                         uint64_t off = 0;
+                        uint16_t sym_b = STATIC_EXPR_INVALID;
+                        uint64_t sym_r = 0;
                         if (is_const_u64(off_e, off)) {
                             st.stack.push_back(load_mem_word(st, off));
+                        }
+                        else if (
+                            decompose_sym_ptr(off_e, sym_b, sym_r) &&
+                            sym_b == st.sym_base_expr &&
+                            !st.sym_rel_mem.empty()) {
+                            st.stack.push_back(load_word_from_cells(
+                                st.sym_rel_mem.data(),
+                                st.sym_rel_mem.size(),
+                                sym_r));
                         }
                         else {
                             st.stack.push_back(STATIC_EXPR_INVALID);
@@ -1408,9 +2433,11 @@ namespace
                     case OpCode::MStore: {
                         auto const off_e = pop1(), val_e = pop1();
                         uint64_t off = 0;
+                        uint16_t sym_b = STATIC_EXPR_INVALID;
+                        uint64_t sym_r = 0;
                         if (is_const_u64(off_e, off) && off <= 1'048'576u) {
                             for (uint8_t b = 0; b < 32; ++b) {
-                                if (off + b < STAGE1_MEM_BYTES) {
+                                if (off + b < mem_bytes) {
                                     st.mem[off + b] =
                                         (val_e == STATIC_EXPR_INVALID)
                                             ? SymByte{}
@@ -1418,29 +2445,32 @@ namespace
                                                   .expr = val_e, .byte_idx = b};
                                 }
                             }
+                            invalidate_sym_rel_for_const_write(st, off, 32u);
                             if (st.has_forwarded_calldata &&
                                 off + 32 > st.forward_dest_off) {
                                 st.has_forwarded_calldata = false;
                             }
                         }
-                        else {
-                            if (depends_on_calldata(off_e)) {
-                                saw_calldata_branch = true;
+                        else if (
+                            decompose_sym_ptr(off_e, sym_b, sym_r) &&
+                            sym_r + 32u <= SYM_REL_MEM_BYTES) {
+                            size_t const min_c = static_cast<size_t>(
+                                std::min<uint64_t>(mem_bytes, expr_lo[off_e]));
+                            for (size_t i = min_c; i < mem_bytes; ++i) {
+                                st.mem[i] = SymByte{};
                             }
-                            wipe_mem(st);
-                        }
-                        break;
-                    }
-                    case OpCode::MStore8: {
-                        auto const off_e = pop1(), val_e = pop1();
-                        uint64_t off = 0;
-                        if (is_const_u64(off_e, off) && off <= 1'048'576u) {
-                            if (off < STAGE1_MEM_BYTES) {
-                                st.mem[off] =
+                            if (st.sym_base_expr != sym_b ||
+                                st.sym_rel_mem.size() != SYM_REL_MEM_BYTES) {
+                                st.sym_base_expr = sym_b;
+                                st.sym_rel_mem.assign(
+                                    SYM_REL_MEM_BYTES, SymByte{});
+                            }
+                            for (uint8_t b = 0; b < 32; ++b) {
+                                st.sym_rel_mem[sym_r + b] =
                                     (val_e == STATIC_EXPR_INVALID)
                                         ? SymByte{}
                                         : SymByte{
-                                              .expr = val_e, .byte_idx = 31};
+                                              .expr = val_e, .byte_idx = b};
                             }
                             st.has_forwarded_calldata = false;
                         }
@@ -1448,7 +2478,51 @@ namespace
                             if (depends_on_calldata(off_e)) {
                                 saw_calldata_branch = true;
                             }
-                            wipe_mem(st);
+                            wipe_mem_from_expr(st, off_e);
+                        }
+                        break;
+                    }
+                    case OpCode::MStore8: {
+                        auto const off_e = pop1(), val_e = pop1();
+                        uint64_t off = 0;
+                        uint16_t sym_b = STATIC_EXPR_INVALID;
+                        uint64_t sym_r = 0;
+                        if (is_const_u64(off_e, off) && off <= 1'048'576u) {
+                            if (off < mem_bytes) {
+                                st.mem[off] =
+                                    (val_e == STATIC_EXPR_INVALID)
+                                         ? SymByte{}
+                                         : SymByte{
+                                               .expr = val_e, .byte_idx = 31};
+                            }
+                            invalidate_sym_rel_for_const_write(st, off, 1u);
+                            st.has_forwarded_calldata = false;
+                        }
+                        else if (
+                            decompose_sym_ptr(off_e, sym_b, sym_r) &&
+                            sym_r < SYM_REL_MEM_BYTES) {
+                            size_t const min_c = static_cast<size_t>(
+                                std::min<uint64_t>(mem_bytes, expr_lo[off_e]));
+                            for (size_t i = min_c; i < mem_bytes; ++i) {
+                                st.mem[i] = SymByte{};
+                            }
+                            if (st.sym_base_expr != sym_b ||
+                                st.sym_rel_mem.size() != SYM_REL_MEM_BYTES) {
+                                st.sym_base_expr = sym_b;
+                                st.sym_rel_mem.assign(
+                                    SYM_REL_MEM_BYTES, SymByte{});
+                            }
+                            st.sym_rel_mem[sym_r] =
+                                (val_e == STATIC_EXPR_INVALID)
+                                    ? SymByte{}
+                                    : SymByte{.expr = val_e, .byte_idx = 31};
+                            st.has_forwarded_calldata = false;
+                        }
+                        else {
+                            if (depends_on_calldata(off_e)) {
+                                saw_calldata_branch = true;
+                            }
+                            wipe_mem_from_expr(st, off_e);
                         }
                         break;
                     }
@@ -1463,18 +2537,19 @@ namespace
                             is_const_u64(dst_e, dst) &&
                             is_const_u64(src_e, src) &&
                             is_const_u64(len_e, len) && dst <= 1'048'576u &&
-                            src <= 1'048'576u && len <= STAGE1_MEM_BYTES) {
+                            src <= 1'048'576u && len <= mem_bytes) {
                             std::vector<SymByte> tmp(len);
                             for (uint64_t i = 0; i < len; ++i) {
-                                tmp[i] = (src + i < STAGE1_MEM_BYTES)
+                                tmp[i] = (src + i < mem_bytes)
                                              ? st.mem[src + i]
                                              : SymByte{};
                             }
                             for (uint64_t i = 0;
-                                 i < len && dst + i < STAGE1_MEM_BYTES;
+                                 i < len && dst + i < mem_bytes;
                                  ++i) {
                                 st.mem[dst + i] = tmp[i];
                             }
+                            invalidate_sym_rel_for_const_write(st, dst, len);
                             st.has_forwarded_calldata = false;
                         }
                         else {
@@ -1483,7 +2558,7 @@ namespace
                                 depends_on_calldata(len_e)) {
                                 saw_calldata_branch = true;
                             }
-                            wipe_mem(st);
+                            wipe_mem_from_expr(st, dst_e);
                         }
                         break;
                     }
@@ -1491,6 +2566,8 @@ namespace
                         auto const dst_e = pop1(), src_e = pop1(),
                                    len_e = pop1();
                         uint64_t dst = 0, src = 0, len = 0;
+                        uint16_t sym_b = STATIC_EXPR_INVALID;
+                        uint64_t sym_r = 0;
                         if (is_const_u64(len_e, len) && len == 0) {
                             // no-op
                         }
@@ -1498,9 +2575,9 @@ namespace
                             is_const_u64(dst_e, dst) &&
                             is_const_u64(src_e, src) &&
                             is_const_u64(len_e, len) && dst <= 1'048'576u &&
-                            len <= STAGE1_MEM_BYTES) {
+                            len <= mem_bytes) {
                             for (uint64_t i = 0;
-                                 i < len && dst + i < STAGE1_MEM_BYTES;
+                                 i < len && dst + i < mem_bytes;
                                  ++i) {
                                 uint64_t const cd_pos = src + i;
                                 uint64_t const word_off = cd_pos & ~31ULL;
@@ -1509,6 +2586,36 @@ namespace
                                 uint16_t const w =
                                     make_calldataload(make_const(word_off));
                                 st.mem[dst + i] =
+                                    SymByte{.expr = w, .byte_idx = b_idx};
+                            }
+                            invalidate_sym_rel_for_const_write(st, dst, len);
+                            st.has_forwarded_calldata = false;
+                        }
+                        else if (
+                            is_const_u64(src_e, src) &&
+                            is_const_u64(len_e, len) &&
+                            decompose_sym_ptr(dst_e, sym_b, sym_r) &&
+                            len <= SYM_REL_MEM_BYTES &&
+                            sym_r + len <= SYM_REL_MEM_BYTES) {
+                            size_t const min_c = static_cast<size_t>(
+                                std::min<uint64_t>(mem_bytes, expr_lo[dst_e]));
+                            for (size_t i = min_c; i < mem_bytes; ++i) {
+                                st.mem[i] = SymByte{};
+                            }
+                            if (st.sym_base_expr != sym_b ||
+                                st.sym_rel_mem.size() != SYM_REL_MEM_BYTES) {
+                                st.sym_base_expr = sym_b;
+                                st.sym_rel_mem.assign(
+                                    SYM_REL_MEM_BYTES, SymByte{});
+                            }
+                            for (uint64_t i = 0; i < len; ++i) {
+                                uint64_t const cd_pos = src + i;
+                                uint64_t const word_off = cd_pos & ~31ULL;
+                                uint8_t const b_idx =
+                                    static_cast<uint8_t>(cd_pos & 31ULL);
+                                uint16_t const w =
+                                    make_calldataload(make_const(word_off));
+                                st.sym_rel_mem[sym_r + i] =
                                     SymByte{.expr = w, .byte_idx = b_idx};
                             }
                             st.has_forwarded_calldata = false;
@@ -1541,7 +2648,7 @@ namespace
                                 depends_on_calldata(len_e)) {
                                 saw_calldata_branch = true;
                             }
-                            wipe_mem(st);
+                            wipe_mem_from_expr(st, dst_e);
                         }
                         break;
                     }
@@ -1549,6 +2656,8 @@ namespace
                         auto const dst_e = pop1(), src_e = pop1(),
                                    len_e = pop1();
                         uint64_t dst = 0, src = 0, len = 0;
+                        uint16_t sym_b = STATIC_EXPR_INVALID;
+                        uint64_t sym_r = 0;
                         if (is_const_u64(len_e, len) && len == 0) {
                             // no-op
                         }
@@ -1556,15 +2665,43 @@ namespace
                             is_const_u64(dst_e, dst) &&
                             is_const_u64(src_e, src) &&
                             is_const_u64(len_e, len) && dst <= 1'048'576u &&
-                            len <= STAGE1_MEM_BYTES) {
+                            len <= mem_bytes) {
                             for (uint64_t i = 0;
-                                 i < len && dst + i < STAGE1_MEM_BYTES;
+                                 i < len && dst + i < mem_bytes;
                                  ++i) {
                                 uint8_t const byte_v =
                                     (src + i < bytecode.size())
                                         ? bytecode[src + i]
                                         : uint8_t{0};
                                 st.mem[dst + i] = SymByte{
+                                    .expr = make_const(byte_v), .byte_idx = 31};
+                            }
+                            invalidate_sym_rel_for_const_write(st, dst, len);
+                            st.has_forwarded_calldata = false;
+                        }
+                        else if (
+                            is_const_u64(src_e, src) &&
+                            is_const_u64(len_e, len) &&
+                            decompose_sym_ptr(dst_e, sym_b, sym_r) &&
+                            len <= SYM_REL_MEM_BYTES &&
+                            sym_r + len <= SYM_REL_MEM_BYTES) {
+                            size_t const min_c = static_cast<size_t>(
+                                std::min<uint64_t>(mem_bytes, expr_lo[dst_e]));
+                            for (size_t i = min_c; i < mem_bytes; ++i) {
+                                st.mem[i] = SymByte{};
+                            }
+                            if (st.sym_base_expr != sym_b ||
+                                st.sym_rel_mem.size() != SYM_REL_MEM_BYTES) {
+                                st.sym_base_expr = sym_b;
+                                st.sym_rel_mem.assign(
+                                    SYM_REL_MEM_BYTES, SymByte{});
+                            }
+                            for (uint64_t i = 0; i < len; ++i) {
+                                uint8_t const byte_v =
+                                    (src + i < bytecode.size())
+                                        ? bytecode[src + i]
+                                        : uint8_t{0};
+                                st.sym_rel_mem[sym_r + i] = SymByte{
                                     .expr = make_const(byte_v), .byte_idx = 31};
                             }
                             st.has_forwarded_calldata = false;
@@ -1575,7 +2712,7 @@ namespace
                                 depends_on_calldata(len_e)) {
                                 saw_calldata_branch = true;
                             }
-                            wipe_mem(st);
+                            wipe_mem_from_expr(st, dst_e);
                         }
                         break;
                     }
@@ -1591,10 +2728,11 @@ namespace
                             is_const_u64(dst_e, dst) &&
                             is_const_u64(len_e, len) && dst <= 1'048'576u) {
                             for (uint64_t i = 0;
-                                 i < len && dst + i < STAGE1_MEM_BYTES;
+                                 i < len && dst + i < mem_bytes;
                                  ++i) {
                                 st.mem[dst + i] = SymByte{};
                             }
+                            invalidate_sym_rel_for_const_write(st, dst, len);
                             st.has_forwarded_calldata = false;
                         }
                         else {
@@ -1602,7 +2740,7 @@ namespace
                                 depends_on_calldata(len_e)) {
                                 saw_calldata_branch = true;
                             }
-                            wipe_mem(st);
+                            wipe_mem_from_expr(st, dst_e);
                         }
                         break;
                     }
@@ -1618,7 +2756,39 @@ namespace
                             }
                             else {
                                 add_slot_effect(slot_e, /*is_write=*/false);
-                                if (!st.saw_sstore) {
+                                bool can_emit_pre_sload =
+                                    !st.saw_arbitrary_write_or_call;
+                                if (can_emit_pre_sload) {
+                                    if (st.const_written_mask == 0ULL &&
+                                        !st.saw_keccak_sstore) {
+                                        can_emit_pre_sload = true;
+                                    }
+                                    else if (is_const(slot_e)) {
+                                        auto const &cv = const_val(slot_e);
+                                        if (st.saw_keccak_sstore &&
+                                            cv > 0xffffffffULL) {
+                                            can_emit_pre_sload = false;
+                                        }
+                                        else {
+                                            for (size_t k = 0;
+                                                 k < const_written_slots.size();
+                                                 ++k) {
+                                                if (((st.const_written_mask >>
+                                                      k) &
+                                                     1ULL) != 0ULL &&
+                                                    const_written_slots[k] ==
+                                                        cv) {
+                                                    can_emit_pre_sload = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    else {
+                                        can_emit_pre_sload = false;
+                                    }
+                                }
+                                if (can_emit_pre_sload) {
                                     st.stack.push_back(push_node(StaticExprNode{
                                         .op = StaticExprOp::SLoad,
                                         .a = slot_e}));
@@ -1637,7 +2807,37 @@ namespace
                     case OpCode::SStore: {
                         auto const slot_e = pop1();
                         (void)pop1(); // val
-                        st.saw_sstore = true;
+                        if (is_const(slot_e)) {
+                            auto const &cv = const_val(slot_e);
+                            size_t found_k = SIZE_MAX;
+                            for (size_t k = 0; k < const_written_slots.size();
+                                 ++k) {
+                                if (const_written_slots[k] == cv) {
+                                    found_k = k;
+                                    break;
+                                }
+                            }
+                            if (found_k == SIZE_MAX &&
+                                const_written_slots.size() < 64u) {
+                                found_k = const_written_slots.size();
+                                const_written_slots.push_back(cv);
+                            }
+                            if (found_k < 64u) {
+                                st.const_written_mask |=
+                                    (1ULL << static_cast<uint32_t>(found_k));
+                            }
+                            else {
+                                st.saw_arbitrary_write_or_call = true;
+                            }
+                        }
+                        else if (
+                            slot_e != STATIC_EXPR_INVALID &&
+                            sum.exprs[slot_e].op == StaticExprOp::Keccak256) {
+                            st.saw_keccak_sstore = true;
+                        }
+                        else {
+                            st.saw_arbitrary_write_or_call = true;
+                        }
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
                             if (slot_e == STATIC_EXPR_INVALID) {
                                 sum.is_infinite = true;
@@ -1658,7 +2858,12 @@ namespace
                         for (uint8_t k = 0; k < n; ++k) {
                             (void)pop1();
                         }
-                        st.saw_sstore = true;
+                        st.saw_arbitrary_write_or_call = true;
+                        st.last_rds_expr =
+                            (enable_router_templates &&
+                             mode != AnalyzeModeKind::DiscoverSelectors)
+                                ? make_opaque_sym(0u, 0x0fffffffULL)
+                                : STATIC_EXPR_INVALID;
                         st.stack.push_back(STATIC_EXPR_INVALID);
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
                             sum.is_infinite = true;
@@ -1677,7 +2882,7 @@ namespace
                         auto const ret_off_e = pop1();
                         auto const ret_len_e = pop1();
                         if (ins.opcode() != OpCode::StaticCall) {
-                            st.saw_sstore = true;
+                            st.saw_arbitrary_write_or_call = true;
                         }
 
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
@@ -1699,6 +2904,8 @@ namespace
                                 sc.value_expr = val_e;
 
                                 uint64_t in_off = 0, in_len = 0;
+                                uint16_t sym_in_b = STATIC_EXPR_INVALID;
+                                uint64_t sym_in_r = 0;
                                 if (st.has_forwarded_calldata &&
                                     is_const_u64(in_off_e, in_off) &&
                                     in_off == st.forward_dest_off &&
@@ -1718,59 +2925,88 @@ namespace
                                     sc.forwards_parent_calldata = true;
                                     sc.forward_src_offset = st.forward_src_off;
                                 }
-                                else if (
-                                    is_const_u64(in_off_e, in_off) &&
-                                    is_const_u64(in_len_e, in_len)) {
-                                    sc.has_known_input_size = true;
-                                    sc.known_input_size =
-                                        static_cast<uint32_t>(in_len);
-                                    if (in_len >= 4 &&
-                                        in_off + 4 <= STAGE1_MEM_BYTES) {
-                                        bool sel_const = true;
-                                        uint8_t sbuf[4]{};
-                                        for (uint8_t b = 0; b < 4; ++b) {
-                                            auto const c = st.mem[in_off + b];
-                                            if (!is_const(c.expr)) {
-                                                sel_const = false;
-                                                break;
-                                            }
-                                            auto const wb =
-                                                store_be_as<bytes32_t>(
-                                                    const_val(c.expr));
-                                            sbuf[b] = wb.bytes[c.byte_idx];
-                                        }
-                                        if (sel_const) {
-                                            sc.has_known_selector = true;
-                                            sc.sub_selector =
-                                                (static_cast<uint32_t>(sbuf[0])
-                                                 << 24) |
-                                                (static_cast<uint32_t>(sbuf[1])
-                                                 << 16) |
-                                                (static_cast<uint32_t>(sbuf[2])
-                                                 << 8) |
-                                                static_cast<uint32_t>(sbuf[3]);
-                                        }
+                                else if (is_const_u64(in_len_e, in_len)) {
+                                    SymByte const *in_cells = nullptr;
+                                    size_t in_cap = 0;
+                                    uint64_t cell_off = 0;
+                                    if (is_const_u64(in_off_e, in_off)) {
+                                        in_cells = st.mem.data();
+                                        in_cap = mem_bytes;
+                                        cell_off = in_off;
                                     }
-                                    if (in_len > 4 &&
-                                        in_off + 4 <= STAGE1_MEM_BYTES) {
-                                        uint64_t const n_words = std::min<
-                                            uint64_t>((in_len - 4 + 31) / 32, 8);
-                                        sc.arg_words_start = static_cast<
-                                            uint16_t>(
-                                            sum.subcall_arg_words.size());
-                                        sc.arg_words_count =
-                                            static_cast<uint16_t>(n_words);
-                                        for (uint64_t w = 0; w < n_words; ++w) {
-                                            uint64_t const w_off =
-                                                in_off + 4 + w * 32;
-                                            if (w_off + 32 <=
-                                                STAGE1_MEM_BYTES) {
-                                                sum.subcall_arg_words.push_back(
-                                                    load_mem_word(st, w_off));
+                                    else if (
+                                        decompose_sym_ptr(
+                                            in_off_e, sym_in_b, sym_in_r) &&
+                                        sym_in_b == st.sym_base_expr &&
+                                        !st.sym_rel_mem.empty()) {
+                                        in_cells = st.sym_rel_mem.data();
+                                        in_cap = st.sym_rel_mem.size();
+                                        cell_off = sym_in_r;
+                                    }
+                                    if (in_cells != nullptr) {
+                                        sc.has_known_input_size = true;
+                                        sc.known_input_size =
+                                            static_cast<uint32_t>(in_len);
+                                        if (in_len >= 4 &&
+                                            cell_off + 4 <= in_cap) {
+                                            bool sel_const = true;
+                                            uint8_t sbuf[4]{};
+                                            for (uint8_t b = 0; b < 4; ++b) {
+                                                auto const c =
+                                                    in_cells[cell_off + b];
+                                                if (!is_const(c.expr)) {
+                                                    sel_const = false;
+                                                    break;
+                                                }
+                                                auto const wb =
+                                                    store_be_as<bytes32_t>(
+                                                        const_val(c.expr));
+                                                sbuf[b] = wb.bytes[c.byte_idx];
                                             }
-                                            else {
-                                                sum.subcall_arg_words.push_back(
-                                                    STATIC_EXPR_INVALID);
+                                            if (sel_const) {
+                                                sc.has_known_selector = true;
+                                                sc.sub_selector =
+                                                    (static_cast<uint32_t>(
+                                                         sbuf[0])
+                                                     << 24) |
+                                                    (static_cast<uint32_t>(
+                                                         sbuf[1])
+                                                     << 16) |
+                                                    (static_cast<uint32_t>(
+                                                         sbuf[2])
+                                                     << 8) |
+                                                    static_cast<uint32_t>(
+                                                        sbuf[3]);
+                                            }
+                                        }
+                                        if (in_len > 4 &&
+                                            cell_off + 4 <= in_cap) {
+                                            uint64_t const n_words =
+                                                std::min<uint64_t>(
+                                                    (in_len - 4 + 31) / 32, 8);
+                                            sc.arg_words_start =
+                                                static_cast<uint16_t>(
+                                                    sum.subcall_arg_words
+                                                        .size());
+                                            sc.arg_words_count =
+                                                static_cast<uint16_t>(n_words);
+                                            for (uint64_t w = 0; w < n_words;
+                                                 ++w) {
+                                                uint64_t const w_off =
+                                                    cell_off + 4 + w * 32;
+                                                if (w_off + 32 <= in_cap) {
+                                                    sum.subcall_arg_words
+                                                        .push_back(
+                                                            load_word_from_cells(
+                                                                in_cells,
+                                                                in_cap,
+                                                                w_off));
+                                                }
+                                                else {
+                                                    sum.subcall_arg_words
+                                                        .push_back(
+                                                            STATIC_EXPR_INVALID);
+                                                }
                                             }
                                         }
                                     }
@@ -1782,6 +3018,8 @@ namespace
 
                         // Soundly invalidate return buffer in caller memory!
                         uint64_t ro = 0, rl = 0;
+                        uint16_t sym_ret_b = STATIC_EXPR_INVALID;
+                        uint64_t sym_ret_r = 0;
                         if (is_const_u64(ret_len_e, rl) && rl == 0) {
                             // 0 bytes written
                         }
@@ -1789,24 +3027,47 @@ namespace
                             is_const_u64(ret_off_e, ro) &&
                             is_const_u64(ret_len_e, rl) && ro <= 1'048'576u) {
                             for (uint64_t i = 0;
-                                 i < rl && ro + i < STAGE1_MEM_BYTES;
+                                 i < rl && ro + i < mem_bytes;
                                  ++i) {
                                 st.mem[ro + i] = SymByte{};
                             }
+                            invalidate_sym_rel_for_const_write(st, ro, rl);
                             if (st.has_forwarded_calldata &&
                                 ro + rl > st.forward_dest_off) {
                                 st.has_forwarded_calldata = false;
                             }
                         }
                         else if (
-                            is_const_u64(ret_off_e, ro) &&
-                            ro < STAGE1_MEM_BYTES) {
+                            is_const_u64(ret_len_e, rl) &&
+                            decompose_sym_ptr(ret_off_e, sym_ret_b, sym_ret_r) &&
+                            sym_ret_b == st.sym_base_expr &&
+                            !st.sym_rel_mem.empty()) {
+                            size_t const min_c = static_cast<size_t>(
+                                std::min<uint64_t>(
+                                    mem_bytes, expr_lo[ret_off_e]));
+                            for (size_t i = min_c; i < mem_bytes; ++i) {
+                                st.mem[i] = SymByte{};
+                            }
+                            for (uint64_t i = 0;
+                                 i < rl && sym_ret_r + i < st.sym_rel_mem.size();
+                                 ++i) {
+                                st.sym_rel_mem[sym_ret_r + i] = SymByte{};
+                            }
+                            st.has_forwarded_calldata = false;
+                        }
+                        else if (
+                            is_const_u64(ret_off_e, ro) && ro < mem_bytes) {
                             wipe_mem(st, static_cast<size_t>(ro));
                         }
                         else {
-                            wipe_mem(st);
+                            wipe_mem_from_expr(st, ret_off_e);
                         }
 
+                        st.last_rds_expr =
+                            (enable_router_templates &&
+                             mode != AnalyzeModeKind::DiscoverSelectors)
+                                ? make_opaque_sym(0u, 0x0fffffffULL)
+                                : STATIC_EXPR_INVALID;
                         st.stack.push_back(STATIC_EXPR_INVALID);
                         break;
                     }
@@ -1864,13 +3125,104 @@ namespace
                     uint16_t const cond_e = st.stack.back();
                     st.stack.pop_back();
 
-                    bool const take_true =
+                    bool take_true =
                         !is_const(cond_e) || const_val(cond_e) != 0;
-                    bool const take_false =
+                    bool take_false =
                         !is_const(cond_e) || const_val(cond_e) == 0;
+
+                    // Normalize IsZero(c) -> flip polarity on c for correlated
+                    // branch pruning & complementary diamond matching!
+                    uint16_t norm_c = cond_e;
+                    bool inv_c = false;
+                    while (norm_c != STATIC_EXPR_INVALID &&
+                           sum.exprs[norm_c].op == StaticExprOp::IsZero) {
+                        norm_c = sum.exprs[norm_c].a;
+                        inv_c = !inv_c;
+                    }
+
+                    if (enable_router_templates &&
+                        mode != AnalyzeModeKind::DiscoverSelectors &&
+                        take_true && take_false && st.path_valid &&
+                        norm_c != STATIC_EXPR_INVALID) {
+                        for (uint8_t k = 0; k < st.num_path_lits; ++k) {
+                            if (st.path_lits[k].expr == norm_c) {
+                                bool const norm_nonzero =
+                                    !st.path_lits[k].is_zero;
+                                bool const eff_nonzero =
+                                    inv_c ? !norm_nonzero : norm_nonzero;
+                                if (eff_nonzero) {
+                                    take_false = false;
+                                }
+                                else {
+                                    take_true = false;
+                                }
+                                break;
+                            }
+                        }
+                    }
 
                     if (take_true && take_false && depends_on_calldata(cond_e)) {
                         saw_calldata_branch = true;
+                    }
+
+                    if (take_true && take_false && enable_router_templates &&
+                        mode != AnalyzeModeKind::DiscoverSelectors) {
+                        Stage1State st_false = st;
+                        Stage1State st_true = st;
+                        if (norm_c == STATIC_EXPR_INVALID && st.path_valid) {
+                            norm_c = make_opaque_sym(0u, 1u);
+                            inv_c = false;
+                        }
+                        if (st.path_valid && norm_c != STATIC_EXPR_INVALID) {
+                            auto const append_lit =
+                                [](Stage1State &s, PathLit const lit) noexcept {
+                                    if (s.num_path_lits == s.path_lits.size()) {
+                                        for (size_t k = 1;
+                                             k < s.path_lits.size();
+                                             ++k) {
+                                            s.path_lits[k - 1] = s.path_lits[k];
+                                        }
+                                        s.path_lits[s.path_lits.size() - 1] =
+                                            lit;
+                                    }
+                                    else {
+                                        s.path_lits[s.num_path_lits++] = lit;
+                                    }
+                                };
+                            append_lit(
+                                st_false,
+                                PathLit{.expr = norm_c, .is_zero = !inv_c});
+                            append_lit(
+                                st_true,
+                                PathLit{.expr = norm_c, .is_zero = inv_c});
+                        }
+                        else {
+                            st_false.path_valid = false;
+                            st_false.num_path_lits = 0u;
+                            st_true.path_valid = false;
+                            st_true.num_path_lits = 0u;
+                        }
+
+                        (void)enqueue(
+                            static_cast<uint32_t>(blk.fallthrough_dest),
+                            st_false);
+
+                        uint64_t pc = 0;
+                        if (!is_const_u64(dst_e, pc)) {
+                            sum.is_infinite = true;
+                            if (saw_calldata_branch ||
+                                depends_on_calldata(dst_e)) {
+                                sum.needs_concrete_eval = true;
+                            }
+                            break;
+                        }
+                        auto const jit = ir.jump_dests().find(
+                            static_cast<vm::compiler::byte_offset>(pc));
+                        if (jit != ir.jump_dests().end()) {
+                            (void)enqueue(
+                                static_cast<uint32_t>(jit->second), st_true);
+                        }
+                        break;
                     }
 
                     if (take_false) {
@@ -2078,7 +3430,7 @@ namespace
         bool hit_cache_miss{false};
         bool sload_cache_missed{false};
         bool sload_dirty_or_missed{false};
-        bool used_concrete_eval{false};
+        bool used_router_spec{false};
 
         [[nodiscard]] bool is_pure_precompile(Address const &a) const noexcept
         {
@@ -2141,9 +3493,16 @@ namespace
                             block_state.try_find_intercode_cached(
                                 r.acct->code_hash);
                         icode != nullptr) {
-                        r.contract = store.find_or_analyze(
-                            r.acct->code_hash,
-                            {icode->code(), *icode->code_size()});
+                        if (store.has_async_workers()) {
+                            store.enqueue_async_analyze(
+                                r.acct->code_hash,
+                                {icode->code(), *icode->code_size()});
+                        }
+                        else {
+                            r.contract = store.find_or_analyze(
+                                r.acct->code_hash,
+                                {icode->code(), *icode->code_size()});
+                        }
                     }
                 }
             }
@@ -2478,8 +3837,7 @@ namespace
                 break;
             }
             case StaticExprOp::AddMod:
-            case StaticExprOp::MulMod:
-            case StaticExprOp::Select: {
+            case StaticExprOp::MulMod: {
                 auto const va =
                     eval_summary_expr(sum, fctx, n.a, memo, memo_vis);
                 auto const vb =
@@ -2487,18 +3845,28 @@ namespace
                 auto const vc =
                     eval_summary_expr(sum, fctx, n.c, memo, memo_vis);
                 if (va && vb && vc) {
-                    if (n.op == StaticExprOp::AddMod) {
-                        res = *vc == 0 ? uint256_t{0} : addmod(*va, *vb, *vc);
-                    }
-                    else if (n.op == StaticExprOp::MulMod) {
-                        res = *vc == 0 ? uint256_t{0} : mulmod(*va, *vb, *vc);
-                    }
-                    else {
-                        res = (*va != 0) ? *vb : *vc;
-                    }
+                    res = (n.op == StaticExprOp::AddMod)
+                              ? (*vc == 0 ? uint256_t{0}
+                                          : addmod(*va, *vb, *vc))
+                              : (*vc == 0 ? uint256_t{0}
+                                          : mulmod(*va, *vb, *vc));
                 }
                 break;
             }
+            case StaticExprOp::Select: {
+                auto const va =
+                    eval_summary_expr(sum, fctx, n.a, memo, memo_vis);
+                if (va.has_value()) {
+                    res = (*va != 0)
+                              ? eval_summary_expr(
+                                    sum, fctx, n.b, memo, memo_vis)
+                              : eval_summary_expr(
+                                    sum, fctx, n.c, memo, memo_vis);
+                }
+                break;
+            }
+            case StaticExprOp::OpaqueSym:
+                break;
             default: {
                 auto const va =
                     eval_summary_expr(sum, fctx, n.a, memo, memo_vis);
@@ -2533,1391 +3901,6 @@ namespace
             memo[eid] = res;
             memo_vis[eid] = 2u;
             return res;
-        }
-
-        // Stage 2: Concrete-Calldata + DbCache Kildall Evaluator for selectors
-        // with calldata-dependent loops/branches (e.g. UniswapV2Router).
-        void execute_concrete_eval(
-            StaticContractSummary const &contract, uint32_t const sel_idx,
-            FrameCtx const &fctx)
-        {
-            auto *const rcache = contract.runtime_cache.get();
-            uint32_t const sel_slot =
-                (rcache != nullptr && sel_idx < rcache->num_summaries)
-                    ? sel_idx
-                    : (rcache != nullptr ? rcache->num_summaries : 0u);
-            if (rcache != nullptr &&
-                rcache->stage2_fail_streak[sel_slot].load(
-                    std::memory_order_relaxed) >= 2u) {
-                mark_inf();
-                return;
-            }
-
-            BasicBlocksIR const *ir_ptr = nullptr;
-            std::span<uint8_t const> code_view{};
-            bool code_cache_miss = false;
-            if (rcache != nullptr) {
-                std::lock_guard<std::mutex> const lk{rcache->ir_mtx};
-                if (!rcache->ir_attempted) {
-                    if (!contract.bytecode.empty()) {
-                        rcache->code_bytes = contract.bytecode;
-                        rcache->ir_attempted = true;
-                    }
-                    else if (contract.code_size > 0 &&
-                             contract.code_size <= 24'576u) {
-                        auto icode = block_state.try_find_intercode_cached(
-                            contract.code_hash);
-                        if (icode != nullptr) {
-                            if (*icode->code_size() > 0 &&
-                                *icode->code_size() <= 24'576u) {
-                                rcache->code_bytes.assign(
-                                    icode->code(),
-                                    icode->code() + *icode->code_size());
-                            }
-                            rcache->ir_attempted = true;
-                        }
-                        else {
-                            code_cache_miss = true;
-                        }
-                    }
-                    else {
-                        rcache->ir_attempted = true;
-                    }
-                    if (!rcache->code_bytes.empty()) {
-                        rcache->ir = std::make_unique<BasicBlocksIR>(
-                            BasicBlocksIR::unsafe_from<
-                                EvmTraits<MONAD_ETH_PRAGUE>>(
-                                rcache->code_bytes));
-                    }
-                }
-                if (rcache->ir != nullptr) {
-                    ir_ptr = rcache->ir.get();
-                    code_view = rcache->code_bytes;
-                }
-            }
-            if (ir_ptr == nullptr) {
-                mark_inf(/*cache_miss=*/code_cache_miss);
-                return;
-            }
-
-            used_concrete_eval = true;
-            BasicBlocksIR const &ir = *ir_ptr;
-            if (ir.blocks().empty()) {
-                return;
-            }
-
-            static constexpr size_t STAGE2_MEM_CHUNKS =
-                (STAGE2_MEM_BYTES + 31u) / 32u;
-
-            struct CByte
-            {
-                uint8_t val{0};
-                bool known{false};
-            };
-            using OptU256 = std::optional<uint256_t>;
-            struct CVal
-            {
-                OptU256 v{};
-                uint32_t gbits{0};
-                bool missed_sload{false};
-
-                constexpr CVal() noexcept = default;
-                constexpr CVal(std::nullopt_t) noexcept
-                    : v{std::nullopt}, gbits{0}, missed_sload{false}
-                {
-                }
-                constexpr CVal(uint256_t const &x, uint32_t const g = 0) noexcept
-                    : v{x}, gbits{g}, missed_sload{false}
-                {
-                }
-                constexpr CVal(
-                    OptU256 const &x, uint32_t const g = 0,
-                    bool const ms = false) noexcept
-                    : v{x}
-                    , gbits{x.has_value() ? g : 0u}
-                    , missed_sload{!x.has_value() && ms}
-                {
-                }
-                [[nodiscard]] constexpr explicit operator bool() const noexcept
-                {
-                    return v.has_value();
-                }
-                [[nodiscard]] constexpr bool has_value() const noexcept
-                {
-                    return v.has_value();
-                }
-                [[nodiscard]] constexpr uint256_t const &operator*() const noexcept
-                {
-                    return *v;
-                }
-            };
-
-            auto const unknown_cval = [](bool const ms) noexcept {
-                CVal r{};
-                r.missed_sload = ms;
-                return r;
-            };
-
-            bool failed_on_missed_sload = false;
-            std::vector<PrestateGuard> s2_guards{};
-            uint32_t required_s2_gbits = 0u;
-            auto const require_gbits = [&](uint32_t const g) noexcept {
-                required_s2_gbits |= g;
-            };
-            auto const register_s2_guard = [&](PrestateGuard const &g) -> uint32_t {
-                for (size_t idx = 0; idx < s2_guards.size(); ++idx) {
-                    if (s2_guards[idx].addr == g.addr &&
-                        s2_guards[idx].kind == g.kind &&
-                        s2_guards[idx].slot == g.slot) {
-                        return 1u << static_cast<uint32_t>(idx);
-                    }
-                }
-                if (s2_guards.size() < 32u) {
-                    uint32_t const bit = 1u << static_cast<uint32_t>(s2_guards.size());
-                    s2_guards.push_back(g);
-                    return bit;
-                }
-                emit_guard(g);
-                return 0u;
-            };
-
-            auto const is_pure_terminal_block = [&](uint32_t start_bid) noexcept {
-                uint32_t bid = start_bid;
-                for (uint32_t hop = 0; hop < 3u; ++hop) {
-                    if (bid >= ir.blocks().size()) {
-                        return false;
-                    }
-                    auto const &b = ir.blocks()[bid];
-                    for (Instruction const &bi : b.instrs) {
-                        switch (bi.opcode()) {
-                        case OpCode::Balance:
-                        case OpCode::SelfBalance:
-                        case OpCode::ExtCodeSize:
-                        case OpCode::ExtCodeHash:
-                        case OpCode::ExtCodeCopy:
-                        case OpCode::BlockHash:
-                        case OpCode::SLoad:
-                        case OpCode::SStore:
-                        case OpCode::Create:
-                        case OpCode::Create2:
-                        case OpCode::Call:
-                        case OpCode::CallCode:
-                        case OpCode::DelegateCall:
-                        case OpCode::StaticCall:
-                            return false;
-                        default:
-                            break;
-                        }
-                    }
-                    if (b.terminator == Terminator::Revert ||
-                        b.terminator == Terminator::InvalidInstruction ||
-                        b.terminator == Terminator::Stop ||
-                        b.terminator == Terminator::Return) {
-                        return true;
-                    }
-                    if (b.terminator == Terminator::FallThrough) {
-                        bid = static_cast<uint32_t>(b.fallthrough_dest);
-                        continue;
-                    }
-                    if (b.terminator == Terminator::Jump &&
-                        !b.instrs.empty() &&
-                        b.instrs.back().opcode() == OpCode::Push) {
-                        uint256_t const jd = b.instrs.back().immediate_value();
-                        if (jd <= code_view.size()) {
-                            auto const jit = ir.jump_dests().find(
-                                static_cast<vm::compiler::byte_offset>(
-                                    static_cast<uint64_t>(jd)));
-                            if (jit != ir.jump_dests().end()) {
-                                bid = static_cast<uint32_t>(jit->second);
-                                continue;
-                            }
-                        }
-                    }
-                    return false;
-                }
-                return false;
-            };
-
-            struct CState
-            {
-                std::vector<CVal> stack{};
-                std::array<CByte, STAGE2_MEM_BYTES> mem{};
-                std::array<uint32_t, STAGE2_MEM_CHUNKS> chunk_gbits{};
-                std::array<uint8_t, STAGE2_MEM_CHUNKS> chunk_missed{};
-                uint64_t written_mask{0};
-            };
-
-            std::vector<DirtySlotKey> s2_dirty_items{};
-            auto const record_s2_mutations = [&](CState &st,
-                                                 size_t const prev_ws,
-                                                 size_t const prev_ma) {
-                auto const add_item = [&](DirtySlotKey const &dk) {
-                    for (size_t idx = 0; idx < s2_dirty_items.size(); ++idx) {
-                        if (s2_dirty_items[idx] == dk) {
-                            st.written_mask |=
-                                (1ULL << static_cast<uint32_t>(idx));
-                            return;
-                        }
-                    }
-                    size_t const idx = s2_dirty_items.size();
-                    if (idx >= 64u) {
-                        mark_inf();
-                        return;
-                    }
-                    s2_dirty_items.push_back(dk);
-                    st.written_mask |= (1ULL << static_cast<uint32_t>(idx));
-                };
-                for (size_t k = prev_ws;
-                     k < pending_dirty.written_slots.size() && !fp.infinite;
-                     ++k) {
-                    add_item(pending_dirty.written_slots[k]);
-                }
-                for (size_t k = prev_ma;
-                     k < pending_dirty.meta_dirty_accts.size() && !fp.infinite;
-                     ++k) {
-                    add_item(DirtySlotKey{
-                        .addr = pending_dirty.meta_dirty_accts[k],
-                        .slot = bytes32_t{0xff}});
-                }
-            };
-
-            struct CKey
-            {
-                uint32_t block_id;
-                uint64_t ret_sig;
-                bool operator==(CKey const &) const noexcept = default;
-            };
-            struct CKeyHash
-            {
-                size_t operator()(CKey const &k) const noexcept
-                {
-                    return fp_mix64(
-                        k.ret_sig ^ (static_cast<uint64_t>(k.block_id) << 32));
-                }
-            };
-
-            struct Stage2Scratch
-            {
-                ankerl::unordered_dense::map<CKey, CState, CKeyHash> states{};
-                std::vector<CKey> worklist{};
-                ankerl::unordered_dense::set<CKey, CKeyHash> in_queue{};
-            };
-            thread_local std::array<Stage2Scratch, MAX_SUBCALL_DEPTH + 2u>
-                tl_s2_scratch{};
-            Stage2Scratch &s2 =
-                tl_s2_scratch[std::min<size_t>(fctx.depth, MAX_SUBCALL_DEPTH + 1u)];
-            auto &states = s2.states;
-            auto &worklist = s2.worklist;
-            auto &in_queue = s2.in_queue;
-            states.clear();
-            worklist.clear();
-            in_queue.clear();
-
-            auto const ret_sig_of = [&](CState const &st) noexcept -> uint64_t {
-                uint64_t h = 0x9e3779b97f4a7c15ULL ^ st.stack.size();
-                uint32_t found = 0;
-                for (size_t idx = st.stack.size(); idx > 0 && found < 2; --idx) {
-                    auto const &el = st.stack[idx - 1];
-                    if (el.has_value() && *el <= code_view.size() &&
-                        ir.jump_dests().contains(
-                            static_cast<vm::compiler::byte_offset>(
-                                static_cast<uint64_t>(*el)))) {
-                        h = fp_mix64(
-                            h ^ ((idx << 32) | static_cast<uint64_t>(*el)));
-                        ++found;
-                    }
-                }
-                return h;
-            };
-
-            CState init{};
-            for (size_t i = 0; i < STAGE2_MEM_BYTES; ++i) {
-                init.mem[i] = CByte{.val = 0, .known = true};
-            }
-
-            auto const enqueue = [&](uint32_t const bid, CState const &st) {
-                if (bid >= ir.blocks().size()) {
-                    mark_inf();
-                    return;
-                }
-                CKey const key{bid, ret_sig_of(st)};
-                auto const it = states.find(key);
-                if (it == states.end()) {
-                    if (states.size() >= MAX_STAGE2_STATES) {
-                        mark_inf();
-                        return;
-                    }
-                    states.emplace(key, st);
-                    worklist.push_back(key);
-                    in_queue.insert(key);
-                    return;
-                }
-                auto &dst = it->second;
-                if (dst.stack.size() != st.stack.size()) {
-                    mark_inf();
-                    return;
-                }
-                bool changed = false;
-                for (size_t i = 0; i < dst.stack.size(); ++i) {
-                    if (dst.stack[i].has_value() &&
-                        (!st.stack[i].has_value() ||
-                         *dst.stack[i] != *st.stack[i])) {
-                        dst.stack[i] =
-                            unknown_cval(dst.stack[i].missed_sload || st.stack[i].missed_sload);
-                        changed = true;
-                    }
-                    else if (
-                        dst.stack[i].has_value() &&
-                        (st.stack[i].gbits & ~dst.stack[i].gbits) != 0u) {
-                        dst.stack[i].gbits |= st.stack[i].gbits;
-                        changed = true;
-                    }
-                    else if (
-                        !dst.stack[i].has_value() && !dst.stack[i].missed_sload &&
-                        st.stack[i].missed_sload) {
-                        dst.stack[i].missed_sload = true;
-                        changed = true;
-                    }
-                }
-                for (size_t i = 0; i < STAGE2_MEM_BYTES; ++i) {
-                    if (dst.mem[i].known &&
-                        (!st.mem[i].known || dst.mem[i].val != st.mem[i].val)) {
-                        dst.mem[i] = CByte{.val = 0, .known = false};
-                        changed = true;
-                    }
-                }
-                for (size_t c = 0; c < STAGE2_MEM_CHUNKS; ++c) {
-                    if ((st.chunk_gbits[c] & ~dst.chunk_gbits[c]) != 0u) {
-                        dst.chunk_gbits[c] |= st.chunk_gbits[c];
-                        changed = true;
-                    }
-                    if (!dst.chunk_missed[c] && st.chunk_missed[c]) {
-                        dst.chunk_missed[c] = 1u;
-                        changed = true;
-                    }
-                }
-                if ((st.written_mask & ~dst.written_mask) != 0ULL) {
-                    dst.written_mask |= st.written_mask;
-                    changed = true;
-                }
-                if (changed && !in_queue.contains(key)) {
-                    worklist.push_back(key);
-                    in_queue.insert(key);
-                }
-            };
-
-            enqueue(0u, init);
-
-            auto const range_gbits = [&](CState const &st,
-                                         size_t const off,
-                                         size_t const len) noexcept -> uint32_t {
-                if (len == 0 || off >= STAGE2_MEM_BYTES) {
-                    return 0u;
-                }
-                size_t const end = std::min(off + len, STAGE2_MEM_BYTES);
-                uint32_t gb = 0u;
-                for (size_t c = off >> 5; c <= ((end - 1u) >> 5); ++c) {
-                    gb |= st.chunk_gbits[c];
-                }
-                return gb;
-            };
-
-            auto const range_missed = [&](CState const &st,
-                                          size_t const off,
-                                          size_t const len) noexcept -> bool {
-                if (len == 0 || off >= STAGE2_MEM_BYTES) {
-                    return false;
-                }
-                size_t const end = std::min(off + len, STAGE2_MEM_BYTES);
-                for (size_t c = off >> 5; c <= ((end - 1u) >> 5); ++c) {
-                    if (st.chunk_missed[c] != 0u) {
-                        return true;
-                    }
-                }
-                return false;
-            };
-
-            auto const taint_range = [&](CState &st,
-                                         size_t const off,
-                                         size_t const len,
-                                         uint32_t const gb,
-                                         bool const ms) noexcept {
-                if (len == 0 || off >= STAGE2_MEM_BYTES) {
-                    return;
-                }
-                size_t const end = std::min(off + len, STAGE2_MEM_BYTES);
-                for (size_t c = off >> 5; c <= ((end - 1u) >> 5); ++c) {
-                    st.chunk_gbits[c] |= gb;
-                    if (ms) {
-                        st.chunk_missed[c] = 1u;
-                    }
-                }
-            };
-
-            auto const load_cword = [&](CState const &st,
-                                        uint64_t const off) -> CVal {
-                if (off + 32 > STAGE2_MEM_BYTES) {
-                    return CVal{};
-                }
-                auto const o = static_cast<size_t>(off);
-                uint8_t buf[32]{};
-                for (size_t i = 0; i < 32; ++i) {
-                    if (!st.mem[o + i].known) {
-                        return unknown_cval(range_missed(st, o, 32));
-                    }
-                    buf[i] = st.mem[o + i].val;
-                }
-                return CVal{load_be<uint256_t>(buf), range_gbits(st, o, 32)};
-            };
-
-            auto const wipe_cmem = [&](CState &st, size_t const from = 0) {
-                for (size_t i = from; i < STAGE2_MEM_BYTES; ++i) {
-                    st.mem[i] = CByte{.val = 0, .known = false};
-                }
-            };
-
-            size_t steps = 0;
-            while (!worklist.empty() && !fp.infinite) {
-                if (++steps > MAX_STAGE2_STEPS) {
-                    mark_inf();
-                    break;
-                }
-                CKey const ck = worklist.back();
-                worklist.pop_back();
-                in_queue.erase(ck);
-
-                CState st = states.at(ck);
-                auto const &blk = ir.blocks()[ck.block_id];
-                bool aborted = false;
-
-                auto const pop1 = [&]() -> CVal {
-                    if (st.stack.empty()) {
-                        aborted = true;
-                        return CVal{};
-                    }
-                    CVal v = st.stack.back();
-                    st.stack.pop_back();
-                    return v;
-                };
-
-                auto const bin_op = [&](StaticExprOp const op) {
-                    auto const a = pop1(), b = pop1();
-                    if (op == StaticExprOp::And && a && *a == 0) {
-                        st.stack.push_back(CVal{uint256_t{0}, a.gbits});
-                        return;
-                    }
-                    if (op == StaticExprOp::And && b && *b == 0) {
-                        st.stack.push_back(CVal{uint256_t{0}, b.gbits});
-                        return;
-                    }
-                    if ((op == StaticExprOp::Shl || op == StaticExprOp::Shr) &&
-                        a && *a >= 256) {
-                        st.stack.push_back(CVal{uint256_t{0}, a.gbits});
-                        return;
-                    }
-                    if (a && b) {
-                        st.stack.push_back(
-                            CVal{eval_binary_u256(op, *a, *b), a.gbits | b.gbits});
-                    }
-                    else {
-                        st.stack.push_back(
-                            unknown_cval(a.missed_sload || b.missed_sload));
-                    }
-                };
-
-                for (Instruction const &ins : blk.instrs) {
-                    if (aborted || fp.infinite) {
-                        break;
-                    }
-                    if (st.stack.size() < ins.stack_args()) {
-                        aborted = true;
-                        break;
-                    }
-                    switch (ins.opcode()) {
-                    case OpCode::Push:
-                        st.stack.push_back(ins.immediate_value());
-                        break;
-                    case OpCode::Pop:
-                        (void)pop1();
-                        break;
-                    case OpCode::Dup:
-                    case OpCode::DupN:
-                        st.stack.push_back(
-                            st.stack[st.stack.size() - ins.index()]);
-                        break;
-                    case OpCode::Swap:
-                    case OpCode::SwapN:
-                        std::swap(
-                            st.stack.back(),
-                            st.stack[st.stack.size() - 1u - ins.index()]);
-                        break;
-                    case OpCode::Exchange: {
-                        auto const [n, m] = ins.exchange_indices();
-                        std::swap(
-                            st.stack[st.stack.size() - 1u - n],
-                            st.stack[st.stack.size() - 1u - m]);
-                        break;
-                    }
-                    case OpCode::Add:
-                        bin_op(StaticExprOp::Add);
-                        break;
-                    case OpCode::Mul:
-                        bin_op(StaticExprOp::Mul);
-                        break;
-                    case OpCode::Sub:
-                        bin_op(StaticExprOp::Sub);
-                        break;
-                    case OpCode::Div:
-                        bin_op(StaticExprOp::Div);
-                        break;
-                    case OpCode::SDiv:
-                        bin_op(StaticExprOp::SDiv);
-                        break;
-                    case OpCode::Mod:
-                        bin_op(StaticExprOp::Mod);
-                        break;
-                    case OpCode::SMod:
-                        bin_op(StaticExprOp::SMod);
-                        break;
-                    case OpCode::Exp:
-                        bin_op(StaticExprOp::Exp);
-                        break;
-                    case OpCode::SignExtend:
-                        bin_op(StaticExprOp::SignExtend);
-                        break;
-                    case OpCode::Lt:
-                        bin_op(StaticExprOp::Lt);
-                        break;
-                    case OpCode::Gt:
-                        bin_op(StaticExprOp::Gt);
-                        break;
-                    case OpCode::SLt:
-                        bin_op(StaticExprOp::SLt);
-                        break;
-                    case OpCode::SGt:
-                        bin_op(StaticExprOp::SGt);
-                        break;
-                    case OpCode::Eq:
-                        bin_op(StaticExprOp::Eq);
-                        break;
-                    case OpCode::And:
-                        bin_op(StaticExprOp::And);
-                        break;
-                    case OpCode::Or:
-                        bin_op(StaticExprOp::Or);
-                        break;
-                    case OpCode::XOr:
-                        bin_op(StaticExprOp::XOr);
-                        break;
-                    case OpCode::Byte:
-                        bin_op(StaticExprOp::Byte);
-                        break;
-                    case OpCode::Shl:
-                        bin_op(StaticExprOp::Shl);
-                        break;
-                    case OpCode::Shr:
-                        bin_op(StaticExprOp::Shr);
-                        break;
-                    case OpCode::Sar:
-                        bin_op(StaticExprOp::Sar);
-                        break;
-                    case OpCode::IsZero: {
-                        auto const a = pop1();
-                        st.stack.push_back(
-                            a ? CVal{eval_unary_u256(StaticExprOp::IsZero, *a), a.gbits}
-                              : unknown_cval(a.missed_sload));
-                        break;
-                    }
-                    case OpCode::Not: {
-                        auto const a = pop1();
-                        st.stack.push_back(
-                            a ? CVal{eval_unary_u256(StaticExprOp::Not, *a), a.gbits}
-                              : unknown_cval(a.missed_sload));
-                        break;
-                    }
-                    case OpCode::Clz: {
-                        auto const a = pop1();
-                        st.stack.push_back(
-                            a ? CVal{eval_unary_u256(StaticExprOp::Clz, *a), a.gbits}
-                              : unknown_cval(a.missed_sload));
-                        break;
-                    }
-                    case OpCode::AddMod:
-                    case OpCode::MulMod: {
-                        auto const a = pop1(), b = pop1(), c = pop1();
-                        if (a && b && c) {
-                            st.stack.push_back(CVal{
-                                *c == 0
-                                    ? uint256_t{0}
-                                    : (ins.opcode() == OpCode::AddMod
-                                           ? addmod(*a, *b, *c)
-                                           : mulmod(*a, *b, *c)),
-                                a.gbits | b.gbits | c.gbits});
-                        }
-                        else {
-                            st.stack.push_back(unknown_cval(
-                                a.missed_sload || b.missed_sload ||
-                                c.missed_sload));
-                        }
-                        break;
-                    }
-                    case OpCode::Sha3: {
-                        auto const off = pop1(), len = pop1();
-                        if (off && len && *len <= MAX_KECCAK_LEN &&
-                            *off <= STAGE2_MEM_BYTES &&
-                            static_cast<uint64_t>(*off) +
-                                    static_cast<uint64_t>(*len) <=
-                                STAGE2_MEM_BYTES) {
-                            auto const o = static_cast<size_t>(*off);
-                            auto const l = static_cast<size_t>(*len);
-                            std::array<uint8_t, MAX_KECCAK_LEN> buf{};
-                            bool ok = true;
-                            for (size_t i = 0; i < l; ++i) {
-                                if (!st.mem[o + i].known) {
-                                    ok = false;
-                                    break;
-                                }
-                                buf[i] = st.mem[o + i].val;
-                            }
-                            if (ok) {
-                                auto const h = keccak256({buf.data(), l});
-                                st.stack.push_back(CVal{
-                                    load_be<uint256_t>(h.bytes),
-                                    off.gbits | len.gbits | range_gbits(st, o, l)});
-                            }
-                            else {
-                                st.stack.push_back(
-                                    unknown_cval(range_missed(st, o, l)));
-                            }
-                        }
-                        else {
-                            st.stack.push_back(
-                                unknown_cval(off.missed_sload || len.missed_sload));
-                        }
-                        break;
-                    }
-                    case OpCode::Address:
-                        st.stack.push_back(address_to_u256(fctx.self_addr));
-                        break;
-                    case OpCode::Origin:
-                        st.stack.push_back(address_to_u256(fctx.origin));
-                        break;
-                    case OpCode::Caller:
-                        st.stack.push_back(address_to_u256(fctx.caller));
-                        break;
-                    case OpCode::CallValue:
-                        st.stack.push_back(fctx.call_value);
-                        break;
-                    case OpCode::CallDataLoad: {
-                        auto const off = pop1();
-                        if (off && *off <= std::numeric_limits<uint64_t>::max()) {
-                            st.stack.push_back(CVal{
-                                fctx.calldata.load_word(
-                                    static_cast<uint64_t>(*off)),
-                                off.gbits});
-                        }
-                        else {
-                            st.stack.push_back(CVal{});
-                        }
-                        break;
-                    }
-                    case OpCode::CallDataSize:
-                        st.stack.push_back(
-                            fctx.calldata.has_known_size
-                                ? OptU256{fctx.calldata.size}
-                                : std::nullopt);
-                        break;
-                    case OpCode::CodeSize:
-                        st.stack.push_back(uint256_t{code_view.size()});
-                        break;
-                    case OpCode::Coinbase:
-                        st.stack.push_back(address_to_u256(header.beneficiary));
-                        break;
-                    case OpCode::Timestamp:
-                        st.stack.push_back(uint256_t{header.timestamp});
-                        break;
-                    case OpCode::Number:
-                        st.stack.push_back(uint256_t{header.number});
-                        break;
-                    case OpCode::Difficulty:
-                        st.stack.push_back(
-                            header.difficulty
-                                ? header.difficulty
-                                : load_be<uint256_t>(header.prev_randao));
-                        break;
-                    case OpCode::GasLimit:
-                        st.stack.push_back(uint256_t{header.gas_limit});
-                        break;
-                    case OpCode::ChainId:
-                        st.stack.push_back(env.chain_id);
-                        break;
-                    case OpCode::BaseFee:
-                        st.stack.push_back(header.base_fee_per_gas.value_or(0));
-                        break;
-                    case OpCode::Pc:
-                        st.stack.push_back(uint256_t{ins.pc()});
-                        break;
-                    case OpCode::GasPrice:
-                    case OpCode::ReturnDataSize:
-                    case OpCode::MSize:
-                    case OpCode::Gas:
-                    case OpCode::BlobBaseFee:
-                    case OpCode::SlotNum:
-                        st.stack.push_back(std::nullopt);
-                        break;
-                    case OpCode::BlobHash:
-                    case OpCode::TLoad:
-                        (void)pop1();
-                        st.stack.push_back(std::nullopt);
-                        break;
-                    case OpCode::TStore:
-                        (void)pop1();
-                        (void)pop1();
-                        break;
-                    case OpCode::Log:
-                        for (uint8_t k = 0; k < ins.stack_args(); ++k) {
-                            (void)pop1();
-                        }
-                        break;
-                    case OpCode::Balance: {
-                        auto const a = pop1();
-                        if (!a) {
-                            failed_on_missed_sload |= a.missed_sload;
-                            mark_inf();
-                        }
-                        else {
-                            require_gbits(a.gbits);
-                            emit_exact_balance_read(u256_to_address(*a));
-                        }
-                        st.stack.push_back(CVal{});
-                        break;
-                    }
-                    case OpCode::SelfBalance:
-                        emit_exact_balance_read(fctx.self_addr);
-                        st.stack.push_back(CVal{});
-                        break;
-                    case OpCode::ExtCodeSize:
-                    case OpCode::ExtCodeHash: {
-                        auto const a = pop1();
-                        if (!a) {
-                            failed_on_missed_sload |= a.missed_sload;
-                            mark_inf();
-                            st.stack.push_back(CVal{});
-                        }
-                        else {
-                            require_gbits(a.gbits);
-                            Address const target = u256_to_address(*a);
-                            auto const ra = resolve_account(target);
-                            emit_meta_read(target, ra);
-                            if (ra.status == AcctStatus::KnownAliveImmutableMeta) {
-                                if (ins.opcode() == OpCode::ExtCodeHash) {
-                                    st.stack.push_back(CVal{
-                                        load_be<uint256_t>(ra.acct->code_hash),
-                                        a.gbits});
-                                }
-                                else if (ra.contract != nullptr) {
-                                    st.stack.push_back(CVal{
-                                        uint256_t{ra.contract->code_size},
-                                        a.gbits});
-                                }
-                                else if (ra.acct->code_hash == NULL_HASH) {
-                                    st.stack.push_back(
-                                        CVal{uint256_t{0}, a.gbits});
-                                }
-                                else {
-                                    st.stack.push_back(CVal{});
-                                }
-                            }
-                            else if (ra.status == AcctStatus::KnownDead) {
-                                st.stack.push_back(CVal{uint256_t{0}, a.gbits});
-                            }
-                            else {
-                                st.stack.push_back(CVal{});
-                            }
-                        }
-                        break;
-                    }
-                    case OpCode::ExtCodeCopy: {
-                        auto const a = pop1(), dst = pop1();
-                        (void)pop1();
-                        auto const len = pop1();
-                        if (!a) {
-                            failed_on_missed_sload |= a.missed_sload;
-                            mark_inf();
-                        }
-                        else {
-                            require_gbits(a.gbits);
-                            Address const target = u256_to_address(*a);
-                            emit_meta_read(target, resolve_account(target));
-                        }
-                        if (len && *len == 0) {
-                            require_gbits(len.gbits);
-                        }
-                        else if (dst && len && *dst <= 1'048'576u) {
-                            require_gbits(dst.gbits | len.gbits);
-                            auto const d = static_cast<size_t>(*dst);
-                            auto const l = static_cast<size_t>(
-                                std::min<uint256_t>(*len, STAGE2_MEM_BYTES));
-                            for (size_t i = 0;
-                                 i < l && d + i < STAGE2_MEM_BYTES;
-                                 ++i) {
-                                st.mem[d + i] = CByte{.val = 0, .known = false};
-                            }
-                        }
-                        else {
-                            wipe_cmem(st);
-                        }
-                        break;
-                    }
-                    case OpCode::BlockHash: {
-                        auto const bn = pop1();
-                        if (bn) {
-                            require_gbits(bn.gbits);
-                        }
-                        else {
-                            failed_on_missed_sload |= bn.missed_sload;
-                        }
-                        handle_blockhash_effect(bn.v);
-                        st.stack.push_back(CVal{});
-                        break;
-                    }
-                    case OpCode::MLoad: {
-                        auto const off = pop1();
-                        if (off && *off <= STAGE2_MEM_BYTES) {
-                            CVal w =
-                                load_cword(st, static_cast<uint64_t>(*off));
-                            if (w) {
-                                w.gbits |= off.gbits;
-                            }
-                            st.stack.push_back(w);
-                        }
-                        else {
-                            st.stack.push_back(unknown_cval(off.missed_sload));
-                        }
-                        break;
-                    }
-                    case OpCode::MStore: {
-                        auto const off = pop1(), val = pop1();
-                        if (off && *off <= 1'048'576u) {
-                            require_gbits(off.gbits);
-                            auto const o = static_cast<size_t>(*off);
-                            if (val.has_value()) {
-                                auto const wb = store_be_as<bytes32_t>(*val);
-                                taint_range(st, o, 32, off.gbits | val.gbits, false);
-                                for (size_t i = 0;
-                                     i < 32 && o + i < STAGE2_MEM_BYTES;
-                                     ++i) {
-                                    st.mem[o + i] = CByte{
-                                        .val = wb.bytes[i], .known = true};
-                                }
-                            }
-                            else {
-                                taint_range(st, o, 32, 0u, val.missed_sload);
-                                for (size_t i = 0;
-                                     i < 32 && o + i < STAGE2_MEM_BYTES;
-                                     ++i) {
-                                    st.mem[o + i] =
-                                        CByte{.val = 0, .known = false};
-                                }
-                            }
-                        }
-                        else {
-                            wipe_cmem(st);
-                        }
-                        break;
-                    }
-                    case OpCode::MStore8: {
-                        auto const off = pop1(), val = pop1();
-                        if (off && *off <= 1'048'576u) {
-                            require_gbits(off.gbits);
-                            auto const o = static_cast<size_t>(*off);
-                            if (o < STAGE2_MEM_BYTES) {
-                                taint_range(
-                                    st,
-                                    o,
-                                    1,
-                                    val ? (off.gbits | val.gbits) : 0u,
-                                    !val && val.missed_sload);
-                                st.mem[o] =
-                                    val ? CByte{.val = static_cast<uint8_t>(
-                                                    *val & 0xffu),
-                                                .known = true}
-                                        : CByte{.val = 0, .known = false};
-                            }
-                        }
-                        else {
-                            wipe_cmem(st);
-                        }
-                        break;
-                    }
-                    case OpCode::MCopy: {
-                        auto const dst = pop1(), src = pop1(), len = pop1();
-                        if (len && *len == 0) {
-                            require_gbits(len.gbits);
-                        }
-                        else if (
-                            dst && src && len && *dst <= 1'048'576u &&
-                            *src <= 1'048'576u && *len <= STAGE2_MEM_BYTES) {
-                            uint32_t const cgb =
-                                dst.gbits | src.gbits | len.gbits;
-                            require_gbits(cgb);
-                            auto const d = static_cast<size_t>(*dst);
-                            auto const s = static_cast<size_t>(*src);
-                            auto const l = static_cast<size_t>(*len);
-                            taint_range(
-                                st,
-                                d,
-                                l,
-                                cgb | range_gbits(st, s, l),
-                                range_missed(st, s, l));
-                            std::vector<CByte> tmp(l);
-                            for (size_t i = 0; i < l; ++i) {
-                                tmp[i] = (s + i < STAGE2_MEM_BYTES &&
-                                          st.mem[s + i].known)
-                                             ? st.mem[s + i]
-                                             : CByte{.val = 0, .known = false};
-                            }
-                            for (size_t i = 0;
-                                 i < l && d + i < STAGE2_MEM_BYTES;
-                                 ++i) {
-                                st.mem[d + i] = tmp[i];
-                            }
-                        }
-                        else {
-                            wipe_cmem(st);
-                        }
-                        break;
-                    }
-                    case OpCode::CallDataCopy: {
-                        auto const dst = pop1(), src = pop1(), len = pop1();
-                        if (len && *len == 0) {
-                            require_gbits(len.gbits);
-                        }
-                        else if (
-                            dst && src && len && *dst <= 1'048'576u &&
-                            *src <= 1'048'576u && *len <= STAGE2_MEM_BYTES) {
-                            uint32_t const cgb =
-                                dst.gbits | src.gbits | len.gbits;
-                            require_gbits(cgb);
-                            auto const d = static_cast<size_t>(*dst);
-                            auto const s = static_cast<size_t>(*src);
-                            auto const l = static_cast<size_t>(*len);
-                            taint_range(st, d, l, cgb, false);
-                            for (size_t i = 0;
-                                 i < l && d + i < STAGE2_MEM_BYTES;
-                                 ++i) {
-                                if (fctx.calldata.exact_bytes) {
-                                    uint8_t const bv =
-                                        (s + i < fctx.calldata.raw.size())
-                                            ? fctx.calldata.raw[s + i]
-                                            : uint8_t{0};
-                                    st.mem[d + i] =
-                                        CByte{.val = bv, .known = true};
-                                }
-                                else {
-                                    uint64_t const pos = s + i;
-                                    auto const w =
-                                        fctx.calldata.load_word(pos & ~31ULL);
-                                    if (w.has_value()) {
-                                        auto const wb =
-                                            store_be_as<bytes32_t>(*w);
-                                        st.mem[d + i] = CByte{
-                                            .val = wb.bytes[pos & 31ULL],
-                                            .known = true};
-                                    }
-                                    else {
-                                        st.mem[d + i] =
-                                            CByte{.val = 0, .known = false};
-                                    }
-                                }
-                            }
-                        }
-                        else {
-                            wipe_cmem(st);
-                        }
-                        break;
-                    }
-                    case OpCode::CodeCopy: {
-                        auto const dst = pop1(), src = pop1(), len = pop1();
-                        if (len && *len == 0) {
-                            require_gbits(len.gbits);
-                        }
-                        else if (
-                            dst && src && len && *dst <= 1'048'576u &&
-                            *src <= 1'048'576u && *len <= STAGE2_MEM_BYTES) {
-                            uint32_t const cgb =
-                                dst.gbits | src.gbits | len.gbits;
-                            require_gbits(cgb);
-                            auto const d = static_cast<size_t>(*dst);
-                            auto const s = static_cast<size_t>(*src);
-                            auto const l = static_cast<size_t>(*len);
-                            taint_range(st, d, l, cgb, false);
-                            for (size_t i = 0;
-                                 i < l && d + i < STAGE2_MEM_BYTES;
-                                 ++i) {
-                                uint8_t const bv =
-                                    (s + i < code_view.size())
-                                        ? code_view[s + i]
-                                        : uint8_t{0};
-                                st.mem[d + i] = CByte{.val = bv, .known = true};
-                            }
-                        }
-                        else {
-                            wipe_cmem(st);
-                        }
-                        break;
-                    }
-                    case OpCode::ReturnDataCopy: {
-                        auto const dst = pop1();
-                        (void)pop1();
-                        auto const len = pop1();
-                        if (len && *len == 0) {
-                            require_gbits(len.gbits);
-                        }
-                        else if (dst && len && *dst <= 1'048'576u) {
-                            require_gbits(dst.gbits | len.gbits);
-                            auto const d = static_cast<size_t>(*dst);
-                            auto const l = static_cast<size_t>(
-                                std::min<uint256_t>(*len, STAGE2_MEM_BYTES));
-                            for (size_t i = 0;
-                                 i < l && d + i < STAGE2_MEM_BYTES;
-                                 ++i) {
-                                st.mem[d + i] = CByte{.val = 0, .known = false};
-                            }
-                        }
-                        else {
-                            wipe_cmem(st);
-                        }
-                        break;
-                    }
-                    case OpCode::SLoad: {
-                        auto const sk_u = pop1();
-                        if (!sk_u) {
-                            failed_on_missed_sload |= sk_u.missed_sload;
-                            mark_inf();
-                            st.stack.push_back(CVal{});
-                        }
-                        else {
-                            require_gbits(sk_u.gbits);
-                            bytes32_t const sk = store_be_as<bytes32_t>(*sk_u);
-                            emit_slot_access(
-                                fctx.self_addr, sk, /*is_write=*/false);
-                            std::optional<PrestateGuard> def_g{};
-                            auto const sv = try_read_clean_sload(
-                                fctx.self_addr, sk, &def_g);
-                            uint32_t gb = sk_u.gbits;
-                            if (sv.has_value() && def_g.has_value()) {
-                                gb |= register_s2_guard(*def_g);
-                            }
-                            st.stack.push_back(
-                                CVal{sv, gb, /*ms=*/!sv.has_value()});
-                        }
-                        break;
-                    }
-                    case OpCode::SStore: {
-                        auto const sk_u = pop1();
-                        (void)pop1();
-                        if (fctx.is_static) {
-                            aborted = true;
-                            break;
-                        }
-                        if (!sk_u) {
-                            failed_on_missed_sload |= sk_u.missed_sload;
-                            mark_inf();
-                        }
-                        else {
-                            require_gbits(sk_u.gbits);
-                            size_t const prev_ws =
-                                pending_dirty.written_slots.size();
-                            size_t const prev_ma =
-                                pending_dirty.meta_dirty_accts.size();
-                            emit_slot_access(
-                                fctx.self_addr,
-                                store_be_as<bytes32_t>(*sk_u),
-                                /*is_write=*/true);
-                            record_s2_mutations(st, prev_ws, prev_ma);
-                        }
-                        break;
-                    }
-                    case OpCode::Create:
-                    case OpCode::Create2:
-                    case OpCode::CallCode:
-                        for (uint8_t k = 0; k < ins.stack_args(); ++k) {
-                            (void)pop1();
-                        }
-                        st.stack.push_back(CVal{});
-                        mark_inf();
-                        break;
-                    case OpCode::Call:
-                    case OpCode::StaticCall:
-                    case OpCode::DelegateCall: {
-                        (void)pop1(); // gas
-                        auto const addr_u = pop1();
-                        CVal const val_u =
-                            (ins.opcode() == OpCode::Call) ? pop1()
-                                                           : CVal{uint256_t{0}};
-                        auto const in_off = pop1(), in_len = pop1();
-                        auto const ret_off = pop1(), ret_len = pop1();
-
-                        if (!addr_u) {
-                            failed_on_missed_sload |= addr_u.missed_sload;
-                            mark_inf();
-                        }
-                        else {
-                            require_gbits(addr_u.gbits | val_u.gbits);
-                            StaticSubCallKind const kind =
-                                (ins.opcode() == OpCode::Call)
-                                    ? StaticSubCallKind::Call
-                                    : (ins.opcode() == OpCode::StaticCall
-                                           ? StaticSubCallKind::StaticCall
-                                           : StaticSubCallKind::DelegateCall);
-                            SymCallDataView sub_cd{};
-                            std::vector<uint8_t> exact_sub_buf{};
-                            if (in_off && in_len && *in_off <= STAGE2_MEM_BYTES &&
-                                *in_len <= STAGE2_MEM_BYTES &&
-                                static_cast<uint64_t>(*in_off) +
-                                        static_cast<uint64_t>(*in_len) <=
-                                    STAGE2_MEM_BYTES) {
-                                require_gbits(in_off.gbits | in_len.gbits);
-                                auto const io = static_cast<size_t>(*in_off);
-                                auto const il = static_cast<size_t>(*in_len);
-                                bool all_known = true;
-                                for (size_t i = 0; i < il; ++i) {
-                                    if (!st.mem[io + i].known) {
-                                        all_known = false;
-                                        break;
-                                    }
-                                }
-                                if (all_known) {
-                                    require_gbits(range_gbits(st, io, il));
-                                    exact_sub_buf.resize(il);
-                                    for (size_t i = 0; i < il; ++i) {
-                                        exact_sub_buf[i] = st.mem[io + i].val;
-                                    }
-                                    sub_cd = SymCallDataView::from_raw(
-                                        exact_sub_buf);
-                                }
-                                else {
-                                    sub_cd.exact_bytes = false;
-                                    sub_cd.has_known_size = true;
-                                    sub_cd.size = static_cast<uint32_t>(il);
-                                    if (il >= 4 && st.mem[io].known &&
-                                        st.mem[io + 1].known &&
-                                        st.mem[io + 2].known &&
-                                        st.mem[io + 3].known) {
-                                        require_gbits(range_gbits(st, io, 4));
-                                        sub_cd.has_known_selector = true;
-                                        sub_cd.selector =
-                                            (static_cast<uint32_t>(
-                                                 st.mem[io].val)
-                                             << 24) |
-                                            (static_cast<uint32_t>(
-                                                 st.mem[io + 1].val)
-                                             << 16) |
-                                            (static_cast<uint32_t>(
-                                                 st.mem[io + 2].val)
-                                             << 8) |
-                                            static_cast<uint32_t>(
-                                                st.mem[io + 3].val);
-                                    }
-                                    if (il > 4) {
-                                        size_t const nw =
-                                            std::min<size_t>((il - 4 + 31) / 32, 8);
-                                        sub_cd.num_arg_words =
-                                            static_cast<uint8_t>(nw);
-                                        for (size_t w = 0; w < nw; ++w) {
-                                            CVal const cw = load_cword(
-                                                st, io + 4 + w * 32);
-                                            if (cw) {
-                                                require_gbits(cw.gbits);
-                                            }
-                                            sub_cd.arg_words[w] = cw.v;
-                                        }
-                                    }
-                                }
-                            }
-                            else {
-                                sub_cd.exact_bytes = false;
-                                sub_cd.has_known_size = false;
-                            }
-
-                            size_t const prev_ws =
-                                pending_dirty.written_slots.size();
-                            size_t const prev_ma =
-                                pending_dirty.meta_dirty_accts.size();
-                            dispatch_subcall(
-                                fctx,
-                                kind,
-                                u256_to_address(*addr_u),
-                                val_u.v,
-                                sub_cd);
-                            record_s2_mutations(st, prev_ws, prev_ma);
-                        }
-
-                        if (ret_len && *ret_len == 0) {
-                            require_gbits(ret_len.gbits);
-                        }
-                        else if (ret_off && ret_len && *ret_off <= 1'048'576u) {
-                            require_gbits(ret_off.gbits | ret_len.gbits);
-                            auto const ro = static_cast<size_t>(*ret_off);
-                            auto const rl = static_cast<size_t>(
-                                std::min<uint256_t>(*ret_len, STAGE2_MEM_BYTES));
-                            for (size_t i = 0;
-                                 i < rl && ro + i < STAGE2_MEM_BYTES;
-                                 ++i) {
-                                st.mem[ro + i] = CByte{.val = 0, .known = false};
-                            }
-                        }
-                        else if (ret_off && *ret_off < STAGE2_MEM_BYTES) {
-                            require_gbits(ret_off.gbits);
-                            wipe_cmem(st, static_cast<size_t>(*ret_off));
-                        }
-                        else {
-                            wipe_cmem(st);
-                        }
-
-                        st.stack.push_back(CVal{});
-                        break;
-                    }
-                    }
-                }
-
-                if (aborted || fp.infinite) {
-                    continue;
-                }
-
-                switch (blk.terminator) {
-                case Terminator::Stop:
-                case Terminator::Return:
-                case Terminator::Revert:
-                case Terminator::InvalidInstruction:
-                    break;
-                case Terminator::SelfDestruct:
-                    if (!fctx.is_static) {
-                        mark_inf();
-                    }
-                    break;
-                case Terminator::FallThrough:
-                    enqueue(static_cast<uint32_t>(blk.fallthrough_dest), st);
-                    break;
-                case Terminator::Jump: {
-                    if (st.stack.empty()) {
-                        break;
-                    }
-                    auto const dst = st.stack.back();
-                    st.stack.pop_back();
-                    if (!dst || *dst > code_view.size()) {
-                        if (!dst) {
-                            failed_on_missed_sload |= dst.missed_sload;
-                            mark_inf();
-                        }
-                        else {
-                            require_gbits(dst.gbits);
-                        }
-                        break;
-                    }
-                    require_gbits(dst.gbits);
-                    auto const jit = ir.jump_dests().find(
-                        static_cast<vm::compiler::byte_offset>(
-                            static_cast<uint64_t>(*dst)));
-                    if (jit != ir.jump_dests().end()) {
-                        enqueue(static_cast<uint32_t>(jit->second), st);
-                    }
-                    break;
-                }
-                case Terminator::JumpI: {
-                    if (st.stack.size() < 2) {
-                        break;
-                    }
-                    auto const dst = st.stack.back();
-                    st.stack.pop_back();
-                    auto const cond = st.stack.back();
-                    st.stack.pop_back();
-
-                    if (!cond.has_value() && cond.missed_sload) {
-                        failed_on_missed_sload = true;
-                    }
-
-                    bool const take_true = !cond.has_value() || *cond != 0;
-                    bool const take_false = !cond.has_value() || *cond == 0;
-                    if (cond.has_value() && cond.gbits != 0u) {
-                        if (!take_false) {
-                            if (!is_pure_terminal_block(
-                                    static_cast<uint32_t>(blk.fallthrough_dest))) {
-                                require_gbits(cond.gbits);
-                            }
-                        }
-                        else if (!take_true) {
-                            bool pruned_pure = false;
-                            if (dst && *dst <= code_view.size()) {
-                                auto const jit = ir.jump_dests().find(
-                                    static_cast<vm::compiler::byte_offset>(
-                                        static_cast<uint64_t>(*dst)));
-                                if (jit != ir.jump_dests().end()) {
-                                    pruned_pure = is_pure_terminal_block(
-                                        static_cast<uint32_t>(jit->second));
-                                }
-                                else {
-                                    pruned_pure = true;
-                                }
-                            }
-                            if (!pruned_pure) {
-                                require_gbits(cond.gbits);
-                            }
-                            else if (dst) {
-                                require_gbits(dst.gbits);
-                            }
-                        }
-                    }
-                    if (take_false) {
-                        enqueue(static_cast<uint32_t>(blk.fallthrough_dest), st);
-                    }
-                    if (take_true) {
-                        if (!dst) {
-                            failed_on_missed_sload |= dst.missed_sload;
-                            mark_inf();
-                            break;
-                        }
-                        require_gbits(dst.gbits);
-                        if (*dst <= code_view.size()) {
-                            auto const jit = ir.jump_dests().find(
-                                static_cast<vm::compiler::byte_offset>(
-                                    static_cast<uint64_t>(*dst)));
-                            if (jit != ir.jump_dests().end()) {
-                                enqueue(
-                                    static_cast<uint32_t>(jit->second), st);
-                            }
-                        }
-                    }
-                    break;
-                }
-                }
-            }
-
-            if (!fp.infinite && required_s2_gbits != 0u) {
-                for (size_t idx = 0; idx < s2_guards.size(); ++idx) {
-                    if ((required_s2_gbits &
-                         (1u << static_cast<uint32_t>(idx))) != 0u) {
-                        emit_guard(s2_guards[idx]);
-                    }
-                }
-            }
-
-            if (rcache != nullptr) {
-                if (!fp.infinite) {
-                    rcache->stage2_fail_streak[sel_slot].store(
-                        0u, std::memory_order_relaxed);
-                }
-                else if (!hit_cache_miss && !failed_on_missed_sload) {
-                    uint8_t const cur = rcache->stage2_fail_streak[sel_slot].load(
-                        std::memory_order_relaxed);
-                    if (cur < 2u) {
-                        rcache->stage2_fail_streak[sel_slot].store(
-                            static_cast<uint8_t>(cur + 1u),
-                            std::memory_order_relaxed);
-                    }
-                }
-            }
         }
 
         void handle_blockhash_effect(std::optional<uint256_t> const &bn)
@@ -4161,60 +4144,138 @@ namespace
                 return;
             }
 
-            uint32_t sel_idx = UINT32_MAX;
             StaticSelectorSummary const *sel_sum = nullptr;
             if (fctx.calldata.exact_bytes) {
-                sel_idx = contract.lookup_calldata_idx(fctx.calldata.raw);
+                uint32_t const sel_idx =
+                    contract.lookup_calldata_idx(fctx.calldata.raw);
                 sel_sum = &contract.summaries[sel_idx];
             }
             else if (fctx.calldata.has_known_size && fctx.calldata.size == 0) {
-                sel_idx = contract.empty_calldata_idx;
-                sel_sum = &contract.summaries[sel_idx];
+                sel_sum = &contract.summaries[contract.empty_calldata_idx];
             }
             else if (fctx.calldata.has_known_selector) {
-                sel_idx = contract.lookup_selector_idx(fctx.calldata.selector);
+                uint32_t const sel_idx =
+                    contract.lookup_selector_idx(fctx.calldata.selector);
                 sel_sum = &contract.summaries[sel_idx];
             }
 
             if (sel_sum == nullptr) {
-                auto *const rc = contract.runtime_cache.get();
-                if (rc != nullptr && store.size() > 1024u) {
-                    uint8_t const seen =
-                        rc->stage2_seen_count[rc->num_summaries].load(
-                            std::memory_order_relaxed);
-                    if (seen < 3u) {
-                        rc->stage2_seen_count[rc->num_summaries].store(
-                            static_cast<uint8_t>(seen + 1u),
-                            std::memory_order_relaxed);
+                mark_inf();
+                return;
+            }
+
+            if (sel_sum->is_infinite) {
+                if (sel_sum->spec_count > 0u && fctx.calldata.has_known_size) {
+                    for (uint16_t k = 0; k < sel_sum->spec_count; ++k) {
+                        auto const &spec =
+                            contract.calldata_specs[sel_sum->spec_start + k];
+                        if (fctx.calldata.size != spec.exact_cd_size) {
+                            continue;
+                        }
+                        auto const w_head =
+                            fctx.calldata.load_word(spec.head_off);
+                        auto const w_len = fctx.calldata.load_word(
+                            4u + static_cast<uint64_t>(spec.rel_off));
+                        if (w_head.has_value() &&
+                            *w_head == uint256_t{spec.rel_off} &&
+                            w_len.has_value() &&
+                            *w_len == uint256_t{spec.elem_len}) {
+                            sel_sum = &contract.summaries[spec.summary_idx];
+                            used_router_spec = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (sel_sum->is_infinite &&
+                    sel_sum->self_multicall_arg_idx >= 0 &&
+                    fctx.calldata.exact_bytes) {
+                    if (fctx.depth >= MAX_SUBCALL_DEPTH) {
                         mark_inf();
                         return;
                     }
-                }
-                execute_concrete_eval(contract, sel_idx, fctx);
-                return;
-            }
-            if (sel_sum->is_infinite) {
-                if (fctx.calldata.exact_bytes ||
-                    fctx.calldata.has_known_selector) {
-                    auto *const rc = contract.runtime_cache.get();
-                    if (!sel_sum->needs_concrete_eval && rc != nullptr &&
-                        sel_idx < rc->num_summaries && store.size() > 1024u) {
-                        uint8_t const seen = rc->stage2_seen_count[sel_idx].load(
-                            std::memory_order_relaxed);
-                        if (seen < 3u) {
-                            rc->stage2_seen_count[sel_idx].store(
-                                static_cast<uint8_t>(seen + 1u),
-                                std::memory_order_relaxed);
-                            mark_inf();
-                            return;
+                    uint64_t const arg_idx =
+                        static_cast<uint64_t>(sel_sum->self_multicall_arg_idx);
+                    uint64_t const head_off = 4u + 32u * arg_idx;
+                    uint64_t const expected_rel =
+                        (arg_idx == 0u) ? 32u : 64u;
+                    auto const raw = fctx.calldata.raw;
+                    uint64_t const arr_base = 4u + expected_rel;
+                    if (raw.size() >= arr_base + 32u &&
+                        load_calldata_word(raw, head_off) ==
+                            uint256_t{expected_rel}) {
+                        uint256_t const cnt_u =
+                            load_calldata_word(raw, arr_base);
+                        if (cnt_u >= 1u && cnt_u <= 6u) {
+                            size_t const cnt = static_cast<size_t>(cnt_u);
+                            uint64_t const elem_heads = arr_base + 32u;
+                            if (elem_heads + cnt * 32u <= raw.size()) {
+                                std::array<std::span<uint8_t const>, 6>
+                                    slices{};
+                                bool ok = true;
+                                for (size_t j = 0; j < cnt; ++j) {
+                                    uint256_t const e_rel_u =
+                                        load_calldata_word(
+                                            raw, elem_heads + j * 32u);
+                                    if (e_rel_u > raw.size()) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    uint64_t const e_off =
+                                        elem_heads +
+                                        static_cast<uint64_t>(e_rel_u);
+                                    if (e_off + 32u > raw.size()) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    uint256_t const slen_u =
+                                        load_calldata_word(raw, e_off);
+                                    if (slen_u > 512u) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    size_t const slen =
+                                        static_cast<size_t>(slen_u);
+                                    uint64_t const sdata = e_off + 32u;
+                                    if (sdata + slen > raw.size()) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    slices[j] = raw.subspan(
+                                        static_cast<size_t>(sdata), slen);
+                                }
+                                if (ok) {
+                                    used_router_spec = true;
+                                    emit_meta_read(
+                                        fctx.self_addr,
+                                        resolve_account(fctx.self_addr));
+                                    for (size_t j = 0; j < cnt; ++j) {
+                                        if (++subcall_count >
+                                            MAX_SUBCALLS_PER_TX) {
+                                            mark_inf();
+                                            return;
+                                        }
+                                        FrameCtx child = fctx;
+                                        child.calldata =
+                                            SymCallDataView::from_raw(
+                                                slices[j]);
+                                        child.depth = fctx.depth + 1u;
+                                        execute_contract_frame(contract, child);
+                                        if (fp.infinite) {
+                                            return;
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
                         }
                     }
-                    execute_concrete_eval(contract, sel_idx, fctx);
                 }
-                else {
+
+                if (sel_sum->is_infinite) {
                     mark_inf();
+                    return;
                 }
-                return;
             }
 
             std::vector<std::optional<uint256_t>> memo(
@@ -4231,11 +4292,6 @@ namespace
                 auto const addr_u = eval_summary_expr(
                     *sel_sum, fctx, ae.addr_expr, memo, memo_vis);
                 if (!addr_u.has_value()) {
-                    if (!sload_dirty_or_missed && !sload_cache_missed &&
-                        fctx.calldata.exact_bytes) {
-                        execute_concrete_eval(contract, sel_idx, fctx);
-                        return;
-                    }
                     mark_inf(sload_cache_missed);
                     return;
                 }
@@ -4257,11 +4313,6 @@ namespace
                 auto const slot_u = eval_summary_expr(
                     *sel_sum, fctx, se.slot_expr, memo, memo_vis);
                 if (!slot_u.has_value()) {
-                    if (!sload_dirty_or_missed && !sload_cache_missed &&
-                        fctx.calldata.exact_bytes) {
-                        execute_concrete_eval(contract, sel_idx, fctx);
-                        return;
-                    }
                     mark_inf(sload_cache_missed);
                     return;
                 }
@@ -4287,11 +4338,6 @@ namespace
                 auto const target_u = eval_summary_expr(
                     *sel_sum, fctx, sc.target_expr, memo, memo_vis);
                 if (!target_u.has_value()) {
-                    if (!sload_dirty_or_missed && !sload_cache_missed &&
-                        fctx.calldata.exact_bytes) {
-                        execute_concrete_eval(contract, sel_idx, fctx);
-                        return;
-                    }
                     mark_inf(sload_cache_missed);
                     return;
                 }
@@ -4415,7 +4461,7 @@ namespace
         cs.empty_calldata_idx = read_pod_buf<uint32_t>(data, sz, off);
         cs.unmatched_selector_idx = read_pod_buf<uint32_t>(data, sz, off);
         read_vec_pod(data, sz, off, cs.selectors);
-        read_vec_pod(data, sz, off, cs.bytecode);
+        read_vec_pod(data, sz, off, cs.calldata_specs);
 
         uint32_t const n_sums = read_pod_buf<uint32_t>(data, sz, off);
         cs.summaries.resize(n_sums);
@@ -4424,6 +4470,9 @@ namespace
             uint8_t const sflags = read_pod_buf<uint8_t>(data, sz, off);
             s.is_infinite = (sflags & 1u) != 0;
             s.needs_concrete_eval = (sflags & 2u) != 0;
+            s.self_multicall_arg_idx = read_pod_buf<int8_t>(data, sz, off);
+            s.spec_count = read_pod_buf<uint16_t>(data, sz, off);
+            s.spec_start = read_pod_buf<uint32_t>(data, sz, off);
             read_vec_pod(data, sz, off, s.exprs);
             read_vec_pod(data, sz, off, s.keccak_slices);
             read_vec_pod(data, sz, off, s.acct_effects);
@@ -4431,9 +4480,558 @@ namespace
             read_vec_pod(data, sz, off, s.subcalls);
             read_vec_pod(data, sz, off, s.subcall_arg_words);
         }
-        cs.runtime_cache = std::make_shared<StaticContractRuntimeCache>(n_sums);
         return cs;
     }
+
+    int8_t detect_self_multicall_arg_idx(
+        BasicBlocksIR const &ir, std::span<uint8_t const> const bytecode,
+        std::vector<uint32_t> const &rpo_ranks, uint32_t const sel,
+        std::vector<uint32_t> const &discovered)
+    {
+        if (ir.blocks().empty()) {
+            return -1;
+        }
+
+        // Step A: Reachable-CFG safety proof across all inputs: verify that for
+        // selector `sel`, EVERY reachable path executes ZERO storage, balance,
+        // metadata, create, or external-call ops other than DELEGATECALL(self).
+        enum class MKind : uint8_t
+        {
+            Top = 0,
+            Const = 1,
+            Cd0 = 2,
+            Sel = 3,
+            Self = 4,
+            AddrMask = 5,
+        };
+        struct MVal
+        {
+            MKind kind{MKind::Top};
+            uint64_t c{0};
+            constexpr bool operator==(MVal const &o) const noexcept
+            {
+                return kind == o.kind && (kind != MKind::Const || c == o.c);
+            }
+        };
+        struct MKey
+        {
+            uint32_t bid;
+            uint64_t rsig;
+            bool operator==(MKey const &) const noexcept = default;
+        };
+        struct MKeyHash
+        {
+            size_t operator()(MKey const &k) const noexcept
+            {
+                return fp_mix64(
+                    k.rsig ^ (static_cast<uint64_t>(k.bid) << 32));
+            }
+        };
+
+        auto const rsig_of = [&](std::vector<MVal> const &stk) noexcept {
+            uint64_t h = 0x9e3779b97f4a7c15ULL ^ stk.size();
+            uint32_t found = 0;
+            for (size_t idx = stk.size(); idx > 0 && found < 2; --idx) {
+                auto const &el = stk[idx - 1];
+                if (el.kind == MKind::Const && el.c <= bytecode.size() &&
+                    ir.jump_dests().contains(
+                        static_cast<vm::compiler::byte_offset>(el.c))) {
+                    h = fp_mix64(h ^ ((idx << 32) | el.c));
+                    ++found;
+                }
+            }
+            return h;
+        };
+
+        ankerl::unordered_dense::map<MKey, std::vector<MVal>, MKeyHash>
+            mstates{};
+        std::vector<MKey> mwork{};
+        ankerl::unordered_dense::set<MKey, MKeyHash> mqueued{};
+        bool cfg_failed = false;
+        bool saw_self_delegate = false;
+
+        auto const menqueue = [&](uint32_t const bid,
+                                  std::vector<MVal> const &stk) {
+            if (bid >= ir.blocks().size()) {
+                cfg_failed = true;
+                return;
+            }
+            MKey const key{bid, rsig_of(stk)};
+            auto const it = mstates.find(key);
+            if (it == mstates.end()) {
+                if (mstates.size() >= 256u) {
+                    cfg_failed = true;
+                    return;
+                }
+                mstates.emplace(key, stk);
+                mwork.push_back(key);
+                mqueued.insert(key);
+                return;
+            }
+            auto &dst = it->second;
+            if (dst.size() != stk.size()) {
+                cfg_failed = true;
+                return;
+            }
+            bool chg = false;
+            for (size_t i = 0; i < dst.size(); ++i) {
+                if (!(dst[i] == stk[i]) && dst[i].kind != MKind::Top) {
+                    dst[i] = MVal{};
+                    chg = true;
+                }
+            }
+            if (chg && !mqueued.contains(key)) {
+                mwork.push_back(key);
+                mqueued.insert(key);
+            }
+        };
+
+        menqueue(0u, {});
+        size_t msteps = 0;
+        while (!mwork.empty() && !cfg_failed) {
+            if (++msteps > 600u) {
+                cfg_failed = true;
+                break;
+            }
+            MKey const ck = mwork.back();
+            mwork.pop_back();
+            mqueued.erase(ck);
+            auto stk = mstates.at(ck);
+            auto const &blk = ir.blocks()[ck.bid];
+            bool aborted = false;
+
+            auto const mpop = [&]() -> MVal {
+                if (stk.empty()) {
+                    aborted = true;
+                    return MVal{};
+                }
+                MVal v = stk.back();
+                stk.pop_back();
+                return v;
+            };
+
+            for (Instruction const &ins : blk.instrs) {
+                if (aborted || cfg_failed) {
+                    break;
+                }
+                if (stk.size() < ins.stack_args()) {
+                    aborted = true;
+                    break;
+                }
+                switch (ins.opcode()) {
+                case OpCode::Push: {
+                    auto const &imm = ins.immediate_value();
+                    if (imm <= std::numeric_limits<uint64_t>::max()) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = static_cast<uint64_t>(imm)});
+                    }
+                    else if (imm == (uint256_t{1} << 224)) {
+                        stk.push_back(MVal{.kind = MKind::Const, .c = 1ULL << 63});
+                    }
+                    else if (imm == ((uint256_t{1} << 160) - 1u)) {
+                        stk.push_back(MVal{.kind = MKind::AddrMask});
+                    }
+                    else {
+                        stk.push_back(MVal{});
+                    }
+                    break;
+                }
+                case OpCode::Pop:
+                    (void)mpop();
+                    break;
+                case OpCode::Dup:
+                case OpCode::DupN:
+                    stk.push_back(stk[stk.size() - ins.index()]);
+                    break;
+                case OpCode::Swap:
+                case OpCode::SwapN:
+                    std::swap(
+                        stk.back(), stk[stk.size() - 1u - ins.index()]);
+                    break;
+                case OpCode::Exchange: {
+                    auto const [n, m] = ins.exchange_indices();
+                    std::swap(
+                        stk[stk.size() - 1u - n], stk[stk.size() - 1u - m]);
+                    break;
+                }
+                case OpCode::Address:
+                    stk.push_back(MVal{.kind = MKind::Self});
+                    break;
+                case OpCode::CallDataLoad: {
+                    auto const o = mpop();
+                    if (o.kind == MKind::Const && o.c == 0u) {
+                        stk.push_back(MVal{.kind = MKind::Cd0});
+                    }
+                    else {
+                        stk.push_back(MVal{});
+                    }
+                    break;
+                }
+                case OpCode::Shr: {
+                    auto const sh = mpop(), v = mpop();
+                    if (sh.kind == MKind::Const && sh.c == 224u &&
+                        v.kind == MKind::Cd0) {
+                        stk.push_back(MVal{.kind = MKind::Sel});
+                    }
+                    else if (sh.kind == MKind::Const && v.kind == MKind::Const) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = sh.c >= 64u ? 0u : (v.c >> sh.c)});
+                    }
+                    else {
+                        stk.push_back(MVal{});
+                    }
+                    break;
+                }
+                case OpCode::Div: {
+                    auto const a = mpop(), b = mpop();
+                    if (a.kind == MKind::Cd0 && b.kind == MKind::Const &&
+                        b.c == (1ULL << 63)) {
+                        stk.push_back(MVal{.kind = MKind::Sel});
+                    }
+                    else {
+                        stk.push_back(MVal{});
+                    }
+                    break;
+                }
+                case OpCode::And: {
+                    auto const a = mpop(), b = mpop();
+                    if ((a.kind == MKind::Const && a.c == 0xffffffffULL &&
+                         b.kind == MKind::Sel) ||
+                        (b.kind == MKind::Const && b.c == 0xffffffffULL &&
+                         a.kind == MKind::Sel)) {
+                        stk.push_back(MVal{.kind = MKind::Sel});
+                    }
+                    else if (
+                        (a.kind == MKind::Self && b.kind == MKind::AddrMask) ||
+                        (b.kind == MKind::Self && a.kind == MKind::AddrMask)) {
+                        stk.push_back(MVal{.kind = MKind::Self});
+                    }
+                    else {
+                        stk.push_back(MVal{});
+                    }
+                    break;
+                }
+                case OpCode::Eq: {
+                    auto const a = mpop(), b = mpop();
+                    if (a.kind == MKind::Sel && b.kind == MKind::Const &&
+                        b.c <= 0xffffffffULL) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = (b.c == sel) ? 1u : 0u});
+                    }
+                    else if (
+                        b.kind == MKind::Sel && a.kind == MKind::Const &&
+                        a.c <= 0xffffffffULL) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = (a.c == sel) ? 1u : 0u});
+                    }
+                    else if (
+                        a.kind == MKind::Const && b.kind == MKind::Const &&
+                        a.c != (1ULL << 63) && b.c != (1ULL << 63)) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = (a.c == b.c) ? 1u : 0u});
+                    }
+                    else {
+                        stk.push_back(MVal{});
+                    }
+                    break;
+                }
+                case OpCode::Sub:
+                case OpCode::XOr: {
+                    auto const a = mpop(), b = mpop();
+                    if (a.kind == MKind::Sel && b.kind == MKind::Const &&
+                        b.c <= 0xffffffffULL) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = (b.c == sel) ? 0u : 1u});
+                    }
+                    else if (
+                        b.kind == MKind::Sel && a.kind == MKind::Const &&
+                        a.c <= 0xffffffffULL) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = (a.c == sel) ? 0u : 1u});
+                    }
+                    else {
+                        stk.push_back(MVal{});
+                    }
+                    break;
+                }
+                case OpCode::Lt: {
+                    auto const a = mpop(), b = mpop();
+                    if (a.kind == MKind::Sel && b.kind == MKind::Const &&
+                        b.c <= 0xffffffffULL) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = (sel < b.c) ? 1u : 0u});
+                    }
+                    else if (
+                        b.kind == MKind::Sel && a.kind == MKind::Const &&
+                        a.c <= 0xffffffffULL) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = (a.c < sel) ? 1u : 0u});
+                    }
+                    else {
+                        stk.push_back(MVal{});
+                    }
+                    break;
+                }
+                case OpCode::Gt: {
+                    auto const a = mpop(), b = mpop();
+                    if (a.kind == MKind::Sel && b.kind == MKind::Const &&
+                        b.c <= 0xffffffffULL) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = (sel > b.c) ? 1u : 0u});
+                    }
+                    else if (
+                        b.kind == MKind::Sel && a.kind == MKind::Const &&
+                        a.c <= 0xffffffffULL) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = (a.c > sel) ? 1u : 0u});
+                    }
+                    else {
+                        stk.push_back(MVal{});
+                    }
+                    break;
+                }
+                case OpCode::IsZero: {
+                    auto const a = mpop();
+                    if (a.kind == MKind::Const && a.c != (1ULL << 63)) {
+                        stk.push_back(MVal{
+                            .kind = MKind::Const,
+                            .c = (a.c == 0u) ? 1u : 0u});
+                    }
+                    else {
+                        stk.push_back(MVal{});
+                    }
+                    break;
+                }
+                case OpCode::DelegateCall: {
+                    (void)mpop(); // gas
+                    auto const addr = mpop();
+                    (void)mpop();
+                    (void)mpop();
+                    (void)mpop();
+                    (void)mpop();
+                    if (addr.kind != MKind::Self) {
+                        cfg_failed = true;
+                        break;
+                    }
+                    saw_self_delegate = true;
+                    stk.push_back(MVal{});
+                    break;
+                }
+                case OpCode::Balance:
+                case OpCode::SelfBalance:
+                case OpCode::ExtCodeSize:
+                case OpCode::ExtCodeHash:
+                case OpCode::ExtCodeCopy:
+                case OpCode::BlockHash:
+                case OpCode::SLoad:
+                case OpCode::SStore:
+                case OpCode::Create:
+                case OpCode::Create2:
+                case OpCode::Call:
+                case OpCode::CallCode:
+                case OpCode::StaticCall:
+                    cfg_failed = true;
+                    break;
+                case OpCode::MStore:
+                case OpCode::MStore8:
+                case OpCode::MCopy:
+                case OpCode::CallDataCopy:
+                case OpCode::CodeCopy:
+                case OpCode::ReturnDataCopy:
+                case OpCode::TStore:
+                case OpCode::Log: {
+                    for (uint8_t k = 0; k < ins.stack_args(); ++k) {
+                        (void)mpop();
+                    }
+                    break;
+                }
+                default: {
+                    for (uint8_t k = 0; k < ins.stack_args(); ++k) {
+                        (void)mpop();
+                    }
+                    stk.push_back(MVal{});
+                    break;
+                }
+                }
+            }
+
+            if (aborted || cfg_failed) {
+                continue;
+            }
+            switch (blk.terminator) {
+            case Terminator::Stop:
+            case Terminator::Return:
+            case Terminator::Revert:
+            case Terminator::InvalidInstruction:
+                break;
+            case Terminator::SelfDestruct:
+                cfg_failed = true;
+                break;
+            case Terminator::FallThrough:
+                menqueue(static_cast<uint32_t>(blk.fallthrough_dest), stk);
+                break;
+            case Terminator::Jump: {
+                if (stk.empty()) {
+                    break;
+                }
+                MVal const dst = stk.back();
+                stk.pop_back();
+                if (dst.kind != MKind::Const || dst.c > bytecode.size()) {
+                    cfg_failed = true;
+                    break;
+                }
+                auto const jit = ir.jump_dests().find(
+                    static_cast<vm::compiler::byte_offset>(dst.c));
+                if (jit != ir.jump_dests().end()) {
+                    menqueue(static_cast<uint32_t>(jit->second), stk);
+                }
+                break;
+            }
+            case Terminator::JumpI: {
+                if (stk.size() < 2) {
+                    break;
+                }
+                MVal const dst = stk.back();
+                stk.pop_back();
+                MVal const cond = stk.back();
+                stk.pop_back();
+                if (dst.kind != MKind::Const || dst.c > bytecode.size()) {
+                    cfg_failed = true;
+                    break;
+                }
+                bool const t_false =
+                    (cond.kind != MKind::Const || cond.c == (1ULL << 63) ||
+                     cond.c == 0u);
+                bool const t_true =
+                    (cond.kind != MKind::Const || cond.c == (1ULL << 63) ||
+                     cond.c != 0u);
+                if (t_false) {
+                    menqueue(static_cast<uint32_t>(blk.fallthrough_dest), stk);
+                }
+                if (t_true) {
+                    auto const jit = ir.jump_dests().find(
+                        static_cast<vm::compiler::byte_offset>(dst.c));
+                    if (jit != ir.jump_dests().end()) {
+                        menqueue(static_cast<uint32_t>(jit->second), stk);
+                    }
+                }
+                break;
+            }
+            }
+        }
+
+        if (cfg_failed || !saw_self_delegate) {
+            return -1;
+        }
+
+        // Step B: Verify exact canonical `bytes[]` slice forwarding on K=2
+        for (int8_t arg_idx = 0; arg_idx <= 1; ++arg_idx) {
+            uint16_t const head_off =
+                static_cast<uint16_t>(4u + 32u * static_cast<uint16_t>(arg_idx));
+            uint16_t const rel_off = (arg_idx == 0) ? 32u : 64u;
+            uint64_t const arr_base = 4u + rel_off;
+            uint64_t const elem_heads = arr_base + 32u;
+            // Element 0 at rel 64 (offset elem_heads + 64), len = 68 (padded 96)
+            // Element 1 at rel 192 (offset elem_heads + 192), len = 68 (padded 96)
+            uint64_t const e0 = elem_heads + 64u;
+            uint64_t const e1 = elem_heads + 192u;
+            uint32_t const total_cd = static_cast<uint32_t>(e1 + 32u + 96u);
+
+            std::vector<uint8_t> raw_cd(total_cd, 0u);
+            raw_cd[0] = static_cast<uint8_t>((sel >> 24) & 0xffu);
+            raw_cd[1] = static_cast<uint8_t>((sel >> 16) & 0xffu);
+            raw_cd[2] = static_cast<uint8_t>((sel >> 8) & 0xffu);
+            raw_cd[3] = static_cast<uint8_t>(sel & 0xffu);
+            auto const put_u256 = [&](uint64_t const pos, uint256_t const &v) {
+                auto const wb = store_be_as<bytes32_t>(v);
+                std::memcpy(raw_cd.data() + pos, wb.bytes, 32u);
+            };
+            if (arg_idx == 1) {
+                // Deadline word = max uint64 so deadline >= timestamp passes!
+                put_u256(4u, uint256_t{std::numeric_limits<uint64_t>::max()});
+            }
+            put_u256(head_off, uint256_t{rel_off});
+            put_u256(arr_base, uint256_t{2u});
+            put_u256(elem_heads, uint256_t{64u});
+            put_u256(elem_heads + 32u, uint256_t{192u});
+            put_u256(e0, uint256_t{68u});
+            raw_cd[e0 + 32u] = 0x11u;
+            raw_cd[e0 + 33u] = 0x22u;
+            raw_cd[e0 + 34u] = 0x33u;
+            raw_cd[e0 + 35u] = 0x44u;
+            put_u256(e0 + 36u, uint256_t{0xaa11u});
+            put_u256(e0 + 68u, uint256_t{0xbb22u});
+            put_u256(e1, uint256_t{68u});
+            raw_cd[e1 + 32u] = 0x55u;
+            raw_cd[e1 + 33u] = 0x66u;
+            raw_cd[e1 + 34u] = 0x77u;
+            raw_cd[e1 + 35u] = 0x88u;
+            put_u256(e1 + 36u, uint256_t{0xcc33u});
+            put_u256(e1 + 68u, uint256_t{0xdd44u});
+
+            CallDataSpecConfig spec{
+                .active = true,
+                .exact_cd_size = total_cd,
+                .head_off = head_off,
+                .rel_off = rel_off,
+                .elem_len = 2u,
+                .fixed_raw = raw_cd};
+
+            Stage1Builder tb{
+                ir,
+                bytecode,
+                AnalyzeModeKind::KnownSelector,
+                sel,
+                discovered,
+                nullptr,
+                true,
+                &rpo_ranks,
+                &spec};
+            tb.run();
+            if (!tb.sum.is_infinite && tb.sum.acct_effects.empty() &&
+                tb.sum.slot_effects.empty() && tb.sum.subcalls.size() == 2u) {
+                auto const &sc0 = tb.sum.subcalls[0];
+                auto const &sc1 = tb.sum.subcalls[1];
+                if (sc0.kind == StaticSubCallKind::DelegateCall &&
+                    sc1.kind == StaticSubCallKind::DelegateCall &&
+                    sc0.target_expr != STATIC_EXPR_INVALID &&
+                    sc1.target_expr != STATIC_EXPR_INVALID &&
+                    sc0.has_known_input_size && sc0.known_input_size == 68u &&
+                    sc1.has_known_input_size && sc1.known_input_size == 68u &&
+                    sc0.has_known_selector && sc0.sub_selector == 0x11223344u &&
+                    sc1.has_known_selector && sc1.sub_selector == 0x55667788u &&
+                    sc0.arg_words_count == 2u && sc1.arg_words_count == 2u) {
+                    uint16_t const a00 =
+                        tb.sum.subcall_arg_words[sc0.arg_words_start];
+                    uint16_t const a01 =
+                        tb.sum.subcall_arg_words[sc0.arg_words_start + 1u];
+                    uint16_t const a10 =
+                        tb.sum.subcall_arg_words[sc1.arg_words_start];
+                    uint16_t const a11 =
+                        tb.sum.subcall_arg_words[sc1.arg_words_start + 1u];
+                    if (tb.is_const(a00) && tb.const_val(a00) == 0xaa11u &&
+                        tb.is_const(a01) && tb.const_val(a01) == 0xbb22u &&
+                        tb.is_const(a10) && tb.const_val(a10) == 0xcc33u &&
+                        tb.is_const(a11) && tb.const_val(a11) == 0xdd44u) {
+                        return arg_idx;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
     bool compact_selector_summary(StaticSelectorSummary &s)
     {
         if (s.is_infinite ||
@@ -4441,8 +5039,15 @@ namespace
              s.subcalls.empty())) {
             bool const inf = s.is_infinite;
             bool const ce = s.needs_concrete_eval;
+            int8_t const mca = s.self_multicall_arg_idx;
+            uint16_t const spc = s.spec_count;
+            uint32_t const sps = s.spec_start;
             s = StaticSelectorSummary{
-                .is_infinite = inf, .needs_concrete_eval = ce};
+                .is_infinite = inf,
+                .needs_concrete_eval = ce,
+                .self_multicall_arg_idx = mca,
+                .spec_count = spc,
+                .spec_start = sps};
             return ce;
         }
 
@@ -4610,7 +5215,8 @@ StaticContractSummary::lookup_selector(uint32_t const selector) const noexcept
 }
 
 StaticContractSummary analyze_contract_bytecode(
-    bytes32_t const &code_hash, std::span<uint8_t const> const bytecode)
+    bytes32_t const &code_hash, std::span<uint8_t const> const bytecode,
+    StaticAnalysisMode const mode)
 {
     StaticContractSummary res{};
     res.code_hash = code_hash;
@@ -4621,7 +5227,6 @@ StaticContractSummary analyze_contract_bytecode(
         StaticSelectorSummary empty_sum{};
         empty_sum.is_infinite = false;
         res.summaries.push_back(std::move(empty_sum));
-        res.runtime_cache = std::make_shared<StaticContractRuntimeCache>(1u);
         return res;
     }
 
@@ -4639,6 +5244,13 @@ StaticContractSummary analyze_contract_bytecode(
         }
     }
 
+    bool const enable_routers = (mode == StaticAnalysisMode::Phase1Routers);
+    std::vector<uint32_t> const rpo_ranks =
+        enable_routers ? compute_rpo_ranks(ir, bytecode.size())
+                       : std::vector<uint32_t>{};
+    std::vector<uint32_t> const *const rpo_ptr =
+        enable_routers ? &rpo_ranks : nullptr;
+
     // 1. Discover 4-byte function selectors compared in entry dispatchers
     std::vector<uint32_t> discovered{};
     {
@@ -4655,16 +5267,19 @@ StaticContractSummary analyze_contract_bytecode(
     discovered.erase(
         std::unique(discovered.begin(), discovered.end()), discovered.end());
 
-    bool retain_bytecode = false;
-
     // 2. Empty calldata summary (e.g. receive() external payable)
     {
         Stage1Builder b_empty{
-            ir, bytecode, AnalyzeModeKind::EmptyCalldata, 0u, discovered};
+            ir,
+            bytecode,
+            AnalyzeModeKind::EmptyCalldata,
+            0u,
+            discovered,
+            nullptr,
+            enable_routers,
+            rpo_ptr};
         b_empty.run();
-        if (compact_selector_summary(b_empty.sum)) {
-            retain_bytecode = true;
-        }
+        (void)compact_selector_summary(b_empty.sum);
         res.empty_calldata_idx = static_cast<uint32_t>(res.summaries.size());
         res.summaries.push_back(std::move(b_empty.sum));
     }
@@ -4672,40 +5287,148 @@ StaticContractSummary analyze_contract_bytecode(
     // 3. Unmatched selector summary (e.g. EIP-1967 Proxy fallback())
     {
         Stage1Builder b_unmatched{
-            ir, bytecode, AnalyzeModeKind::UnmatchedSelector, 0u, discovered};
+            ir,
+            bytecode,
+            AnalyzeModeKind::UnmatchedSelector,
+            0u,
+            discovered,
+            nullptr,
+            enable_routers,
+            rpo_ptr};
         b_unmatched.run();
-        if (compact_selector_summary(b_unmatched.sum)) {
-            retain_bytecode = true;
-        }
+        (void)compact_selector_summary(b_unmatched.sum);
         res.unmatched_selector_idx = static_cast<uint32_t>(res.summaries.size());
         res.summaries.push_back(std::move(b_unmatched.sum));
     }
 
-    // 4. Per-selector summaries
+    // 4. Per-selector summaries (+ Phase-1 calldata-shape & multicall specs)
     res.selectors.reserve(discovered.size());
     for (uint32_t const sel : discovered) {
         Stage1Builder b_sel{
-            ir, bytecode, AnalyzeModeKind::KnownSelector, sel, discovered};
+            ir,
+            bytecode,
+            AnalyzeModeKind::KnownSelector,
+            sel,
+            discovered,
+            nullptr,
+            enable_routers,
+            rpo_ptr};
         b_sel.run();
-        if (compact_selector_summary(b_sel.sum)) {
-            retain_bytecode = true;
+
+        auto const has_opaque_delegatecall =
+            [](StaticSelectorSummary const &s) noexcept {
+                for (auto const &sc : s.subcalls) {
+                    if (sc.kind == StaticSubCallKind::DelegateCall &&
+                        !sc.forwards_parent_calldata && !sc.has_known_selector &&
+                        !(sc.has_known_input_size && sc.known_input_size == 0u)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+        if (!b_sel.sum.is_infinite && has_opaque_delegatecall(b_sel.sum)) {
+            b_sel.sum.is_infinite = true;
         }
+
+        std::vector<StaticSelectorSummary> spec_sums{};
+        std::vector<StaticCalldataSpec> new_specs{};
+
+        if (enable_routers && b_sel.sum.is_infinite) {
+            if (b_sel.dynamic_head_offsets.size() == 1u) {
+                uint16_t const head_off = b_sel.dynamic_head_offsets[0];
+                uint16_t inferred_tuple_bytes = 0u;
+                for (auto const &en : b_sel.sum.exprs) {
+                    if (en.op == StaticExprOp::CallDataLoad &&
+                        en.a != STATIC_EXPR_INVALID &&
+                        b_sel.sum.exprs[en.a].op == StaticExprOp::Const &&
+                        b_sel.sum.exprs[en.a].imm >= 4u &&
+                        b_sel.sum.exprs[en.a].imm <= 324u) {
+                        uint64_t const co =
+                            static_cast<uint64_t>(b_sel.sum.exprs[en.a].imm);
+                        if (((co - 4u) % 32u) == 0u) {
+                            inferred_tuple_bytes = std::max<uint16_t>(
+                                inferred_tuple_bytes,
+                                static_cast<uint16_t>((co - 4u) + 32u));
+                        }
+                    }
+                }
+                uint16_t const rel_off = std::max<uint16_t>(
+                    {b_sel.min_tuple_bytes,
+                     inferred_tuple_bytes,
+                     static_cast<uint16_t>((head_off - 4u) + 32u)});
+
+                constexpr std::array<uint16_t, 4> ELEM_LENS{0u, 2u, 3u, 4u};
+                for (uint16_t const elen : ELEM_LENS) {
+                    uint32_t const exact_sz =
+                        4u + static_cast<uint32_t>(rel_off) + 32u +
+                        static_cast<uint32_t>(elen) * 32u;
+                    CallDataSpecConfig cfg{
+                        .active = true,
+                        .exact_cd_size = exact_sz,
+                        .head_off = head_off,
+                        .rel_off = rel_off,
+                        .elem_len = elen,
+                        .fixed_raw = {}};
+                    Stage1Builder sb{
+                        ir,
+                        bytecode,
+                        AnalyzeModeKind::KnownSelector,
+                        sel,
+                        discovered,
+                        nullptr,
+                        true,
+                        rpo_ptr,
+                        &cfg};
+                    sb.run();
+                    if (!sb.sum.is_infinite &&
+                        !has_opaque_delegatecall(sb.sum)) {
+                        (void)compact_selector_summary(sb.sum);
+                        new_specs.push_back(StaticCalldataSpec{
+                            .exact_cd_size = exact_sz,
+                            .head_off = head_off,
+                            .rel_off = rel_off,
+                            .elem_len = elen,
+                            .pad = 0u,
+                            .summary_idx = 0u});
+                        spec_sums.push_back(std::move(sb.sum));
+                    }
+                }
+            }
+
+            if (new_specs.size() <= 1u) {
+                b_sel.sum.self_multicall_arg_idx = detect_self_multicall_arg_idx(
+                    ir, bytecode, rpo_ranks, sel, discovered);
+            }
+        }
+
+        if (!new_specs.empty()) {
+            b_sel.sum.spec_start =
+                static_cast<uint32_t>(res.calldata_specs.size());
+            b_sel.sum.spec_count = static_cast<uint16_t>(new_specs.size());
+        }
+        (void)compact_selector_summary(b_sel.sum);
         uint32_t const idx = static_cast<uint32_t>(res.summaries.size());
         res.summaries.push_back(std::move(b_sel.sum));
         res.selectors.push_back(
             StaticSelectorMapEntry{.selector = sel, .summary_idx = idx});
+
+        for (size_t k = 0; k < new_specs.size(); ++k) {
+            new_specs[k].summary_idx =
+                static_cast<uint32_t>(res.summaries.size());
+            res.summaries.push_back(std::move(spec_sums[k]));
+            res.calldata_specs.push_back(new_specs[k]);
+        }
     }
     res.summaries.shrink_to_fit();
     res.selectors.shrink_to_fit();
-
-    if (retain_bytecode && bytecode.size() <= 24'576u) {
-        res.bytecode.assign(bytecode.begin(), bytecode.end());
-    }
+    res.calldata_specs.shrink_to_fit();
 
     // Check if every summary has zero effects and !is_infinite:
     bool all_noop = !res.summaries.empty();
     for (auto const &s : res.summaries) {
-        if (s.is_infinite || !s.acct_effects.empty() ||
+        if (s.is_infinite || s.spec_count > 0u ||
+            s.self_multicall_arg_idx >= 0 || !s.acct_effects.empty() ||
             !s.slot_effects.empty() || !s.subcalls.empty()) {
             all_noop = false;
             break;
@@ -4714,10 +5437,82 @@ StaticContractSummary analyze_contract_bytecode(
     if (all_noop) {
         res.is_trivial_empty = true;
     }
-    res.runtime_cache = std::make_shared<StaticContractRuntimeCache>(
-        static_cast<uint32_t>(res.summaries.size()));
 
     return res;
+}
+
+void StaticSummaryStore::start_async_workers(unsigned const num_workers)
+{
+    stop_async_workers();
+    if (num_workers == 0u) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> const lk{async_mutex_};
+        async_stop_ = false;
+    }
+    async_workers_.reserve(num_workers);
+    for (unsigned i = 0; i < num_workers; ++i) {
+        async_workers_.emplace_back([this]() {
+            for (;;) {
+                std::pair<bytes32_t, std::vector<uint8_t>> item{};
+                {
+                    std::unique_lock<std::mutex> lk{async_mutex_};
+                    async_cv_.wait(lk, [this]() {
+                        return async_stop_ || !async_queue_.empty();
+                    });
+                    if (async_stop_ && async_queue_.empty()) {
+                        return;
+                    }
+                    item = std::move(async_queue_.back());
+                    async_queue_.pop_back();
+                }
+                auto analyzed = std::make_shared<StaticContractSummary const>(
+                    analyze_contract_bytecode(
+                        item.first, item.second, mode_));
+                {
+                    std::unique_lock<std::shared_mutex> const wlock{
+                        dynamic_mutex_};
+                    dynamic_cache_.emplace(item.first, std::move(analyzed));
+                }
+            }
+        });
+    }
+}
+
+void StaticSummaryStore::stop_async_workers() noexcept
+{
+    {
+        std::lock_guard<std::mutex> const lk{async_mutex_};
+        async_stop_ = true;
+    }
+    async_cv_.notify_all();
+    for (auto &th : async_workers_) {
+        if (th.joinable()) {
+            th.join();
+        }
+    }
+    async_workers_.clear();
+}
+
+void StaticSummaryStore::enqueue_async_analyze(
+    bytes32_t const &code_hash,
+    std::span<uint8_t const> const bytecode) const
+{
+    std::lock_guard<std::mutex> const lk{async_mutex_};
+    if (async_stop_) {
+        return;
+    }
+    uint8_t &seen = async_seen_[code_hash];
+    if (seen < 3u && ++seen < 3u) {
+        return;
+    }
+    if (!async_queued_.insert(code_hash).second) {
+        return;
+    }
+    async_queue_.emplace_back(
+        code_hash, std::vector<uint8_t>{bytecode.begin(), bytecode.end()});
+    async_cv_.notify_one();
 }
 
 StaticSummaryStore::StaticSummaryStore(std::filesystem::path const &path)
@@ -4727,6 +5522,7 @@ StaticSummaryStore::StaticSummaryStore(std::filesystem::path const &path)
 
 StaticSummaryStore::~StaticSummaryStore()
 {
+    stop_async_workers();
     if (mmap_base_ != nullptr) {
         (void)::munmap(const_cast<uint8_t *>(mmap_base_), mmap_size_);
         mmap_base_ = nullptr;
@@ -4779,7 +5575,7 @@ StaticContractSummary const *StaticSummaryStore::find_or_analyze(
         return existing;
     }
     auto analyzed = std::make_shared<StaticContractSummary const>(
-        analyze_contract_bytecode(code_hash, bytecode));
+        analyze_contract_bytecode(code_hash, bytecode, mode_));
     std::unique_lock<std::shared_mutex> const wlock{dynamic_mutex_};
     auto const [it, _] = dynamic_cache_.emplace(code_hash, std::move(analyzed));
     return it->second.get();
@@ -4811,6 +5607,8 @@ void StaticSummaryStore::save_to_file(std::filesystem::path const &path) const
     std::vector<uint8_t> buf{};
     buf.reserve(4 * 1024 * 1024);
     buf.insert(buf.end(), SUMMARY_FILE_MAGIC, SUMMARY_FILE_MAGIC + 8);
+    uint8_t const m_byte = static_cast<uint8_t>(mode_);
+    write_pod(buf, m_byte);
     uint64_t const count = preloaded_summaries_.size();
     write_pod(buf, count);
 
@@ -4823,7 +5621,7 @@ void StaticSummaryStore::save_to_file(std::filesystem::path const &path) const
         write_pod(buf, cs.empty_calldata_idx);
         write_pod(buf, cs.unmatched_selector_idx);
         write_vec_pod(buf, cs.selectors);
-        write_vec_pod(buf, cs.bytecode);
+        write_vec_pod(buf, cs.calldata_specs);
 
         uint32_t const n_sums = static_cast<uint32_t>(cs.summaries.size());
         write_pod(buf, n_sums);
@@ -4831,6 +5629,9 @@ void StaticSummaryStore::save_to_file(std::filesystem::path const &path) const
             uint8_t const sflags =
                 (s.is_infinite ? 1u : 0u) | (s.needs_concrete_eval ? 2u : 0u);
             write_pod(buf, sflags);
+            write_pod(buf, s.self_multicall_arg_idx);
+            write_pod(buf, s.spec_count);
+            write_pod(buf, s.spec_start);
             write_vec_pod(buf, s.exprs);
             write_vec_pod(buf, s.keccak_slices);
             write_vec_pod(buf, s.acct_effects);
@@ -4853,6 +5654,7 @@ void StaticSummaryStore::save_to_file(std::filesystem::path const &path) const
 
 void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
 {
+    stop_async_workers();
     if (mmap_base_ != nullptr) {
         (void)::munmap(const_cast<uint8_t *>(mmap_base_), mmap_size_);
         mmap_base_ = nullptr;
@@ -4864,6 +5666,12 @@ void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
     {
         std::unique_lock<std::shared_mutex> const wlock{dynamic_mutex_};
         dynamic_cache_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> const alk{async_mutex_};
+        async_queue_.clear();
+        async_seen_.clear();
+        async_queued_.clear();
     }
 
     int const fd = ::open(path.c_str(), O_RDONLY);
@@ -4877,7 +5685,7 @@ void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
         throw std::system_error(err, std::generic_category());
     }
     size_t const file_sz = static_cast<size_t>(st.st_size);
-    MONAD_ASSERT_THROW(file_sz >= 16u, "summary header too short");
+    MONAD_ASSERT_THROW(file_sz >= 17u, "summary header too short");
 
     void *const mapped =
         ::mmap(nullptr, file_sz, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -4896,6 +5704,9 @@ void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
         std::memcmp(base, SUMMARY_FILE_MAGIC, 8) == 0,
         "invalid static summary magic");
     off += 8;
+    uint8_t const m_byte = read_pod_buf<uint8_t>(base, file_sz, off);
+    mode_ = (m_byte == 0u) ? StaticAnalysisMode::Phase1Base
+                           : StaticAnalysisMode::Phase1Routers;
     uint64_t const count = read_pod_buf<uint64_t>(base, file_sz, off);
     mmap_offsets_.reserve(count);
 
@@ -4909,12 +5720,16 @@ void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
             off + FIXED_META_BYTES <= file_sz, "truncated summary metadata");
         off += FIXED_META_BYTES;
         skip_vec_pod<StaticSelectorMapEntry>(base, file_sz, off);
-        skip_vec_pod<uint8_t>(base, file_sz, off);
+        skip_vec_pod<StaticCalldataSpec>(base, file_sz, off);
 
         uint32_t const n_sums = read_pod_buf<uint32_t>(base, file_sz, off);
+        constexpr size_t SUM_HDR_BYTES =
+            sizeof(uint8_t) + sizeof(int8_t) + sizeof(uint16_t) +
+            sizeof(uint32_t);
         for (uint32_t k = 0; k < n_sums; ++k) {
-            MONAD_ASSERT_THROW(off + 1u <= file_sz, "truncated sflags");
-            off += 1u;
+            MONAD_ASSERT_THROW(
+                off + SUM_HDR_BYTES <= file_sz, "truncated summary header");
+            off += SUM_HDR_BYTES;
             skip_vec_pod<StaticExprNode>(base, file_sz, off);
             skip_vec_pod<StaticKeccakSlice>(base, file_sz, off);
             skip_vec_pod<StaticAcctEffect>(base, file_sz, off);
@@ -4924,12 +5739,14 @@ void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
         }
         mmap_offsets_.try_emplace(ch, entry_off);
     }
+
+    start_async_workers(1u);
 }
 
 size_t build_static_summary_file(
     std::filesystem::path const &out_path,
     std::filesystem::path const &snapshot_code_path, TrieDb *const triedb,
-    unsigned const num_threads)
+    unsigned const num_threads, StaticAnalysisMode const mode)
 {
     auto const t0 = std::chrono::steady_clock::now();
     ankerl::unordered_dense::map<bytes32_t, std::vector<uint8_t>, Bytes32Hash>
@@ -4997,7 +5814,10 @@ size_t build_static_summary_file(
     std::atomic<size_t> next_idx{0};
 
     LOG_INFO(
-        "Analyzing {} contract bytecodes across {} threads...", total, workers);
+        "Analyzing {} contract bytecodes across {} threads (mode={})...",
+        total,
+        workers,
+        mode == StaticAnalysisMode::Phase1Base ? "phase1" : "phase1-routers");
     std::vector<std::thread> pool{};
     pool.reserve(workers);
     std::atomic<size_t> done_cnt{0};
@@ -5010,7 +5830,7 @@ size_t build_static_summary_file(
                     break;
                 }
                 results[i] = analyze_contract_bytecode(
-                    items[i].first, items[i].second);
+                    items[i].first, items[i].second, mode);
                 std::vector<uint8_t>{}.swap(items[i].second);
                 size_t const d =
                     done_cnt.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -5025,18 +5845,23 @@ size_t build_static_summary_file(
     }
     std::vector<std::pair<bytes32_t, std::vector<uint8_t>>>{}.swap(items);
 
-    StaticSummaryStore store{};
+    StaticSummaryStore store{mode};
     uint64_t total_selectors = 0;
     uint64_t finite_selectors = 0;
-    uint64_t concrete_eval_selectors = 0;
+    uint64_t spec_selectors = 0;
+    uint64_t multicall_selectors = 0;
     for (auto &cs : results) {
         for (auto const &[_, sidx] : cs.selectors) {
             ++total_selectors;
-            if (!cs.summaries[sidx].is_infinite) {
+            auto const &s = cs.summaries[sidx];
+            if (!s.is_infinite) {
                 ++finite_selectors;
             }
-            else if (cs.summaries[sidx].needs_concrete_eval) {
-                ++concrete_eval_selectors;
+            else if (s.self_multicall_arg_idx >= 0) {
+                ++multicall_selectors;
+            }
+            else if (s.spec_count > 0u) {
+                ++spec_selectors;
             }
         }
         store.insert_preloaded(std::move(cs));
@@ -5049,13 +5874,15 @@ size_t build_static_summary_file(
                         .count();
     LOG_INFO(
         "Wrote {} contract summaries to {} in {} ms (selectors={}, "
-        "template_finite={}, concrete_eval_capable={})",
+        "template_finite={}, calldata_spec_selectors={}, "
+        "multicall_selectors={})",
         store.size(),
         out_path,
         ms,
         total_selectors,
         finite_selectors,
-        concrete_eval_selectors);
+        spec_selectors,
+        multicall_selectors);
     return store.size();
 }
 
@@ -5091,7 +5918,7 @@ void instantiate_block_static_footprints(
     uint64_t cnt_pred = 0;
     uint64_t cnt_eoa = 0;
     uint64_t cnt_tmpl = 0;
-    uint64_t cnt_ceval = 0;
+    uint64_t cnt_rspec = 0;
     uint64_t cnt_cmiss = 0;
     uint64_t cnt_ainf = 0;
 
@@ -5284,8 +6111,8 @@ void instantiate_block_static_footprints(
             if (is_plain_eoa) {
                 ++cnt_eoa;
             }
-            else if (inst.used_concrete_eval) {
-                ++cnt_ceval;
+            else if (inst.used_router_spec) {
+                ++cnt_rspec;
             }
             else {
                 ++cnt_tmpl;
@@ -5302,8 +6129,7 @@ void instantiate_block_static_footprints(
         stats->predicted_txs.fetch_add(cnt_pred, std::memory_order_relaxed);
         stats->eoa_txs.fetch_add(cnt_eoa, std::memory_order_relaxed);
         stats->template_txs.fetch_add(cnt_tmpl, std::memory_order_relaxed);
-        stats->concrete_eval_txs.fetch_add(
-            cnt_ceval, std::memory_order_relaxed);
+        stats->router_spec_txs.fetch_add(cnt_rspec, std::memory_order_relaxed);
         stats->cache_miss_inf_txs.fetch_add(
             cnt_cmiss, std::memory_order_relaxed);
         stats->analysis_inf_txs.fetch_add(cnt_ainf, std::memory_order_relaxed);
@@ -5488,7 +6314,7 @@ std::string StaticFootprintStats::format() const
     uint64_t const pred = predicted_txs.load(std::memory_order_relaxed);
     uint64_t const eoa = eoa_txs.load(std::memory_order_relaxed);
     uint64_t const tmpl = template_txs.load(std::memory_order_relaxed);
-    uint64_t const ceval = concrete_eval_txs.load(std::memory_order_relaxed);
+    uint64_t const rspec = router_spec_txs.load(std::memory_order_relaxed);
     uint64_t const cmiss = cache_miss_inf_txs.load(std::memory_order_relaxed);
     uint64_t const ainf = analysis_inf_txs.load(std::memory_order_relaxed);
     uint64_t const ns = analyze_ns.load(std::memory_order_relaxed);
@@ -5498,14 +6324,14 @@ std::string StaticFootprintStats::format() const
     double const pct = 100.0 * static_cast<double>(pred) /
                        static_cast<double>(std::max<uint64_t>(1u, tot));
     std::string out = std::format(
-        ",static_fp=[predicted={}/{} ({:.2f}%),eoa={},tmpl={},ceval={},"
+        ",static_fp=[predicted={}/{} ({:.2f}%),eoa={},tmpl={},rspec={},"
         "cache_miss_inf={},analysis_inf={},inst_time={:.3f}s",
         pred,
         tot,
         pct,
         eoa,
         tmpl,
-        ceval,
+        rspec,
         cmiss,
         ainf,
         static_cast<double>(ns) * 1e-9);

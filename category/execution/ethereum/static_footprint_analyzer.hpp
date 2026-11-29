@@ -24,13 +24,16 @@
 #include <ankerl/unordered_dense.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -40,6 +43,12 @@ class BlockState;
 class TrieDb;
 struct BlockHeader;
 struct Transaction;
+
+enum class StaticAnalysisMode : uint8_t
+{
+    Phase1Base = 0,
+    Phase1Routers = 1,
+};
 
 inline constexpr uint16_t STATIC_EXPR_INVALID = 0xFFFFu;
 
@@ -89,6 +98,7 @@ enum class StaticExprOp : uint8_t
     AddMod = 41,
     MulMod = 42,
     Select = 43,
+    OpaqueSym = 44,
 };
 
 struct StaticExprNode
@@ -152,10 +162,24 @@ struct StaticSubCallEffect
     uint32_t known_input_size{0};
 };
 
+struct StaticCalldataSpec
+{
+    uint32_t exact_cd_size{0};
+    uint16_t head_off{0};
+    uint16_t rel_off{0};
+    uint16_t elem_len{0};
+    uint16_t pad{0};
+    uint32_t summary_idx{0};
+};
+static_assert(sizeof(StaticCalldataSpec) == 16);
+
 struct StaticSelectorSummary
 {
     bool is_infinite{true};
     bool needs_concrete_eval{false};
+    int8_t self_multicall_arg_idx{-1};
+    uint16_t spec_count{0};
+    uint32_t spec_start{0};
     std::vector<StaticExprNode> exprs{};
     std::vector<StaticKeccakSlice> keccak_slices{};
     std::vector<StaticAcctEffect> acct_effects{};
@@ -182,6 +206,7 @@ struct StaticContractSummary
     uint32_t unmatched_selector_idx{0};
     std::vector<StaticSelectorMapEntry> selectors{};
     std::vector<StaticSelectorSummary> summaries{};
+    std::vector<StaticCalldataSpec> calldata_specs{};
     std::vector<uint8_t> bytecode{};
     std::shared_ptr<StaticContractRuntimeCache> runtime_cache{};
 
@@ -199,7 +224,8 @@ struct StaticContractSummary
 };
 
 [[nodiscard]] StaticContractSummary analyze_contract_bytecode(
-    bytes32_t const &code_hash, std::span<uint8_t const> bytecode);
+    bytes32_t const &code_hash, std::span<uint8_t const> bytecode,
+    StaticAnalysisMode mode = StaticAnalysisMode::Phase1Routers);
 
 struct Bytes32Hash
 {
@@ -214,6 +240,7 @@ struct Bytes32Hash
 
 class StaticSummaryStore final
 {
+    StaticAnalysisMode mode_{StaticAnalysisMode::Phase1Routers};
     ankerl::unordered_dense::map<bytes32_t, uint32_t, Bytes32Hash>
         preloaded_index_{};
     std::vector<StaticContractSummary> preloaded_summaries_{};
@@ -228,13 +255,44 @@ class StaticSummaryStore final
         bytes32_t, std::shared_ptr<StaticContractSummary const>, Bytes32Hash>
         dynamic_cache_{};
 
+    mutable std::mutex async_mutex_{};
+    mutable std::condition_variable async_cv_{};
+    mutable std::vector<std::pair<bytes32_t, std::vector<uint8_t>>>
+        async_queue_{};
+    mutable ankerl::unordered_dense::map<bytes32_t, uint8_t, Bytes32Hash>
+        async_seen_{};
+    mutable ankerl::unordered_dense::set<bytes32_t, Bytes32Hash>
+        async_queued_{};
+    mutable bool async_stop_{false};
+    std::vector<std::thread> async_workers_{};
+
+    void start_async_workers(unsigned num_workers = 1);
+    void stop_async_workers() noexcept;
+
 public:
-    StaticSummaryStore() = default;
+    explicit StaticSummaryStore(
+        StaticAnalysisMode mode = StaticAnalysisMode::Phase1Routers) noexcept
+        : mode_{mode}
+    {
+    }
     explicit StaticSummaryStore(std::filesystem::path const &path);
     ~StaticSummaryStore();
 
     StaticSummaryStore(StaticSummaryStore const &) = delete;
     StaticSummaryStore &operator=(StaticSummaryStore const &) = delete;
+
+    [[nodiscard]] StaticAnalysisMode mode() const noexcept
+    {
+        return mode_;
+    }
+
+    [[nodiscard]] bool has_async_workers() const noexcept
+    {
+        return !async_workers_.empty();
+    }
+
+    void enqueue_async_analyze(
+        bytes32_t const &code_hash, std::span<uint8_t const> bytecode) const;
 
     void insert_preloaded(StaticContractSummary &&summary);
     void save_to_file(std::filesystem::path const &path) const;
@@ -259,7 +317,8 @@ public:
 size_t build_static_summary_file(
     std::filesystem::path const &out_path,
     std::filesystem::path const &snapshot_code_path, TrieDb *triedb,
-    unsigned num_threads);
+    unsigned num_threads,
+    StaticAnalysisMode mode = StaticAnalysisMode::Phase1Routers);
 
 struct StaticFootprintStats
 {
@@ -267,6 +326,7 @@ struct StaticFootprintStats
     std::atomic<uint64_t> predicted_txs{0};
     std::atomic<uint64_t> eoa_txs{0};
     std::atomic<uint64_t> template_txs{0};
+    std::atomic<uint64_t> router_spec_txs{0};
     std::atomic<uint64_t> concrete_eval_txs{0};
     std::atomic<uint64_t> cache_miss_inf_txs{0};
     std::atomic<uint64_t> analysis_inf_txs{0};
@@ -281,6 +341,7 @@ struct StaticFootprintStats
         predicted_txs.store(0, std::memory_order_relaxed);
         eoa_txs.store(0, std::memory_order_relaxed);
         template_txs.store(0, std::memory_order_relaxed);
+        router_spec_txs.store(0, std::memory_order_relaxed);
         concrete_eval_txs.store(0, std::memory_order_relaxed);
         cache_miss_inf_txs.store(0, std::memory_order_relaxed);
         analysis_inf_txs.store(0, std::memory_order_relaxed);

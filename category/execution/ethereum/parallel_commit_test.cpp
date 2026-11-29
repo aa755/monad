@@ -2437,3 +2437,702 @@ TYPED_TEST(
     std::filesystem::remove(fp_path);
     std::filesystem::remove(sum_path);
 }
+
+TYPED_TEST(
+    TraitsTest, Phase1VariantAVsVariantBRouterSelectAndMulticallDifferential)
+{
+    using Trait = typename TestFixture::Trait;
+
+    Address const beneficiary = make_addr(0x8099);
+    Address const token_a_addr = make_addr(0x8010);
+    Address const token_b_addr = make_addr(0x8020);
+    Address const fee_owner_addr = make_addr(0x8030);
+    Address const router_addr = make_addr(0x8040);
+
+    // 1. USDT-like token (token_a_addr & token_b_addr):
+    // Selector 0xa9059cbb: FIRST writes SSTORE(keccak256(CALLER, 2), 1) and
+    // SSTORE(keccak256(to, 2), 1), THEN SLOADs Const(0) (`owner`) and writes
+    // SSTORE(keccak256(owner, 2), 1), returning 32-byte `true`!
+    byte_string usdt_code{};
+    {
+        auto op = [&](uint8_t b) { usdt_code.push_back(b); };
+        auto push1 = [&](uint8_t v) {
+            op(0x60);
+            op(v);
+        };
+        auto push4 = [&](uint32_t v) {
+            op(0x63);
+            op(static_cast<uint8_t>((v >> 24) & 0xff));
+            op(static_cast<uint8_t>((v >> 16) & 0xff));
+            op(static_cast<uint8_t>((v >> 8) & 0xff));
+            op(static_cast<uint8_t>(v & 0xff));
+        };
+        push1(0x00);
+        op(0x35);
+        push1(0xe0);
+        op(0x1c);
+        push4(0xa9059cbbu);
+        op(0x14);
+        size_t const j_ok = usdt_code.size();
+        push1(0x00);
+        op(0x57);
+        push1(0x00);
+        push1(0x00);
+        op(0xfd); // REVERT
+
+        usdt_code[j_ok + 1] = static_cast<uint8_t>(usdt_code.size());
+        op(0x5b); // JUMPDEST
+        // SSTORE(keccak256(CALLER, 2), 7)
+        op(0x33);
+        push1(0x00);
+        op(0x52);
+        push1(0x02);
+        push1(0x20);
+        op(0x52);
+        push1(0x07);
+        push1(0x40);
+        push1(0x00);
+        op(0x20);
+        op(0x55);
+        // SSTORE(keccak256(to, 2), 8)
+        push1(0x04);
+        op(0x35);
+        push1(0x00);
+        op(0x52);
+        push1(0x08);
+        push1(0x40);
+        push1(0x00);
+        op(0x20);
+        op(0x55);
+        // SLOAD(Const(0)) AFTER keccak SSTOREs -> SSTORE(keccak256(owner, 2), 9)
+        push1(0x00);
+        op(0x54);
+        push1(0x00);
+        op(0x52);
+        push1(0x09);
+        push1(0x40);
+        push1(0x00);
+        op(0x20);
+        op(0x55);
+        // Return 32-byte 1
+        push1(0x01);
+        push1(0x00);
+        op(0x52);
+        push1(0x20);
+        push1(0x00);
+        op(0xf3);
+    }
+    auto const usdt_hash = to_bytes(keccak256(usdt_code));
+    auto const usdt_icode = vm::make_shared_intercode(usdt_code);
+
+    // 2. Router + Multicall contract:
+    // - Selector 0x38ed1739(amountIn, amountOutMin, address[] path, to, deadline):
+    //   Reads path offset at cd[68], length at cd[4 + rel_off], loops over
+    //   elements, sorts (path[0], path[1]) via LT diamond -> t0, t1, calls
+    //   t0.transfer(to, 1), bumps mem[0x40] by aligned RETURNDATASIZE, then
+    //   allocates from mem[0x40] (`sym_rel_mem`) to call t1.transfer(to, 1)!
+    // - Selector 0xac9650d8 `multicall(bytes[])`:
+    //   Loops i = 0 .. K-1 executing DELEGATECALL(GAS, ADDRESS, slice, len, 0, 0).
+    byte_string router_code{};
+    {
+        auto op = [&](uint8_t b) { router_code.push_back(b); };
+        auto push1 = [&](uint8_t v) {
+            op(0x60);
+            op(v);
+        };
+        auto push2 = [&](uint16_t v) {
+            op(0x61);
+            op(static_cast<uint8_t>((v >> 8) & 0xff));
+            op(static_cast<uint8_t>(v & 0xff));
+        };
+        auto patch2 = [&](size_t pos, size_t target) {
+            router_code[pos + 1] = static_cast<uint8_t>((target >> 8) & 0xff);
+            router_code[pos + 2] = static_cast<uint8_t>(target & 0xff);
+        };
+        auto push4 = [&](uint32_t v) {
+            op(0x63);
+            op(static_cast<uint8_t>((v >> 24) & 0xff));
+            op(static_cast<uint8_t>((v >> 16) & 0xff));
+            op(static_cast<uint8_t>((v >> 8) & 0xff));
+            op(static_cast<uint8_t>(v & 0xff));
+        };
+
+        // MSTORE(0x40, 0x80)
+        push1(0x80);
+        push1(0x40);
+        op(0x52);
+
+        // Selector load: SHR(224, CALLDATALOAD(0))
+        push1(0x00);
+        op(0x35);
+        push1(0xe0);
+        op(0x1c);
+        op(0x80); // DUP1
+        push4(0x38ed1739u);
+        op(0x14);
+        size_t const j_swap = router_code.size();
+        push2(0);
+        op(0x57);
+
+        push4(0xac9650d8u);
+        op(0x14);
+        size_t const j_multi = router_code.size();
+        push2(0);
+        op(0x57);
+
+        push1(0x00);
+        push1(0x00);
+        op(0xfd);
+
+        // --- swap(amountIn, amountOutMin, path, to, deadline) ---
+        patch2(j_swap, router_code.size());
+        op(0x5b); // JUMPDEST
+        op(0x50); // pop selector
+        // Read all 5 static head words so tuple head size (160) is observed:
+        push1(0x04);
+        op(0x35);
+        op(0x50);
+        push1(0x24);
+        op(0x35);
+        op(0x50);
+        push1(0x64);
+        op(0x35); // `to` on stack!
+        push1(0x84);
+        op(0x35);
+        op(0x50);
+
+        // base = 4 + CALLDATALOAD(68); len = CALLDATALOAD(base)
+        push1(0x44);
+        op(0x35);
+        push1(0x04);
+        op(0x01); // stack: [to, arr_base]
+        op(0x80);
+        op(0x35); // stack: [to, arr_base, len]
+
+        // Copy loop: i = 0; while (i < len) { mem[0x80 + 32*i] = cd[arr_base + 32 + 32*i]; ++i; }
+        push1(0x00); // stack: [to, arr_base, len, i]
+        size_t const loop_hdr = router_code.size();
+        op(0x5b);
+        op(0x81); // DUP2 (len)
+        op(0x81); // DUP2 (i)
+        op(0x10); // LT(i, len)
+        op(0x15); // ISZERO
+        size_t const j_loop_exit = router_code.size();
+        push2(0);
+        op(0x57);
+
+        // offset = i * 32
+        op(0x80);
+        push1(0x05);
+        op(0x1b); // i << 5
+        // val = cd[arr_base + 32 + (i<<5)]
+        op(0x80);
+        op(0x84); // DUP5 (arr_base)
+        push1(0x20);
+        op(0x01);
+        op(0x01);
+        op(0x35); // stack: [to, arr_base, len, i, off, elem]
+        op(0x90); // SWAP1 -> [..., elem, off]
+        push1(0x80);
+        op(0x01); // 0x80 + off
+        op(0x52); // MSTORE(0x80 + off, elem)
+
+        push1(0x01);
+        op(0x01); // i + 1
+        push2(static_cast<uint16_t>(loop_hdr));
+        op(0x56); // JUMP
+
+        patch2(j_loop_exit, router_code.size());
+        op(0x5b);
+        op(0x50); // pop i
+        op(0x50); // pop len
+        op(0x50); // pop arr_base -> stack: [to]
+        push2(0x0100);
+        push1(0x40);
+        op(0x52); // mem[0x40] = 0x100
+
+        // Load a = mem[0x80], b = mem[0xa0], sort via LT(a, b) diamond:
+        push1(0x80);
+        op(0x51); // a
+        push1(0xa0);
+        op(0x51); // b -> stack: [to, a, b]
+        op(0x80); // DUP1 (b)
+        op(0x82); // DUP3 (a)
+        op(0x10); // LT(a, b)
+        size_t const j_sorted = router_code.size();
+        push2(0);
+        op(0x57);
+        // False arm (a >= b): swap so stack becomes [to, b, a]
+        op(0x90); // SWAP1
+        patch2(j_sorted, router_code.size());
+        op(0x5b); // Join! Stack: [to, t0, t1]
+
+        // Call 1: t0.transfer(to, 1) at mem[0x100..0x144], then bump mem[0x40] by RETURNDATASIZE!
+        push4(0xa9059cbbu);
+        push1(0xe0);
+        op(0x1b);
+        push2(0x0100);
+        op(0x52);
+        op(0x82); // DUP3 (to)
+        push2(0x0104);
+        op(0x52);
+        push1(0x01);
+        push2(0x0124);
+        op(0x52);
+        push1(0x00);
+        push1(0x00);
+        push1(0x44);
+        push2(0x0100);
+        push1(0x00);
+        op(0x86); // DUP7 (t0)
+        op(0x5a);
+        op(0xf1); // CALL
+        op(0x50); // pop success
+
+        // Copy RETURNDATACOPY(0x0160, 0, RETURNDATASIZE) and MSTORE(0x40, 0x0160 + ((rds + 31) & ~31))!
+        op(0x3d); // RETURNDATASIZE
+        push1(0x00);
+        push2(0x0160);
+        op(0x3e); // RETURNDATACOPY
+        push1(0x1f);
+        op(0x19); // ~31
+        op(0x3d); // RETURNDATASIZE
+        push1(0x1f);
+        op(0x01);
+        op(0x16); // (rds + 31) & ~31
+        push2(0x0160);
+        op(0x01);
+        push1(0x40);
+        op(0x52); // mem[0x40] = sym_base!
+
+        // Call 2: allocate at ptr = MLOAD(0x40) (`sym_rel_mem`) and call t1.transfer(to, 2)!
+        push1(0x40);
+        op(0x51); // ptr -> stack: [to, t0, t1, ptr]
+        push4(0xa9059cbbu);
+        push1(0xe0);
+        op(0x1b);
+        op(0x81); // DUP2 (ptr)
+        op(0x52); // MSTORE(ptr, 0xa9059cbb...)
+        op(0x83); // DUP4 (to)
+        op(0x81); // DUP2 (ptr)
+        push1(0x04);
+        op(0x01);
+        op(0x52); // MSTORE(ptr + 4, to)
+        push1(0x02);
+        op(0x81); // DUP2 (ptr)
+        push1(0x24);
+        op(0x01);
+        op(0x52); // MSTORE(ptr + 36, 2)
+        push1(0x00);
+        push1(0x00);
+        push1(0x44);
+        op(0x83); // DUP4 (ptr)
+        push1(0x00);
+        op(0x86); // DUP7 (t1)
+        op(0x5a);
+        op(0xf1); // CALL
+        op(0x50);
+        op(0x00); // STOP
+
+        // --- multicall(bytes[] data) (0xac9650d8) ---
+        patch2(j_multi, router_code.size());
+        op(0x5b);
+        // arr_base = 4 + cd[4]; cnt = cd[arr_base]; elem_heads = arr_base + 32
+        push1(0x04);
+        op(0x35);
+        push1(0x04);
+        op(0x01); // arr_base
+        op(0x80);
+        op(0x35); // cnt
+        op(0x90);
+        push1(0x20);
+        op(0x01); // stack: [cnt, elem_heads]
+        push1(0x00); // i = 0 -> stack: [cnt, elem_heads, i]
+
+        size_t const mc_hdr = router_code.size();
+        op(0x5b);
+        op(0x82); // DUP3 (cnt)
+        op(0x81); // DUP2 (i)
+        op(0x10); // LT(i, cnt)
+        op(0x15);
+        size_t const j_mc_done = router_code.size();
+        push2(0);
+        op(0x57);
+
+        // e_off = elem_heads + cd[elem_heads + 32*i]
+        op(0x80);
+        push1(0x05);
+        op(0x1b);
+        op(0x82); // elem_heads
+        op(0x01);
+        op(0x35); // rel_i
+        op(0x82); // elem_heads
+        op(0x01); // e_off -> stack: [cnt, elem_heads, i, e_off]
+        op(0x80);
+        op(0x35); // slen -> stack: [cnt, elem_heads, i, e_off, slen]
+        // CALLDATACOPY(0x80, e_off + 32, slen)
+        op(0x80); // slen
+        op(0x82); // e_off
+        push1(0x20);
+        op(0x01); // e_off + 32
+        push1(0x80);
+        op(0x37); // CALLDATACOPY
+        // DELEGATECALL(GAS, ADDRESS, 0x80, slen, 0, 0)
+        push1(0x00);
+        push1(0x00);
+        op(0x82); // slen
+        push1(0x80);
+        op(0x30); // ADDRESS
+        op(0x5a);
+        op(0xf4); // DELEGATECALL
+        op(0x50); // pop success
+        op(0x50); // pop slen
+        op(0x50); // pop e_off
+
+        push1(0x01);
+        op(0x01); // i + 1
+        push2(static_cast<uint16_t>(mc_hdr));
+        op(0x56);
+
+        patch2(j_mc_done, router_code.size());
+        op(0x5b);
+        op(0x00); // STOP
+    }
+    auto const router_hash = to_bytes(keccak256(router_code));
+    auto const router_icode = vm::make_shared_intercode(router_code);
+
+    constexpr size_t NUM_TXS = 3;
+    auto const init_db = [&](TrieDb &tdb) {
+        bytes32_t const owner_val = store_be_as<bytes32_t>(
+            vm::runtime::uint256_from_address(fee_owner_addr));
+        StateDeltas deltas{
+            {beneficiary,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 1_ether, .code_hash = NULL_HASH, .nonce = 1}}}},
+            {token_a_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = usdt_hash, .nonce = 1}},
+                 .storage = {{bytes32_t{}, {bytes32_t{}, owner_val}}}}},
+            {token_b_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = usdt_hash, .nonce = 1}},
+                 .storage = {{bytes32_t{}, {bytes32_t{}, owner_val}}}}},
+            {router_addr,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = router_hash, .nonce = 1}}}},
+            {WITHDRAWAL_REQUEST_ADDRESS,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = SYSTEM_STUB_CODE_HASH, .nonce = 1}}}},
+            {CONSOLIDATION_REQUEST_ADDRESS,
+             StateDelta{
+                 .account =
+                     {std::nullopt,
+                      Account{.balance = 0, .code_hash = SYSTEM_STUB_CODE_HASH, .nonce = 1}}}}};
+        for (size_t i = 0; i < NUM_TXS; ++i) {
+            deltas.emplace(
+                make_addr(0x8100 + i),
+                StateDelta{
+                    .account = {
+                        std::nullopt,
+                        Account{
+                            .balance = 50_ether,
+                            .code_hash = NULL_HASH,
+                            .nonce = 1}}});
+        }
+        commit_sequential(
+            tdb,
+            std::move(deltas),
+            Code{
+                {usdt_hash, usdt_icode},
+                {router_hash, router_icode},
+                {SYSTEM_STUB_CODE_HASH, SYSTEM_STUB_ICODE}},
+            BlockHeader{.number = 0});
+    };
+
+    auto const build_swap_calldata = [&](Address const &p0,
+                                         Address const &p1,
+                                         Address const &recip) {
+        byte_string cd(4 + 256, 0);
+        cd[0] = 0x38;
+        cd[1] = 0xed;
+        cd[2] = 0x17;
+        cd[3] = 0x39;
+        cd[4 + 31] = 10;              // amountIn
+        cd[36 + 31] = 1;              // amountOutMin
+        cd[68 + 31] = 160;            // path rel_off = 160
+        std::memcpy(cd.data() + 100 + 12, recip.bytes, 20);
+        cd[132 + 31] = 99;            // deadline
+        cd[164 + 31] = 2;             // path.length = 2
+        std::memcpy(cd.data() + 196 + 12, p0.bytes, 20);
+        std::memcpy(cd.data() + 228 + 12, p1.bytes, 20);
+        return cd;
+    };
+
+    static constexpr uint64_t BASE_FEE = 10'000'000'000ULL;
+    Block block{};
+    block.header.number = constants::EARLIEST_SUPPORTED_ETH_BLOCK_NUMBER;
+    block.header.beneficiary = beneficiary;
+    block.header.gas_limit = 30'000'000;
+    if constexpr (Trait::eip_1559_header_active()) {
+        block.header.base_fee_per_gas = BASE_FEE;
+    }
+    if constexpr (Trait::eip_4895_active()) {
+        block.withdrawals = std::vector<Withdrawal>{};
+    }
+    if constexpr (Trait::eip_4844_header_active()) {
+        block.header.blob_gas_used = 0;
+        block.header.excess_blob_gas = 0;
+    }
+    if constexpr (Trait::eip_4788_active()) {
+        block.header.parent_beacon_block_root = bytes32_t{};
+    }
+    if constexpr (Trait::eip_7685_active()) {
+        block.header.requests_hash = EMPTY_REQUESTS_HASH;
+    }
+    if constexpr (Trait::eip_7928_active()) {
+        block.header.block_access_list_hash = bytes32_t{};
+    }
+    if constexpr (Trait::eip_7843_active()) {
+        block.header.block_access_list_hash = bytes32_t{};
+        block.header.slot_number = 0;
+    }
+
+    std::vector<Address> senders{
+        make_addr(0x8100), make_addr(0x8101), make_addr(0x8102)};
+    std::vector<std::vector<std::optional<Address>>> const authorities(NUM_TXS);
+    block.transactions.resize(NUM_TXS);
+    {
+        // tx0: direct USDT-like transfer
+        Transaction tx0{
+            .sc = {.signature = {.r = 1, .s = 20}},
+            .nonce = 1,
+            .max_fee_per_gas = BASE_FEE + 2'000'000'000ULL,
+            .gas_limit = 250'000,
+            .value = 0,
+            .to = token_a_addr,
+            .type = Trait::eip_1559_header_active() ? TransactionType::eip1559
+                                                    : TransactionType::legacy,
+            .max_priority_fee_per_gas = 1'000'000'000ULL,
+        };
+        tx0.data = encode_erc20_transfer(make_addr(0x8900), 50);
+
+        // tx1: router swap with unsorted [token_b, token_a] -> exercises LT Select!
+        Transaction tx1 = tx0;
+        tx1.sc.signature.s = 21;
+        tx1.to = router_addr;
+        tx1.data = build_swap_calldata(token_b_addr, token_a_addr, make_addr(0x8901));
+
+        // tx2: router.multicall([swap(a, b, r1), swap(b, a, r2)])!
+        byte_string const sub0 =
+            build_swap_calldata(token_a_addr, token_b_addr, make_addr(0x8902));
+        byte_string const sub1 =
+            build_swap_calldata(token_b_addr, token_a_addr, make_addr(0x8903));
+        // sub0/sub1 are 260 bytes -> padded to 288 bytes each
+        byte_string mc(4 + 32 + 32 + 64 + (32 + 288) * 2, 0);
+        mc[0] = 0xac;
+        mc[1] = 0x96;
+        mc[2] = 0x50;
+        mc[3] = 0xd8;
+        mc[4 + 31] = 32;   // head_off = 32
+        mc[36 + 31] = 2;   // K = 2
+        mc[68 + 31] = 64;  // elem0 rel = 64 (offset 132)
+        uint16_t const rel1 = 64 + 32 + 288; // 384
+        mc[100 + 30] = static_cast<uint8_t>((rel1 >> 8) & 0xff);
+        mc[100 + 31] = static_cast<uint8_t>(rel1 & 0xff);
+        mc[132 + 30] = static_cast<uint8_t>((sub0.size() >> 8) & 0xff);
+        mc[132 + 31] = static_cast<uint8_t>(sub0.size() & 0xff);
+        std::memcpy(mc.data() + 164, sub0.data(), sub0.size());
+        size_t const e1_off = 68 + rel1;
+        mc[e1_off + 30] = static_cast<uint8_t>((sub1.size() >> 8) & 0xff);
+        mc[e1_off + 31] = static_cast<uint8_t>(sub1.size() & 0xff);
+        std::memcpy(mc.data() + e1_off + 32, sub1.data(), sub1.size());
+
+        Transaction tx2 = tx0;
+        tx2.sc.signature.s = 22;
+        tx2.gas_limit = 500'000;
+        tx2.to = router_addr;
+        tx2.data = std::move(mc);
+
+        block.transactions[0] = std::move(tx0);
+        block.transactions[1] = std::move(tx1);
+        block.transactions[2] = std::move(tx2);
+    }
+
+    auto const run_block = [&](TrieDb &tdb) {
+        BlockHashBufferFinalized block_hash_buffer;
+        block_hash_buffer.set(
+            block.header.number - 1, block.header.parent_hash);
+        vm::VM vm;
+        BlockState bs{tdb, vm};
+        BlockMetrics metrics;
+        fiber::PriorityPool pool{4, 16};
+        std::vector<std::vector<CallFrame>> call_frames(NUM_TXS);
+        std::vector<std::unique_ptr<CallTracerBase>> call_tracers;
+        std::vector<std::unique_ptr<trace::StateTracer>> state_tracers;
+        trace::StateTracer system_call_state_tracer{std::monostate{}};
+        for (size_t i = 0; i < NUM_TXS; ++i) {
+            call_tracers.emplace_back(std::make_unique<NoopCallTracer>());
+            state_tracers.emplace_back(
+                std::make_unique<trace::StateTracer>(std::monostate{}));
+        }
+        auto const senders_and_authorities =
+            combine_senders_and_authorities(senders, authorities);
+        ChainContext<Trait> const chain_ctx = [&] {
+            auto const empty = ChainContext<Trait>::debug_empty();
+            if constexpr (is_monad_trait_v<Trait>) {
+                return ChainContext<Trait>{
+                    .grandparent_senders_and_authorities =
+                        empty.grandparent_senders_and_authorities,
+                    .parent_senders_and_authorities =
+                        empty.parent_senders_and_authorities,
+                    .senders_and_authorities = senders_and_authorities,
+                    .senders = senders,
+                    .authorities = authorities};
+            }
+            else {
+                return empty;
+            }
+        }();
+        auto const receipts_res = [&] {
+            if constexpr (is_monad_trait_v<Trait>) {
+                MonadMainnet const chain{};
+                return execute_block<Trait>(
+                    chain,
+                    block,
+                    senders,
+                    authorities,
+                    bs,
+                    block_hash_buffer,
+                    pool.fiber_group(),
+                    metrics,
+                    call_tracers,
+                    state_tracers,
+                    system_call_state_tracer,
+                    chain_ctx,
+                    nullptr);
+            }
+            else {
+                EthereumMainnet const chain{};
+                return execute_block<Trait>(
+                    chain,
+                    block,
+                    senders,
+                    authorities,
+                    bs,
+                    block_hash_buffer,
+                    pool.fiber_group(),
+                    metrics,
+                    call_tracers,
+                    state_tracers,
+                    system_call_state_tracer,
+                    chain_ctx,
+                    nullptr);
+            }
+        }();
+        MONAD_ASSERT(!receipts_res.has_error());
+        bytes32_t const block_id{1};
+        auto [state, code, _] = std::move(bs).release();
+        commit_simple(
+            tdb,
+            *state,
+            code,
+            block_id,
+            BlockHeader{.number = 1},
+            receipts_res.value(),
+            call_frames,
+            senders,
+            block.transactions);
+        tdb.finalize(1, block_id);
+        tdb.set_block_and_prefix(1);
+        return receipts_res.value();
+    };
+
+    auto const fp_path =
+        std::filesystem::temp_directory_path() /
+        ("monad_static_v4ab_ideal_" + std::to_string(::getpid()) + ".bin");
+    mpt::Db raw_seq{std::make_unique<InMemoryMachine>()};
+    TrieDb tdb_seq{raw_seq};
+    init_db(tdb_seq);
+    std::vector<Receipt> seq_receipts;
+    {
+        IdealFootprintWriter writer{fp_path};
+        ScopedParallelCommitConfig const guard{false, nullptr, &writer};
+        seq_receipts = run_block(tdb_seq);
+        writer.flush_header();
+    }
+    for (auto const &r : seq_receipts) {
+        ASSERT_EQ(r.status, 1u);
+    }
+
+    // Variant A (Phase1Base): predicts USDT-like tx0, marks router/multicall inf
+    {
+        auto const sum_a =
+            std::filesystem::temp_directory_path() /
+            ("monad_static_v4a_sum_" + std::to_string(::getpid()) + ".bin");
+        ASSERT_GT(
+            build_static_summary_file(
+                sum_a, {}, &tdb_seq, 2, StaticAnalysisMode::Phase1Base),
+            0u);
+        StaticSummaryStore store_a{sum_a};
+        EXPECT_EQ(store_a.mode(), StaticAnalysisMode::Phase1Base);
+        IdealFootprintReader ideal_a{fp_path};
+
+        mpt::Db raw_a{std::make_unique<InMemoryMachine>()};
+        TrieDb tdb_a{raw_a};
+        init_db(tdb_a);
+        StaticFootprintStats stats_a{};
+        {
+            ScopedParallelCommitConfig const guard{
+                true, nullptr, nullptr, {}, false, &store_a, &ideal_a, &stats_a};
+            auto const rec_a = run_block(tdb_a);
+            ASSERT_EQ(rec_a.size(), seq_receipts.size());
+        }
+        EXPECT_EQ(tdb_a.state_root(), tdb_seq.state_root());
+        EXPECT_EQ(stats_a.soundness_violations.load(), 0u);
+        EXPECT_EQ(stats_a.predicted_txs.load(), 1u);
+        EXPECT_EQ(stats_a.router_spec_txs.load(), 0u);
+        std::filesystem::remove(sum_a);
+    }
+
+    // Variant B (Phase1Routers): predicts ALL 3 txs finitely with 0 violations!
+    {
+        auto const sum_b =
+            std::filesystem::temp_directory_path() /
+            ("monad_static_v4b_sum_" + std::to_string(::getpid()) + ".bin");
+        ASSERT_GT(
+            build_static_summary_file(
+                sum_b, {}, &tdb_seq, 2, StaticAnalysisMode::Phase1Routers),
+            0u);
+        StaticSummaryStore store_b{sum_b};
+        EXPECT_EQ(store_b.mode(), StaticAnalysisMode::Phase1Routers);
+        IdealFootprintReader ideal_b{fp_path};
+
+        mpt::Db raw_b{std::make_unique<InMemoryMachine>()};
+        TrieDb tdb_b{raw_b};
+        init_db(tdb_b);
+        StaticFootprintStats stats_b{};
+        {
+            ScopedParallelCommitConfig const guard{
+                true, nullptr, nullptr, {}, false, &store_b, &ideal_b, &stats_b};
+            auto const rec_b = run_block(tdb_b);
+            ASSERT_EQ(rec_b.size(), seq_receipts.size());
+        }
+        EXPECT_EQ(tdb_b.state_root(), tdb_seq.state_root());
+        EXPECT_EQ(stats_b.soundness_violations.load(), 0u);
+        EXPECT_EQ(stats_b.predicted_txs.load(), 3u);
+        EXPECT_EQ(stats_b.router_spec_txs.load(), 2u);
+        std::filesystem::remove(sum_b);
+    }
+
+    std::filesystem::remove(fp_path);
+}
