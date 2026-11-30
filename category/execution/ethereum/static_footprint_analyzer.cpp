@@ -67,10 +67,6 @@
 
 MONAD_NAMESPACE_BEGIN
 
-struct StaticContractRuntimeCache
-{
-};
-
 namespace
 {
     using vm::compiler::Instruction;
@@ -78,21 +74,32 @@ namespace
     using vm::compiler::basic_blocks::BasicBlocksIR;
     using vm::compiler::basic_blocks::Terminator;
 
+    using BoundInt = unsigned __int128;
+    constexpr BoundInt BOUND_INF = ~BoundInt{0};
+    constexpr BoundInt BOUND_SAFE_MAX = (BoundInt{1} << 96) - 1u;
+    constexpr BoundInt WIDENED_FMP_HI = BoundInt{1} << 84;
+
     constexpr char SUMMARY_FILE_MAGIC[8] = {
-        'M', 'S', 'U', 'M', '_', 'V', '0', '3'};
+        'M', 'S', 'U', 'M', '_', 'V', '0', '7'};
+
+    [[nodiscard]] uint64_t next_summary_store_id() noexcept
+    {
+        static std::atomic<uint64_t> next_id{1};
+        return next_id.fetch_add(1u, std::memory_order_relaxed);
+    }
 
     constexpr size_t STAGE1_BASE_MEM_BYTES = 512;
-    constexpr size_t STAGE1_ROUTER_MEM_BYTES = 1024;
+    constexpr size_t STAGE1_ROUTER_MEM_BYTES = 1536;
     constexpr size_t STAGE1_ROUTER_SPEC_MEM_BYTES = 3072;
-    constexpr size_t SYM_REL_MEM_BYTES = 4096;
-    constexpr size_t MAX_SELECTORS_PER_CONTRACT = 96;
+    constexpr size_t SYM_REL_MEM_BYTES = 1536;
+    constexpr size_t MAX_SELECTORS_PER_CONTRACT = 192;
     constexpr size_t MAX_STAGE1_BASE_STATES = 384;
-    constexpr size_t MAX_STAGE1_ROUTER_STATES = 768;
+    constexpr size_t MAX_STAGE1_ROUTER_STATES = 1024;
     constexpr size_t MAX_STAGE1_BASE_STEPS = 800;
-    constexpr size_t MAX_STAGE1_ROUTER_STEPS = 1600;
+    constexpr size_t MAX_STAGE1_ROUTER_STEPS = 2200;
     constexpr size_t MAX_STAGE1_EXPRS = 4096;
-    constexpr uint32_t MAX_SUBCALL_DEPTH = 5;
-    constexpr uint32_t MAX_SUBCALLS_PER_TX = 20;
+    constexpr uint32_t MAX_SUBCALL_DEPTH = 7;
+    constexpr uint32_t MAX_SUBCALLS_PER_TX = 36;
     constexpr size_t MAX_KECCAK_LEN = 192;
 
     [[nodiscard]] constexpr Address u256_to_address(uint256_t const &v) noexcept
@@ -219,6 +226,7 @@ namespace
     struct CallDataSpecConfig
     {
         bool active{false};
+        bool has_fixed_raw{false};
         uint32_t exact_cd_size{0};
         uint16_t head_off{0};
         uint16_t rel_off{0};
@@ -316,23 +324,209 @@ namespace
         return ranks;
     }
 
+    std::vector<uint8_t>
+    compute_pure_revert_blocks(BasicBlocksIR const &ir, size_t const code_size)
+    {
+        size_t const n = ir.blocks().size();
+        std::vector<uint8_t> pure_rev(n, 0u);
+        if (n == 0) {
+            return pure_rev;
+        }
+
+        std::vector<uint8_t> local_safe(n, 1u);
+        std::vector<int32_t> jump_succ(n, -1);
+        std::vector<int64_t> mini_stk{};
+        mini_stk.reserve(48);
+
+        for (size_t b = 0; b < n; ++b) {
+            auto const &blk = ir.blocks()[b];
+            mini_stk.assign(32, -1);
+            for (Instruction const &ins : blk.instrs) {
+                switch (ins.opcode()) {
+                case OpCode::SLoad:
+                case OpCode::SStore:
+                case OpCode::TLoad:
+                case OpCode::TStore:
+                case OpCode::Balance:
+                case OpCode::SelfBalance:
+                case OpCode::ExtCodeSize:
+                case OpCode::ExtCodeCopy:
+                case OpCode::ExtCodeHash:
+                case OpCode::BlockHash:
+                case OpCode::Call:
+                case OpCode::CallCode:
+                case OpCode::DelegateCall:
+                case OpCode::StaticCall:
+                case OpCode::Create:
+                case OpCode::Create2:
+                case OpCode::CallDataLoad:
+                    local_safe[b] = 0u;
+                    break;
+                case OpCode::Push: {
+                    auto const &imm = ins.immediate_value();
+                    mini_stk.push_back(
+                        (imm <= code_size) ? static_cast<int64_t>(imm) : -1);
+                    break;
+                }
+                case OpCode::Pop:
+                    if (!mini_stk.empty()) {
+                        mini_stk.pop_back();
+                    }
+                    break;
+                case OpCode::Dup:
+                case OpCode::DupN: {
+                    uint8_t const idx = ins.index();
+                    mini_stk.push_back(
+                        (mini_stk.size() >= idx)
+                            ? mini_stk[mini_stk.size() - idx]
+                            : -1);
+                    break;
+                }
+                case OpCode::Swap:
+                case OpCode::SwapN: {
+                    uint8_t const idx = ins.index();
+                    if (mini_stk.size() > idx) {
+                        std::swap(
+                            mini_stk.back(),
+                            mini_stk[mini_stk.size() - 1u - idx]);
+                    }
+                    break;
+                }
+                case OpCode::Exchange: {
+                    auto const [ni, mi] = ins.exchange_indices();
+                    if (mini_stk.size() > std::max(ni, mi)) {
+                        std::swap(
+                            mini_stk[mini_stk.size() - 1u - ni],
+                            mini_stk[mini_stk.size() - 1u - mi]);
+                    }
+                    break;
+                }
+                case OpCode::MStore:
+                case OpCode::MStore8:
+                case OpCode::MCopy:
+                case OpCode::CallDataCopy:
+                case OpCode::CodeCopy:
+                case OpCode::ReturnDataCopy:
+                case OpCode::Log: {
+                    for (uint8_t k = 0;
+                         k < ins.stack_args() && !mini_stk.empty();
+                         ++k) {
+                        mini_stk.pop_back();
+                    }
+                    break;
+                }
+                default: {
+                    for (uint8_t k = 0;
+                         k < ins.stack_args() && !mini_stk.empty();
+                         ++k) {
+                        mini_stk.pop_back();
+                    }
+                    mini_stk.push_back(-1);
+                    break;
+                }
+                }
+                if (!local_safe[b]) {
+                    break;
+                }
+            }
+            if (!local_safe[b]) {
+                continue;
+            }
+            if ((blk.terminator == Terminator::Jump ||
+                 blk.terminator == Terminator::JumpI) &&
+                !mini_stk.empty() && mini_stk.back() >= 0) {
+                auto const jit = ir.jump_dests().find(
+                    static_cast<vm::compiler::byte_offset>(
+                        static_cast<uint64_t>(mini_stk.back())));
+                if (jit != ir.jump_dests().end() && jit->second < n) {
+                    jump_succ[b] = static_cast<int32_t>(jit->second);
+                }
+            }
+        }
+
+        bool changed = false;
+        for (size_t b = 0; b < n; ++b) {
+            if (!local_safe[b]) {
+                continue;
+            }
+            auto const term = ir.blocks()[b].terminator;
+            if (term == Terminator::Revert ||
+                term == Terminator::InvalidInstruction) {
+                pure_rev[b] = 1u;
+                changed = true;
+            }
+        }
+        while (changed) {
+            changed = false;
+            for (size_t b = 0; b < n; ++b) {
+                if (pure_rev[b] || !local_safe[b]) {
+                    continue;
+                }
+                auto const &blk = ir.blocks()[b];
+                if (blk.terminator == Terminator::FallThrough &&
+                    blk.fallthrough_dest < n &&
+                    pure_rev[blk.fallthrough_dest]) {
+                    pure_rev[b] = 1u;
+                    changed = true;
+                }
+                else if (
+                    blk.terminator == Terminator::Jump && jump_succ[b] >= 0 &&
+                    pure_rev[static_cast<size_t>(jump_succ[b])]) {
+                    pure_rev[b] = 1u;
+                    changed = true;
+                }
+                else if (
+                    blk.terminator == Terminator::JumpI && jump_succ[b] >= 0 &&
+                    blk.fallthrough_dest < n &&
+                    pure_rev[blk.fallthrough_dest] &&
+                    pure_rev[static_cast<size_t>(jump_succ[b])]) {
+                    pure_rev[b] = 1u;
+                    changed = true;
+                }
+            }
+        }
+        return pure_rev;
+    }
+
+    struct SymRelArena
+    {
+        uint16_t base_expr{STATIC_EXPR_INVALID};
+        std::vector<SymByte> cells{};
+
+        bool operator==(SymRelArena const &) const noexcept = default;
+    };
+
     struct Stage1State
     {
         std::vector<uint16_t> stack{};
         std::vector<SymByte> mem{};
-        std::vector<SymByte> sym_rel_mem{};
-        uint16_t sym_base_expr{STATIC_EXPR_INVALID};
+        std::array<SymRelArena, 2> sym_arenas{};
         uint16_t last_rds_expr{STATIC_EXPR_INVALID};
         bool has_forwarded_calldata{false};
         bool saw_arbitrary_write_or_call{false};
         bool saw_keccak_sstore{false};
+        bool saw_loop_join{false};
         uint64_t const_written_mask{0};
-        uint16_t forward_dest_off{0};
+        uint16_t forward_dest_expr{STATIC_EXPR_INVALID};
         uint16_t forward_src_off{0};
+        uint16_t forward_prefix_end{0};
+        uint16_t forward_src_expr{STATIC_EXPR_INVALID};
+        uint16_t forward_len_expr{STATIC_EXPR_INVALID};
         bool path_valid{true};
         uint8_t num_path_lits{0};
         std::array<PathLit, 16> path_lits{};
+        std::array<uint8_t, 32> call_site_visits{};
     };
+
+    void clear_forwarded_calldata(Stage1State &st) noexcept
+    {
+        st.has_forwarded_calldata = false;
+        st.forward_dest_expr = STATIC_EXPR_INVALID;
+        st.forward_src_off = 0;
+        st.forward_prefix_end = 0;
+        st.forward_src_expr = STATIC_EXPR_INVALID;
+        st.forward_len_expr = STATIC_EXPR_INVALID;
+    }
 
     struct Stage1Builder
     {
@@ -345,20 +539,24 @@ namespace
         bool enable_router_templates{false};
         std::vector<uint32_t> const *rpo_ranks{nullptr};
         CallDataSpecConfig const *cd_spec{nullptr};
+        std::vector<uint8_t> const *pure_revert_blks{nullptr};
         size_t mem_bytes{STAGE1_BASE_MEM_BYTES};
 
         StaticSelectorSummary sum{};
-        std::vector<uint64_t> expr_lo{};
-        std::vector<uint64_t> expr_hi{};
+        std::vector<BoundInt> expr_lo{};
+        std::vector<BoundInt> expr_hi{};
         uint32_t next_opaque_id{1};
-        uint64_t pending_opaque_lo{0};
-        uint64_t pending_opaque_hi{UINT64_MAX};
+        BoundInt pending_opaque_lo{0};
+        BoundInt pending_opaque_hi{BOUND_INF};
         uint16_t zero_id{STATIC_EXPR_INVALID};
         uint16_t one_id{STATIC_EXPR_INVALID};
-        bool saw_calldata_branch{false};
+        uint16_t opaque_keccak_id{STATIC_EXPR_INVALID};
+        uint16_t opaque_unknown_id{STATIC_EXPR_INVALID};
         std::vector<uint256_t> const_written_slots{};
+        std::vector<uint32_t> all_call_pcs{};
         std::vector<uint16_t> dynamic_head_offsets{};
         uint16_t min_tuple_bytes{0};
+        bool used_poison_abort{false};
 
         Stage1Builder(
             BasicBlocksIR const &ir_, std::span<uint8_t const> const bc,
@@ -367,7 +565,8 @@ namespace
             std::vector<uint32_t> *const disc = nullptr,
             bool const router_tmpls = false,
             std::vector<uint32_t> const *const rpo = nullptr,
-            CallDataSpecConfig const *const spec = nullptr)
+            CallDataSpecConfig const *const spec = nullptr,
+            std::vector<uint8_t> const *const pure_rev = nullptr)
             : ir{ir_}
             , bytecode{bc}
             , mode{m}
@@ -377,6 +576,7 @@ namespace
             , enable_router_templates{router_tmpls}
             , rpo_ranks{rpo}
             , cd_spec{spec}
+            , pure_revert_blks{pure_rev}
             , mem_bytes{
                   (spec != nullptr && spec->active)
                       ? STAGE1_ROUTER_SPEC_MEM_BYTES
@@ -384,9 +584,16 @@ namespace
                                       : STAGE1_BASE_MEM_BYTES)}
         {
             sum.is_infinite = false;
-            sum.needs_concrete_eval = false;
             zero_id = make_const(0);
             one_id = make_const(1);
+            pending_opaque_lo = 0;
+            pending_opaque_hi = BOUND_INF;
+            opaque_keccak_id = push_node(
+                StaticExprNode{.op = StaticExprOp::OpaqueSym, .imm = 0});
+            pending_opaque_lo = 0;
+            pending_opaque_hi = BOUND_INF;
+            opaque_unknown_id = push_node(
+                StaticExprNode{.op = StaticExprOp::OpaqueSym, .imm = 0});
         }
 
         [[nodiscard]] bool is_const(uint16_t const id) const noexcept
@@ -455,10 +662,89 @@ namespace
             return false;
         }
 
-        // O(1) lookup via node.pad bit computed incrementally in push_node()!
+        [[nodiscard]] bool is_top4_masked_expr(uint16_t const x) const noexcept
+        {
+            if (x == STATIC_EXPR_INVALID) {
+                return false;
+            }
+            auto const &xe = sum.exprs[x];
+            uint256_t const top4 = uint256_t{0xffffffffULL} << 224;
+            return xe.op == StaticExprOp::And &&
+                   ((is_calldata_zero_load(xe.a) && is_const(xe.b) &&
+                     const_val(xe.b) == top4) ||
+                    (is_calldata_zero_load(xe.b) && is_const(xe.a) &&
+                     const_val(xe.a) == top4));
+        }
+
+        [[nodiscard]] bool is_cds_minus_const(
+            uint16_t const len_e, uint64_t const src) const noexcept
+        {
+            if (len_e == STATIC_EXPR_INVALID) {
+                return false;
+            }
+            auto const &le = sum.exprs[len_e];
+            if (src == 0u) {
+                return le.op == StaticExprOp::CallDataSize;
+            }
+            if (le.op == StaticExprOp::Sub && le.a != STATIC_EXPR_INVALID &&
+                sum.exprs[le.a].op == StaticExprOp::CallDataSize &&
+                is_const(le.b) && const_val(le.b) == src) {
+                return true;
+            }
+            uint256_t const neg_src = ~uint256_t{src - 1u};
+            if (le.op == StaticExprOp::Add) {
+                if (le.a != STATIC_EXPR_INVALID &&
+                    sum.exprs[le.a].op == StaticExprOp::CallDataSize &&
+                    is_const(le.b) && const_val(le.b) == neg_src) {
+                    return true;
+                }
+                if (le.b != STATIC_EXPR_INVALID &&
+                    sum.exprs[le.b].op == StaticExprOp::CallDataSize &&
+                    is_const(le.a) && const_val(le.a) == neg_src) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // O(1) lookup via node.pad bits computed incrementally in push_node()!
         [[nodiscard]] bool depends_on_calldata(uint16_t const id) const noexcept
         {
-            return id != STATIC_EXPR_INVALID && sum.exprs[id].pad != 0u;
+            return id != STATIC_EXPR_INVALID && (sum.exprs[id].pad & 1u) != 0u;
+        }
+
+        [[nodiscard]] bool is_nondet_expr(uint16_t const id) const noexcept
+        {
+            return id != STATIC_EXPR_INVALID && (sum.exprs[id].pad & 2u) != 0u;
+        }
+
+        [[nodiscard]] bool is_keccak_slot_expr(uint16_t const id) const noexcept
+        {
+            if (id == STATIC_EXPR_INVALID) {
+                return false;
+            }
+            if (id == opaque_keccak_id ||
+                sum.exprs[id].op == StaticExprOp::Keccak256) {
+                return true;
+            }
+            if (sum.exprs[id].op == StaticExprOp::Add) {
+                uint16_t const a = sum.exprs[id].a;
+                uint16_t const b = sum.exprs[id].b;
+                uint64_t k = 0;
+                if ((a == opaque_keccak_id ||
+                     (a != STATIC_EXPR_INVALID &&
+                      sum.exprs[a].op == StaticExprOp::Keccak256)) &&
+                    is_const_u64(b, k) && k <= 0xffffULL) {
+                    return true;
+                }
+                if ((b == opaque_keccak_id ||
+                     (b != STATIC_EXPR_INVALID &&
+                      sum.exprs[b].op == StaticExprOp::Keccak256)) &&
+                    is_const_u64(a, k) && k <= 0xffffULL) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         void record_discovered_selector(uint32_t const sel)
@@ -479,6 +765,7 @@ namespace
         uint16_t push_node(StaticExprNode node)
         {
             uint8_t cd_dep = 0u;
+            uint8_t nd_dep = 0u;
             switch (node.op) {
             case StaticExprOp::CallDataLoad:
             case StaticExprOp::CallDataSize:
@@ -486,12 +773,18 @@ namespace
                 break;
             case StaticExprOp::Keccak256:
                 for (uint16_t k = 0; k < node.b; ++k) {
-                    if (depends_on_calldata(
-                            sum.keccak_slices[node.a + k].expr)) {
+                    uint16_t const se = sum.keccak_slices[node.a + k].expr;
+                    if (depends_on_calldata(se)) {
                         cd_dep = 1u;
-                        break;
+                    }
+                    if (is_nondet_expr(se)) {
+                        nd_dep = 2u;
                     }
                 }
+                break;
+            case StaticExprOp::OpaqueSym:
+                cd_dep = 0u;
+                nd_dep = (node.imm == 0) ? 2u : 0u;
                 break;
             case StaticExprOp::Const:
             case StaticExprOp::SelfAddress:
@@ -506,7 +799,6 @@ namespace
             case StaticExprOp::ChainId:
             case StaticExprOp::BaseFee:
             case StaticExprOp::CodeSize:
-            case StaticExprOp::OpaqueSym:
                 cd_dep = 0u;
                 break;
             default:
@@ -515,9 +807,13 @@ namespace
                           depends_on_calldata(node.c))
                              ? 1u
                              : 0u;
+                nd_dep = (is_nondet_expr(node.a) || is_nondet_expr(node.b) ||
+                          is_nondet_expr(node.c))
+                             ? 2u
+                             : 0u;
                 break;
             }
-            node.pad = cd_dep;
+            node.pad = static_cast<uint8_t>(cd_dep | nd_dep);
 
             // Deduplicate against recent + base pool entries (backwards so
             // byte-loop repeats hit in O(1) on the very first check!)
@@ -545,13 +841,25 @@ namespace
                 return STATIC_EXPR_INVALID;
             }
 
-            uint64_t lo = 0;
-            uint64_t hi = UINT64_MAX;
+            BoundInt lo = 0;
+            BoundInt hi = BOUND_INF;
             switch (node.op) {
             case StaticExprOp::Const:
-                if (node.imm <= 0x3fffffffULL) {
-                    lo = hi = static_cast<uint64_t>(node.imm);
+                if (node.imm[2] == 0ULL && node.imm[3] == 0ULL) {
+                    BoundInt const v =
+                        (static_cast<BoundInt>(node.imm[1]) << 64) |
+                        static_cast<BoundInt>(node.imm[0]);
+                    if (v <= BOUND_SAFE_MAX) {
+                        lo = hi = v;
+                    }
                 }
+                break;
+            case StaticExprOp::CallDataSize:
+                lo = (mode == AnalyzeModeKind::KnownSelector ||
+                      mode == AnalyzeModeKind::UnmatchedSelector)
+                         ? BoundInt{4u}
+                         : BoundInt{0u};
+                hi = BoundInt{0x00ffffffULL};
                 break;
             case StaticExprOp::OpaqueSym:
                 lo = pending_opaque_lo;
@@ -560,8 +868,9 @@ namespace
             case StaticExprOp::Add:
                 if (node.a != STATIC_EXPR_INVALID &&
                     node.b != STATIC_EXPR_INVALID &&
-                    expr_hi[node.a] <= 0x3fffffffULL &&
-                    expr_hi[node.b] <= 0x3fffffffULL) {
+                    expr_hi[node.a] <= BOUND_SAFE_MAX &&
+                    expr_hi[node.b] <= BOUND_SAFE_MAX &&
+                    expr_hi[node.a] + expr_hi[node.b] <= BOUND_SAFE_MAX) {
                     lo = expr_lo[node.a] + expr_lo[node.b];
                     hi = expr_hi[node.a] + expr_hi[node.b];
                 }
@@ -569,31 +878,38 @@ namespace
             case StaticExprOp::Sub:
                 if (node.a != STATIC_EXPR_INVALID &&
                     node.b != STATIC_EXPR_INVALID &&
-                    expr_hi[node.a] <= 0x3fffffffULL &&
+                    expr_hi[node.a] <= BOUND_SAFE_MAX &&
                     expr_hi[node.b] <= expr_lo[node.a]) {
                     lo = expr_lo[node.a] - expr_hi[node.b];
                     hi = expr_hi[node.a] - expr_lo[node.b];
                 }
                 break;
+            case StaticExprOp::Div: {
+                uint64_t dv = 0;
+                if (node.a != STATIC_EXPR_INVALID &&
+                    is_const_u64(node.b, dv) && dv > 0ULL &&
+                    expr_hi[node.a] <= BOUND_SAFE_MAX) {
+                    lo = expr_lo[node.a] / dv;
+                    hi = expr_hi[node.a] / dv;
+                }
+                break;
+            }
             case StaticExprOp::Mul:
                 if (node.a != STATIC_EXPR_INVALID &&
                     node.b != STATIC_EXPR_INVALID &&
-                    expr_hi[node.a] <= 0x3fffffffULL &&
-                    expr_hi[node.b] <= 0x3fffffffULL) {
-                    auto const prod_hi =
-                        static_cast<unsigned __int128>(expr_hi[node.a]) *
-                        static_cast<unsigned __int128>(expr_hi[node.b]);
-                    if (prod_hi <= 0x3fffffffULL) {
-                        lo = expr_lo[node.a] * expr_lo[node.b];
-                        hi = static_cast<uint64_t>(prod_hi);
-                    }
+                    expr_hi[node.a] <= BOUND_SAFE_MAX &&
+                    expr_hi[node.b] <= BOUND_SAFE_MAX &&
+                    (expr_hi[node.b] == 0u ||
+                     expr_hi[node.a] <= BOUND_SAFE_MAX / expr_hi[node.b])) {
+                    lo = expr_lo[node.a] * expr_lo[node.b];
+                    hi = expr_hi[node.a] * expr_hi[node.b];
                 }
                 break;
             case StaticExprOp::Shl: {
                 uint64_t sh = 0;
-                if (is_const_u64(node.a, sh) && sh <= 20u &&
+                if (is_const_u64(node.a, sh) && sh <= 32u &&
                     node.b != STATIC_EXPR_INVALID &&
-                    expr_hi[node.b] <= (0x3fffffffULL >> sh)) {
+                    expr_hi[node.b] <= (BOUND_SAFE_MAX >> sh)) {
                     lo = expr_lo[node.b] << sh;
                     hi = expr_hi[node.b] << sh;
                 }
@@ -603,31 +919,32 @@ namespace
                 uint64_t sh = 0;
                 if (is_const_u64(node.a, sh) &&
                     node.b != STATIC_EXPR_INVALID &&
-                    expr_hi[node.b] <= 0x3fffffffULL) {
-                    lo = (sh >= 64u) ? 0ULL : (expr_lo[node.b] >> sh);
-                    hi = (sh >= 64u) ? 0ULL : (expr_hi[node.b] >> sh);
+                    expr_hi[node.b] <= BOUND_SAFE_MAX) {
+                    lo = (sh >= 96u) ? BoundInt{0u} : (expr_lo[node.b] >> sh);
+                    hi = (sh >= 96u) ? BoundInt{0u} : (expr_hi[node.b] >> sh);
                 }
                 break;
             }
             case StaticExprOp::And: {
-                uint64_t const ha = (node.a != STATIC_EXPR_INVALID)
+                BoundInt const ha = (node.a != STATIC_EXPR_INVALID)
                                         ? expr_hi[node.a]
-                                        : UINT64_MAX;
-                uint64_t const hb = (node.b != STATIC_EXPR_INVALID)
+                                        : BOUND_INF;
+                BoundInt const hb = (node.b != STATIC_EXPR_INVALID)
                                         ? expr_hi[node.b]
-                                        : UINT64_MAX;
+                                        : BOUND_INF;
                 lo = 0;
                 hi = std::min(ha, hb);
                 auto const try_align_mask = [&](uint16_t const m_id,
                                                 uint16_t const x_id) {
                     if (!is_const(m_id) || x_id == STATIC_EXPR_INVALID ||
-                        expr_hi[x_id] > 0x3fffffffULL) {
+                        expr_hi[x_id] > BOUND_SAFE_MAX) {
                         return;
                     }
                     uint256_t const inv = ~const_val(m_id);
                     if (inv <= 0xffffULL) {
-                        uint64_t const low_m = static_cast<uint64_t>(inv);
-                        if ((low_m & (low_m + 1ULL)) == 0ULL) {
+                        BoundInt const low_m =
+                            static_cast<BoundInt>(static_cast<uint64_t>(inv));
+                        if ((low_m & (low_m + 1u)) == 0u) {
                             lo = expr_lo[x_id] & ~low_m;
                             hi = expr_hi[x_id] & ~low_m;
                         }
@@ -640,17 +957,26 @@ namespace
             case StaticExprOp::Or:
                 if (node.a != STATIC_EXPR_INVALID &&
                     node.b != STATIC_EXPR_INVALID &&
-                    expr_hi[node.a] <= 0x1fffffffULL &&
-                    expr_hi[node.b] <= 0x1fffffffULL) {
+                    expr_hi[node.a] <= (BOUND_SAFE_MAX >> 1) &&
+                    expr_hi[node.b] <= (BOUND_SAFE_MAX >> 1)) {
                     lo = std::max(expr_lo[node.a], expr_lo[node.b]);
                     hi = expr_hi[node.a] + expr_hi[node.b];
                 }
                 break;
+            case StaticExprOp::IsZero:
+            case StaticExprOp::Lt:
+            case StaticExprOp::Gt:
+            case StaticExprOp::SLt:
+            case StaticExprOp::SGt:
+            case StaticExprOp::Eq:
+                lo = 0;
+                hi = 1;
+                break;
             case StaticExprOp::Select:
                 if (node.b != STATIC_EXPR_INVALID &&
                     node.c != STATIC_EXPR_INVALID &&
-                    expr_hi[node.b] < UINT64_MAX &&
-                    expr_hi[node.c] < UINT64_MAX) {
+                    expr_hi[node.b] <= BOUND_SAFE_MAX &&
+                    expr_hi[node.c] <= BOUND_SAFE_MAX) {
                     lo = std::min(expr_lo[node.b], expr_lo[node.c]);
                     hi = std::max(expr_hi[node.b], expr_hi[node.c]);
                 }
@@ -666,7 +992,7 @@ namespace
             return id;
         }
 
-        uint16_t make_opaque_sym(uint64_t const lo, uint64_t const hi)
+        uint16_t make_opaque_sym(BoundInt const lo, BoundInt const hi)
         {
             pending_opaque_lo = lo;
             pending_opaque_hi = hi;
@@ -697,6 +1023,161 @@ namespace
             return push_node(StaticExprNode{.op = op});
         }
 
+        // Exact 3-valued bit-vector domain: any bit set in `km` has proven
+        // runtime value `(kv & (1 << bit))` across all inputs in `mode`.
+        void try_eval_known_bits(
+            uint16_t const eid, uint256_t &km, uint256_t &kv,
+            uint8_t const depth = 0) const noexcept
+        {
+            km = 0;
+            kv = 0;
+            if (eid == STATIC_EXPR_INVALID || depth > 8u) {
+                return;
+            }
+            auto const &ex = sum.exprs[eid];
+            switch (ex.op) {
+            case StaticExprOp::Const:
+                km = ~uint256_t{0};
+                kv = ex.imm;
+                return;
+            case StaticExprOp::SelfAddress:
+            case StaticExprOp::Caller:
+            case StaticExprOp::Origin:
+            case StaticExprOp::Coinbase:
+                km = ~((uint256_t{1} << 160) - 1u);
+                kv = 0;
+                return;
+            case StaticExprOp::IsZero:
+            case StaticExprOp::Lt:
+            case StaticExprOp::Gt:
+            case StaticExprOp::SLt:
+            case StaticExprOp::SGt:
+            case StaticExprOp::Eq:
+                km = ~uint256_t{1};
+                kv = 0;
+                return;
+            case StaticExprOp::CallDataLoad:
+                if (mode == AnalyzeModeKind::KnownSelector &&
+                    is_calldata_zero_load(eid)) {
+                    km = uint256_t{0xffffffffULL} << 224;
+                    kv = uint256_t{target_selector} << 224;
+                }
+                return;
+            case StaticExprOp::Not: {
+                uint256_t kma = 0, kva = 0;
+                try_eval_known_bits(ex.a, kma, kva, depth + 1u);
+                km = kma;
+                kv = (~kva) & kma;
+                return;
+            }
+            case StaticExprOp::And: {
+                uint256_t kma = 0, kva = 0, kmb = 0, kvb = 0;
+                try_eval_known_bits(ex.a, kma, kva, depth + 1u);
+                try_eval_known_bits(ex.b, kmb, kvb, depth + 1u);
+                uint256_t const o = kva & kvb;
+                uint256_t const z = (kma & ~kva) | (kmb & ~kvb);
+                km = o | z;
+                kv = o;
+                return;
+            }
+            case StaticExprOp::Or: {
+                uint256_t kma = 0, kva = 0, kmb = 0, kvb = 0;
+                try_eval_known_bits(ex.a, kma, kva, depth + 1u);
+                try_eval_known_bits(ex.b, kmb, kvb, depth + 1u);
+                uint256_t const o = kva | kvb;
+                uint256_t const z = (kma & ~kva) & (kmb & ~kvb);
+                km = o | z;
+                kv = o;
+                return;
+            }
+            case StaticExprOp::XOr: {
+                uint256_t kma = 0, kva = 0, kmb = 0, kvb = 0;
+                try_eval_known_bits(ex.a, kma, kva, depth + 1u);
+                try_eval_known_bits(ex.b, kmb, kvb, depth + 1u);
+                km = kma & kmb;
+                kv = (kva ^ kvb) & km;
+                return;
+            }
+            case StaticExprOp::Shl: {
+                if (!is_const(ex.a)) {
+                    return;
+                }
+                auto const &sh_u = const_val(ex.a);
+                if (sh_u >= 256u) {
+                    km = ~uint256_t{0};
+                    kv = 0;
+                    return;
+                }
+                unsigned const sh = static_cast<unsigned>(sh_u);
+                if (sh == 0u) {
+                    try_eval_known_bits(ex.b, km, kv, depth + 1u);
+                    return;
+                }
+                uint256_t kmb = 0, kvb = 0;
+                try_eval_known_bits(ex.b, kmb, kvb, depth + 1u);
+                uint256_t const low_z = (uint256_t{1} << sh) - 1u;
+                km = (kmb << sh) | low_z;
+                kv = kvb << sh;
+                return;
+            }
+            case StaticExprOp::Shr: {
+                if (!is_const(ex.a)) {
+                    return;
+                }
+                auto const &sh_u = const_val(ex.a);
+                if (sh_u >= 256u) {
+                    km = ~uint256_t{0};
+                    kv = 0;
+                    return;
+                }
+                unsigned const sh = static_cast<unsigned>(sh_u);
+                if (sh == 0u) {
+                    try_eval_known_bits(ex.b, km, kv, depth + 1u);
+                    return;
+                }
+                uint256_t kmb = 0, kvb = 0;
+                try_eval_known_bits(ex.b, kmb, kvb, depth + 1u);
+                uint256_t const low_keep = (uint256_t{1} << (256u - sh)) - 1u;
+                km = (kmb >> sh) | ~low_keep;
+                kv = kvb >> sh;
+                return;
+            }
+            case StaticExprOp::Select: {
+                uint256_t kmb = 0, kvb = 0, kmc = 0, kvc = 0;
+                try_eval_known_bits(ex.b, kmb, kvb, depth + 1u);
+                try_eval_known_bits(ex.c, kmc, kvc, depth + 1u);
+                km = kmb & kmc & ~(kvb ^ kvc);
+                kv = kvb & km;
+                return;
+            }
+            default:
+                return;
+            }
+        }
+
+        [[nodiscard]] bool try_eval_known_byte(
+            uint16_t const eid, uint8_t const byte_idx,
+            uint8_t &out_byte) const noexcept
+        {
+            if (eid == STATIC_EXPR_INVALID || byte_idx >= 32u) {
+                return false;
+            }
+            if (is_const(eid)) {
+                auto const wb = store_be_as<bytes32_t>(const_val(eid));
+                out_byte = wb.bytes[byte_idx];
+                return true;
+            }
+            uint256_t km = 0, kv = 0;
+            try_eval_known_bits(eid, km, kv);
+            unsigned const sh = 8u * (31u - byte_idx);
+            uint256_t const bmask = uint256_t{0xffu} << sh;
+            if ((km & bmask) != bmask) {
+                return false;
+            }
+            out_byte = static_cast<uint8_t>((kv >> sh) & 0xffu);
+            return true;
+        }
+
         uint16_t make_calldataload(uint16_t const off_expr)
         {
             if (off_expr == STATIC_EXPR_INVALID) {
@@ -708,7 +1189,7 @@ namespace
             if (cd_spec != nullptr && cd_spec->active) {
                 uint64_t off = 0;
                 if (is_const_u64(off_expr, off)) {
-                    if (!cd_spec->fixed_raw.empty()) {
+                    if (cd_spec->has_fixed_raw) {
                         return make_const(
                             load_calldata_word(cd_spec->fixed_raw, off));
                     }
@@ -735,7 +1216,23 @@ namespace
             if (is_const(a)) {
                 return make_const(eval_unary_u256(op, const_val(a)));
             }
+            if (a == opaque_unknown_id) {
+                return opaque_unknown_id;
+            }
             if (op == StaticExprOp::IsZero) {
+                if (is_selector_expr(a) || is_top4_masked_expr(a)) {
+                    if (mode == AnalyzeModeKind::DiscoverSelectors) {
+                        record_discovered_selector(0u);
+                    }
+                    else if (
+                        mode == AnalyzeModeKind::UnmatchedSelector &&
+                        std::find(
+                            all_known_selectors.begin(),
+                            all_known_selectors.end(),
+                            0u) != all_known_selectors.end()) {
+                        return zero_id;
+                    }
+                }
                 auto const &ae = sum.exprs[a];
                 if (ae.op == StaticExprOp::IsZero &&
                     (ae.a != STATIC_EXPR_INVALID &&
@@ -812,6 +1309,17 @@ namespace
                     sum.exprs[b].op == StaticExprOp::CallDataSize) {
                     return zero_id;
                 }
+                if ((op == StaticExprOp::Lt && is_selector_expr(a) &&
+                     is_const(b) && const_val(b) == 1) ||
+                    (op == StaticExprOp::Gt && is_const(a) &&
+                     const_val(a) == 1 && is_selector_expr(b))) {
+                    if (std::find(
+                            all_known_selectors.begin(),
+                            all_known_selectors.end(),
+                            0u) != all_known_selectors.end()) {
+                        return zero_id;
+                    }
+                }
                 // UnmatchedSelector: Eq(selector_expr, known_sel) == 0!
                 if (op == StaticExprOp::Eq) {
                     if (is_selector_expr(a) && is_const(b) &&
@@ -872,6 +1380,12 @@ namespace
             }
 
             if (mode == AnalyzeModeKind::DiscoverSelectors) {
+                if ((op == StaticExprOp::Lt && is_selector_expr(a) &&
+                     is_const(b) && const_val(b) == 1) ||
+                    (op == StaticExprOp::Gt && is_const(a) &&
+                     const_val(a) == 1 && is_selector_expr(b))) {
+                    record_discovered_selector(0u);
+                }
                 if (op == StaticExprOp::Eq || op == StaticExprOp::Sub ||
                     op == StaticExprOp::XOr) {
                     if (is_selector_expr(a) && is_const(b) &&
@@ -912,7 +1426,9 @@ namespace
                 }
             }
 
-            // Algebraic identities common in Solidity ABI decoding:
+            bool const det_ab = !is_nondet_expr(a) && !is_nondet_expr(b);
+
+            // Algebraic identities common in Solidity ABI decoding & packing:
             if (op == StaticExprOp::Add) {
                 if (a == zero_id) {
                     return b;
@@ -921,14 +1437,25 @@ namespace
                     return a;
                 }
             }
+            if (op == StaticExprOp::Mul) {
+                if (a == zero_id || b == zero_id) {
+                    return zero_id;
+                }
+                if (a == one_id) {
+                    return b;
+                }
+                if (b == one_id) {
+                    return a;
+                }
+            }
             if (op == StaticExprOp::Sub) {
                 if (b == zero_id) {
                     return a;
                 }
-                if (a == b) {
+                if (det_ab && a == b) {
                     return zero_id;
                 }
-                if (sum.exprs[a].op == StaticExprOp::Add) {
+                if (det_ab && sum.exprs[a].op == StaticExprOp::Add) {
                     if (sum.exprs[a].a == b) {
                         return sum.exprs[a].b;
                     }
@@ -967,7 +1494,7 @@ namespace
                     }
                 }
                 // Bitwise identity (exact for all uint256): x - (x & c) == x & ~c
-                if (sum.exprs[b].op == StaticExprOp::And) {
+                if (det_ab && sum.exprs[b].op == StaticExprOp::And) {
                     if (sum.exprs[b].a == a && is_const(sum.exprs[b].b)) {
                         return make_binary(
                             StaticExprOp::And,
@@ -989,38 +1516,104 @@ namespace
                 if (b == zero_id) {
                     return a;
                 }
-                if (a == b) {
+                if (det_ab && a == b) {
                     return a;
+                }
+                if (det_ab && sum.exprs[a].op == StaticExprOp::And &&
+                    sum.exprs[b].op == StaticExprOp::And) {
+                    uint16_t xa = STATIC_EXPR_INVALID, xb = STATIC_EXPR_INVALID;
+                    uint256_t ma = 0, mb = 0;
+                    if (is_const(sum.exprs[a].a)) {
+                        ma = const_val(sum.exprs[a].a);
+                        xa = sum.exprs[a].b;
+                    }
+                    else if (is_const(sum.exprs[a].b)) {
+                        ma = const_val(sum.exprs[a].b);
+                        xa = sum.exprs[a].a;
+                    }
+                    if (is_const(sum.exprs[b].a)) {
+                        mb = const_val(sum.exprs[b].a);
+                        xb = sum.exprs[b].b;
+                    }
+                    else if (is_const(sum.exprs[b].b)) {
+                        mb = const_val(sum.exprs[b].b);
+                        xb = sum.exprs[b].a;
+                    }
+                    if (xa != STATIC_EXPR_INVALID && xa == xb) {
+                        return make_binary(
+                            StaticExprOp::And, make_const(ma | mb), xa);
+                    }
                 }
             }
             if (op == StaticExprOp::And) {
                 if (a == zero_id || b == zero_id) {
                     return zero_id;
                 }
-                if (a == b) {
+                if (det_ab && a == b) {
                     return a;
                 }
-                uint256_t const low30{0x3fffffffULL};
-                if (is_const(a) && (const_val(a) & low30) == low30 &&
-                    expr_hi[b] <= 0x3fffffffULL) {
+                if (is_const(a) && const_val(a) == ~uint256_t{0}) {
                     return b;
                 }
-                if (is_const(b) && (const_val(b) & low30) == low30 &&
-                    expr_hi[a] <= 0x3fffffffULL) {
+                if (is_const(b) && const_val(b) == ~uint256_t{0}) {
                     return a;
                 }
-                // AND(mask, AND(mask, x)) == AND(mask, x)
-                if (is_const(a) && sum.exprs[b].op == StaticExprOp::And &&
-                    is_const(sum.exprs[b].a) &&
-                    (const_val(a) & const_val(sum.exprs[b].a)) ==
-                        const_val(sum.exprs[b].a)) {
+                uint256_t const low64{0xffffffffffffffffULL};
+                if (is_const(a) && (const_val(a) & low64) == low64 &&
+                    expr_hi[b] <= 0xffffffffffffffffULL) {
                     return b;
                 }
-                if (is_const(b) && sum.exprs[a].op == StaticExprOp::And &&
-                    is_const(sum.exprs[a].b) &&
-                    (const_val(b) & const_val(sum.exprs[a].b)) ==
-                        const_val(sum.exprs[a].b)) {
+                if (is_const(b) && (const_val(b) & low64) == low64 &&
+                    expr_hi[a] <= 0xffffffffffffffffULL) {
                     return a;
+                }
+                auto const simplify_const_and =
+                    [&](uint16_t const m_id, uint16_t const x_id) -> uint16_t {
+                    uint256_t const &mask = const_val(m_id);
+                    uint256_t km = 0, kv = 0;
+                    try_eval_known_bits(x_id, km, kv);
+                    if ((mask & ~km) == 0) {
+                        return make_const(kv & mask);
+                    }
+                    auto const &xe = sum.exprs[x_id];
+                    if (xe.op == StaticExprOp::And) {
+                        if (is_const(xe.a)) {
+                            return make_binary(
+                                StaticExprOp::And,
+                                make_const(mask & const_val(xe.a)),
+                                xe.b);
+                        }
+                        if (is_const(xe.b)) {
+                            return make_binary(
+                                StaticExprOp::And,
+                                make_const(mask & const_val(xe.b)),
+                                xe.a);
+                        }
+                    }
+                    if (xe.op == StaticExprOp::Or) {
+                        uint256_t kmp = 0, kvp = 0, kmq = 0, kvq = 0;
+                        try_eval_known_bits(xe.a, kmp, kvp);
+                        if ((mask & ~kmp) == 0 && (kvp & mask) == 0) {
+                            return make_binary(StaticExprOp::And, m_id, xe.b);
+                        }
+                        try_eval_known_bits(xe.b, kmq, kvq);
+                        if ((mask & ~kmq) == 0 && (kvq & mask) == 0) {
+                            return make_binary(StaticExprOp::And, m_id, xe.a);
+                        }
+                    }
+                    return STATIC_EXPR_INVALID;
+                };
+                if (is_const(a)) {
+                    if (uint16_t const s = simplify_const_and(a, b);
+                        s != STATIC_EXPR_INVALID) {
+                        return s;
+                    }
+                }
+                if (is_const(b)) {
+                    if (uint16_t const s = simplify_const_and(b, a);
+                        s != STATIC_EXPR_INVALID) {
+                        return s;
+                    }
                 }
             }
             if ((op == StaticExprOp::Shl || op == StaticExprOp::Shr) &&
@@ -1031,14 +1624,70 @@ namespace
                 b == zero_id) {
                 return zero_id;
             }
-            if (op == StaticExprOp::Shr && expr_hi[b] <= 0x3fffffffULL &&
-                is_const(a) &&
-                (const_val(a) >= 30u ||
-                 (expr_hi[b] >> static_cast<uint64_t>(const_val(a))) == 0ULL)) {
-                return zero_id;
+            if (op == StaticExprOp::Shl && is_const(a)) {
+                auto const &sh_u = const_val(a);
+                if (sh_u >= 256u) {
+                    return zero_id;
+                }
+                unsigned const sh = static_cast<unsigned>(sh_u);
+                uint256_t const keep = (uint256_t{1} << (256u - sh)) - 1u;
+                uint256_t km = 0, kv = 0;
+                try_eval_known_bits(b, km, kv);
+                if ((keep & ~km) == 0) {
+                    return make_const(kv << sh);
+                }
+                if (sum.exprs[b].op == StaticExprOp::Shr &&
+                    is_const(sum.exprs[b].a) &&
+                    const_val(sum.exprs[b].a) == sh_u) {
+                    uint256_t const top_m = ~((uint256_t{1} << sh) - 1u);
+                    return make_binary(
+                        StaticExprOp::And, make_const(top_m), sum.exprs[b].b);
+                }
             }
-            if (op == StaticExprOp::Eq && a == b) {
+            if (op == StaticExprOp::Shr && is_const(a)) {
+                auto const &sh_u = const_val(a);
+                if (sh_u >= 256u) {
+                    return zero_id;
+                }
+                unsigned const sh = static_cast<unsigned>(sh_u);
+                if (expr_hi[b] <= BOUND_SAFE_MAX &&
+                    (sh >= 96u || (expr_hi[b] >> sh) == 0u)) {
+                    return zero_id;
+                }
+                uint256_t const keep = ~((uint256_t{1} << sh) - 1u);
+                uint256_t km = 0, kv = 0;
+                try_eval_known_bits(b, km, kv);
+                if ((keep & ~km) == 0) {
+                    return make_const(kv >> sh);
+                }
+                auto const &be = sum.exprs[b];
+                if (be.op == StaticExprOp::Shl && is_const(be.a) &&
+                    const_val(be.a) == sh_u) {
+                    uint256_t const low_m =
+                        (uint256_t{1} << (256u - sh)) - 1u;
+                    return make_binary(
+                        StaticExprOp::And, make_const(low_m), be.b);
+                }
+                if (be.op == StaticExprOp::Or) {
+                    uint256_t kmp = 0, kvp = 0, kmq = 0, kvq = 0;
+                    try_eval_known_bits(be.a, kmp, kvp);
+                    if ((keep & ~kmp) == 0 && (kvp & keep) == 0) {
+                        return make_binary(StaticExprOp::Shr, a, be.b);
+                    }
+                    try_eval_known_bits(be.b, kmq, kvq);
+                    if ((keep & ~kmq) == 0 && (kvq & keep) == 0) {
+                        return make_binary(StaticExprOp::Shr, a, be.a);
+                    }
+                }
+            }
+            if (det_ab && op == StaticExprOp::Eq && a == b) {
                 return one_id;
+            }
+            if ((a == opaque_unknown_id || b == opaque_unknown_id) &&
+                op != StaticExprOp::And && op != StaticExprOp::Or &&
+                op != StaticExprOp::XOr && op != StaticExprOp::Shl &&
+                op != StaticExprOp::Shr) {
+                return opaque_unknown_id;
             }
 
             if (enable_router_templates &&
@@ -1210,20 +1859,20 @@ namespace
             uint64_t &rel_out) const noexcept
         {
             if (!enable_router_templates || off_e == STATIC_EXPR_INVALID ||
-                is_const(off_e) || expr_hi[off_e] > 0x3fffffffULL) {
+                is_const(off_e) || expr_hi[off_e] > BOUND_SAFE_MAX) {
                 return false;
             }
             auto const &n = sum.exprs[off_e];
             if (n.op == StaticExprOp::Add) {
                 uint64_t r = 0;
                 if (is_const_u64(n.b, r) && !is_const(n.a) &&
-                    r < SYM_REL_MEM_BYTES && expr_hi[n.a] <= 0x3fffffffULL) {
+                    r < SYM_REL_MEM_BYTES && expr_hi[n.a] <= BOUND_SAFE_MAX) {
                     base_out = n.a;
                     rel_out = r;
                     return true;
                 }
                 if (is_const_u64(n.a, r) && !is_const(n.b) &&
-                    r < SYM_REL_MEM_BYTES && expr_hi[n.b] <= 0x3fffffffULL) {
+                    r < SYM_REL_MEM_BYTES && expr_hi[n.b] <= BOUND_SAFE_MAX) {
                     base_out = n.b;
                     rel_out = r;
                     return true;
@@ -1234,117 +1883,463 @@ namespace
             return true;
         }
 
-        static void clear_sym_rel_mem(Stage1State &st) noexcept
+        static void clear_sym_arenas(Stage1State &st) noexcept
         {
-            st.sym_base_expr = STATIC_EXPR_INVALID;
-            st.sym_rel_mem.clear();
+            for (auto &ar : st.sym_arenas) {
+                ar.base_expr = STATIC_EXPR_INVALID;
+                ar.cells.clear();
+            }
         }
 
-        void invalidate_sym_rel_for_const_write(
-            Stage1State &st, uint64_t const off,
-            uint64_t const len) const noexcept
+        [[nodiscard]] static SymRelArena const *
+        find_sym_arena(Stage1State const &st, uint16_t const sym_b) noexcept
         {
-            if (st.sym_base_expr == STATIC_EXPR_INVALID || len == 0 ||
-                st.sym_rel_mem.empty()) {
+            if (sym_b == STATIC_EXPR_INVALID) {
+                return nullptr;
+            }
+            for (auto const &ar : st.sym_arenas) {
+                if (ar.base_expr == sym_b && !ar.cells.empty()) {
+                    return &ar;
+                }
+            }
+            return nullptr;
+        }
+
+        [[nodiscard]] static SymRelArena *
+        alloc_sym_arena(Stage1State &st, uint16_t const sym_b)
+        {
+            for (auto &ar : st.sym_arenas) {
+                if (ar.base_expr == sym_b) {
+                    if (ar.cells.size() != SYM_REL_MEM_BYTES) {
+                        ar.cells.assign(SYM_REL_MEM_BYTES, SymByte{});
+                    }
+                    return &ar;
+                }
+            }
+            for (auto &ar : st.sym_arenas) {
+                if (ar.base_expr == STATIC_EXPR_INVALID) {
+                    ar.base_expr = sym_b;
+                    ar.cells.assign(SYM_REL_MEM_BYTES, SymByte{});
+                    return &ar;
+                }
+            }
+            // LRU evict slot 0, keep slot 1 as slot 0, allocate slot 1:
+            st.sym_arenas[0] = std::move(st.sym_arenas[1]);
+            st.sym_arenas[1].base_expr = sym_b;
+            st.sym_arenas[1].cells.assign(SYM_REL_MEM_BYTES, SymByte{});
+            return &st.sym_arenas[1];
+        }
+
+        // Checks if `a == b + delta_out` (with non-wrapping 96-bit bounds).
+        [[nodiscard]] bool try_positive_add_delta(
+            uint16_t const a, uint16_t const b, BoundInt &d_lo_out,
+            BoundInt &d_hi_out, uint8_t const depth = 0) const noexcept
+        {
+            if (a == STATIC_EXPR_INVALID || b == STATIC_EXPR_INVALID ||
+                is_nondet_expr(a) || is_nondet_expr(b) ||
+                expr_hi[a] > BOUND_SAFE_MAX || expr_hi[b] > BOUND_SAFE_MAX) {
+                return false;
+            }
+            if (a == b) {
+                d_lo_out = d_hi_out = 0u;
+                return true;
+            }
+            if (depth >= 3u || sum.exprs[a].op != StaticExprOp::Add) {
+                return false;
+            }
+            uint16_t const lhs = sum.exprs[a].a;
+            uint16_t const rhs = sum.exprs[a].b;
+            if (lhs == STATIC_EXPR_INVALID || rhs == STATIC_EXPR_INVALID ||
+                expr_hi[lhs] > BOUND_SAFE_MAX ||
+                expr_hi[rhs] > BOUND_SAFE_MAX) {
+                return false;
+            }
+            BoundInt sub_lo = 0, sub_hi = 0;
+            if (try_positive_add_delta(lhs, b, sub_lo, sub_hi, depth + 1u)) {
+                d_lo_out = sub_lo + expr_lo[rhs];
+                d_hi_out = sub_hi + expr_hi[rhs];
+                return true;
+            }
+            if (try_positive_add_delta(rhs, b, sub_lo, sub_hi, depth + 1u)) {
+                d_lo_out = sub_lo + expr_lo[lhs];
+                d_hi_out = sub_hi + expr_hi[lhs];
+                return true;
+            }
+            return false;
+        }
+
+        void invalidate_other_arenas_for_sym_write(
+            Stage1State &st, uint16_t const sym_b, uint64_t const sym_r,
+            uint64_t const write_len,
+            size_t const min_preserve_prefix = 0) const noexcept
+        {
+            if (write_len == 0u) {
                 return;
             }
-            uint64_t const base_lo = expr_lo[st.sym_base_expr];
-            uint64_t const base_hi = expr_hi[st.sym_base_expr];
-            uint64_t const w_end = off + len;
-            for (size_t r = 0; r < st.sym_rel_mem.size(); ++r) {
-                if (base_lo + r < w_end && base_hi + r >= off) {
-                    st.sym_rel_mem[r] = SymByte{};
+            BoundInt const w_lo = expr_lo[sym_b] + sym_r;
+            BoundInt const w_hi_excl = expr_hi[sym_b] + sym_r + write_len;
+            size_t const c_begin = std::max(
+                min_preserve_prefix,
+                static_cast<size_t>(std::min<BoundInt>(mem_bytes, w_lo)));
+            size_t const c_end =
+                static_cast<size_t>(std::min<BoundInt>(mem_bytes, w_hi_excl));
+            for (size_t i = c_begin; i < c_end; ++i) {
+                st.mem[i] = SymByte{};
+            }
+            if (c_begin < c_end && st.forward_prefix_end > c_begin) {
+                st.forward_prefix_end = static_cast<uint16_t>(c_begin);
+            }
+
+            for (auto &ar : st.sym_arenas) {
+                if (ar.base_expr == STATIC_EXPR_INVALID ||
+                    ar.base_expr == sym_b || ar.cells.empty()) {
+                    continue;
+                }
+                BoundInt d_lo = 0, d_hi = 0;
+                if (try_positive_add_delta(sym_b, ar.base_expr, d_lo, d_hi)) {
+                    // sym_b + sym_r = ar.base_expr + (d + sym_r)
+                    BoundInt const rel_lo = d_lo + sym_r;
+                    BoundInt const rel_hi_excl = d_hi + sym_r + write_len;
+                    for (size_t r = 0; r < ar.cells.size(); ++r) {
+                        if (r >= rel_lo && r < rel_hi_excl) {
+                            ar.cells[r] = SymByte{};
+                        }
+                    }
+                }
+                else if (
+                    try_positive_add_delta(ar.base_expr, sym_b, d_lo, d_hi)) {
+                    // ar.base_expr + r = sym_b + (d + r)
+                    for (size_t r = 0; r < ar.cells.size(); ++r) {
+                        BoundInt const pos_lo = d_lo + r;
+                        BoundInt const pos_hi = d_hi + r;
+                        if (pos_lo < sym_r + write_len && pos_hi >= sym_r) {
+                            ar.cells[r] = SymByte{};
+                        }
+                    }
+                }
+                else {
+                    BoundInt const o_lo = expr_lo[ar.base_expr];
+                    BoundInt const o_hi = expr_hi[ar.base_expr];
+                    for (size_t r = 0; r < ar.cells.size(); ++r) {
+                        if (o_lo + r < w_hi_excl &&
+                            (o_hi > BOUND_SAFE_MAX || o_hi + r >= w_lo)) {
+                            ar.cells[r] = SymByte{};
+                        }
+                    }
                 }
             }
         }
 
-        void wipe_mem(Stage1State &st, size_t const from = 0) const noexcept
+        void invalidate_sym_arenas_for_const_write(
+            Stage1State &st, uint64_t const off,
+            uint64_t const len) const noexcept
+        {
+            if (len == 0) {
+                return;
+            }
+            if (st.forward_prefix_end > off) {
+                st.forward_prefix_end = static_cast<uint16_t>(off);
+            }
+            BoundInt const w_end =
+                static_cast<BoundInt>(off) + static_cast<BoundInt>(len);
+            for (auto &ar : st.sym_arenas) {
+                if (ar.base_expr == STATIC_EXPR_INVALID || ar.cells.empty()) {
+                    continue;
+                }
+                BoundInt const base_lo = expr_lo[ar.base_expr];
+                BoundInt const base_hi = expr_hi[ar.base_expr];
+                for (size_t r = 0; r < ar.cells.size(); ++r) {
+                    if (base_lo + r < w_end &&
+                        (base_hi > BOUND_SAFE_MAX || base_hi + r >= off)) {
+                        ar.cells[r] = SymByte{};
+                    }
+                }
+            }
+        }
+
+        // Checks if `off_e` is provably >= the end of the active forwarded
+        // calldata buffer (`fwd_dst + (CALLDATASIZE - fwd_src)` or
+        // `fwd_dst + fwd_len`), such as Solidity's trailing zero-pad or
+        // subsequent bump-allocated scratch memory.
+        [[nodiscard]] bool is_at_or_past_forwarded_end(
+            Stage1State const &st, uint16_t const off_e) const noexcept
+        {
+            if (!st.has_forwarded_calldata || off_e == STATIC_EXPR_INVALID ||
+                st.forward_dest_expr == STATIC_EXPR_INVALID ||
+                is_nondet_expr(off_e) || expr_hi[off_e] > BOUND_SAFE_MAX) {
+                return false;
+            }
+            uint16_t const d_e = st.forward_dest_expr;
+            if (st.forward_len_expr != STATIC_EXPR_INVALID) {
+                uint16_t const l_e = st.forward_len_expr;
+                uint16_t const raw_l =
+                    (sum.exprs[l_e].op == StaticExprOp::And &&
+                     is_const(sum.exprs[l_e].a) &&
+                     const_val(sum.exprs[l_e].a) == 0xffffffffULL)
+                        ? sum.exprs[l_e].b
+                        : l_e;
+                auto const is_ge_len = [&](auto const &self,
+                                           uint16_t const x,
+                                           uint8_t const dep) noexcept -> bool {
+                    if (x == STATIC_EXPR_INVALID || dep > 3u) {
+                        return false;
+                    }
+                    if (x == l_e || x == raw_l) {
+                        return true;
+                    }
+                    auto const &xn = sum.exprs[x];
+                    uint64_t c = 0;
+                    if (xn.op == StaticExprOp::Add) {
+                        if (is_const_u64(xn.b, c) && c <= 4096u &&
+                            self(self, xn.a, dep + 1u)) {
+                            return true;
+                        }
+                        if (is_const_u64(xn.a, c) && c <= 4096u &&
+                            self(self, xn.b, dep + 1u)) {
+                            return true;
+                        }
+                    }
+                    if (xn.op == StaticExprOp::And) {
+                        auto const chk_align = [&](uint16_t const m_id,
+                                                   uint16_t const u_id) {
+                            if (!is_const(m_id) || u_id == STATIC_EXPR_INVALID ||
+                                sum.exprs[u_id].op != StaticExprOp::Add) {
+                                return false;
+                            }
+                            uint256_t const inv = ~const_val(m_id);
+                            if (inv > 63u || (inv & (inv + 1u)) != 0u) {
+                                return false;
+                            }
+                            uint64_t const low_m = static_cast<uint64_t>(inv);
+                            uint64_t ac = 0;
+                            auto const &un = sum.exprs[u_id];
+                            if (is_const_u64(un.b, ac) && ac >= low_m &&
+                                ac <= 4096u && self(self, un.a, dep + 1u)) {
+                                return true;
+                            }
+                            if (is_const_u64(un.a, ac) && ac >= low_m &&
+                                ac <= 4096u && self(self, un.b, dep + 1u)) {
+                                return true;
+                            }
+                            return false;
+                        };
+                        if (chk_align(xn.a, xn.b) || chk_align(xn.b, xn.a)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
+                if (sum.exprs[off_e].op == StaticExprOp::Add) {
+                    uint16_t const oa = sum.exprs[off_e].a;
+                    uint16_t const ob = sum.exprs[off_e].b;
+                    if ((oa == d_e && is_ge_len(is_ge_len, ob, 0u)) ||
+                        (ob == d_e && is_ge_len(is_ge_len, oa, 0u))) {
+                        return true;
+                    }
+                }
+                uint64_t d_const = 0;
+                uint16_t d_b = STATIC_EXPR_INVALID, o_b = STATIC_EXPR_INVALID;
+                uint64_t d_r = 0, o_r = 0;
+                if (decompose_sym_ptr(off_e, o_b, o_r)) {
+                    if (is_const_u64(d_e, d_const) && o_r >= d_const &&
+                        o_r <= d_const + 1024u &&
+                        is_ge_len(is_ge_len, o_b, 0u)) {
+                        return true;
+                    }
+                    if (decompose_sym_ptr(d_e, d_b, d_r) && o_r >= d_r &&
+                        o_r <= d_r + 1024u &&
+                        sum.exprs[o_b].op == StaticExprOp::Add) {
+                        uint16_t const ba = sum.exprs[o_b].a;
+                        uint16_t const bb = sum.exprs[o_b].b;
+                        if ((ba == d_b && is_ge_len(is_ge_len, bb, 0u)) ||
+                            (bb == d_b && is_ge_len(is_ge_len, ba, 0u))) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            uint64_t const s = st.forward_src_off;
+            uint64_t d_const = 0;
+            if (is_const_u64(d_e, d_const) && d_const >= s) {
+                // Target end is CALLDATASIZE + (d_const - s)
+                uint64_t const min_k = d_const - s;
+                auto const &oe = sum.exprs[off_e];
+                uint64_t k = 0;
+                if (min_k == 0 && oe.op == StaticExprOp::CallDataSize) {
+                    return true;
+                }
+                if (oe.op == StaticExprOp::Add) {
+                    if (oe.a != STATIC_EXPR_INVALID &&
+                        sum.exprs[oe.a].op == StaticExprOp::CallDataSize &&
+                        is_const_u64(oe.b, k) && k >= min_k &&
+                        k <= min_k + 64u) {
+                        return true;
+                    }
+                    if (oe.b != STATIC_EXPR_INVALID &&
+                        sum.exprs[oe.b].op == StaticExprOp::CallDataSize &&
+                        is_const_u64(oe.a, k) && k >= min_k &&
+                        k <= min_k + 64u) {
+                        return true;
+                    }
+                }
+            }
+            // Symbolic forward_dest_expr `D`: check `Add(D, CallDataSize - s)`
+            // (optionally + const k <= 64).
+            auto const matches_d_plus_rem = [&](uint16_t const x) noexcept {
+                if (x == STATIC_EXPR_INVALID ||
+                    sum.exprs[x].op != StaticExprOp::Add) {
+                    return false;
+                }
+                uint16_t const xa = sum.exprs[x].a;
+                uint16_t const xb = sum.exprs[x].b;
+                return (xa == d_e && is_cds_minus_const(xb, s)) ||
+                       (xb == d_e && is_cds_minus_const(xa, s));
+            };
+            if (matches_d_plus_rem(off_e)) {
+                return true;
+            }
+            if (sum.exprs[off_e].op == StaticExprOp::Add) {
+                uint64_t k = 0;
+                if (matches_d_plus_rem(sum.exprs[off_e].a) &&
+                    is_const_u64(sum.exprs[off_e].b, k) && k <= 64u) {
+                    return true;
+                }
+                if (matches_d_plus_rem(sum.exprs[off_e].b) &&
+                    is_const_u64(sum.exprs[off_e].a, k) && k <= 64u) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void wipe_mem(
+            Stage1State &st, size_t const from = 0,
+            bool const keep_forwarded = false) const noexcept
         {
             for (size_t i = from; i < mem_bytes; ++i) {
                 st.mem[i] = SymByte{};
             }
             if (from == 0) {
-                clear_sym_rel_mem(st);
+                clear_sym_arenas(st);
             }
-            else if (
-                st.sym_base_expr != STATIC_EXPR_INVALID &&
-                !st.sym_rel_mem.empty()) {
-                uint64_t const base_hi = expr_hi[st.sym_base_expr];
-                for (size_t r = 0; r < st.sym_rel_mem.size(); ++r) {
-                    if (base_hi + r >= from) {
-                        st.sym_rel_mem[r] = SymByte{};
+            else {
+                for (auto &ar : st.sym_arenas) {
+                    if (ar.base_expr == STATIC_EXPR_INVALID ||
+                        ar.cells.empty()) {
+                        continue;
+                    }
+                    BoundInt const base_hi = expr_hi[ar.base_expr];
+                    for (size_t r = 0; r < ar.cells.size(); ++r) {
+                        if (base_hi > BOUND_SAFE_MAX || base_hi + r >= from) {
+                            ar.cells[r] = SymByte{};
+                        }
                     }
                 }
             }
-            st.has_forwarded_calldata = false;
+            if (!keep_forwarded) {
+                clear_forwarded_calldata(st);
+            }
+            else if (st.forward_prefix_end > from) {
+                st.forward_prefix_end = static_cast<uint16_t>(from);
+            }
         }
 
-        void wipe_mem_from_expr(Stage1State &st, uint16_t const dst_e) const noexcept
+        void wipe_mem_from_expr(
+            Stage1State &st, uint16_t const dst_e,
+            bool const keep_forwarded = false,
+            size_t const min_preserve_prefix = 0) const noexcept
         {
             if (enable_router_templates && dst_e != STATIC_EXPR_INVALID &&
-                expr_hi[dst_e] <= 0x3fffffffULL) {
-                uint64_t const d_lo = expr_lo[dst_e];
-                size_t const min_c =
-                    static_cast<size_t>(std::min<uint64_t>(mem_bytes, d_lo));
+                expr_hi[dst_e] <= BOUND_SAFE_MAX) {
+                BoundInt const d_lo = expr_lo[dst_e];
+                size_t const min_c = std::max(
+                    min_preserve_prefix,
+                    static_cast<size_t>(std::min<BoundInt>(mem_bytes, d_lo)));
                 for (size_t i = min_c; i < mem_bytes; ++i) {
                     st.mem[i] = SymByte{};
                 }
-                if (st.sym_base_expr != STATIC_EXPR_INVALID &&
-                    !st.sym_rel_mem.empty()) {
-                    uint16_t b = STATIC_EXPR_INVALID;
-                    uint64_t rel = 0;
-                    if (decompose_sym_ptr(dst_e, b, rel) &&
-                        b == st.sym_base_expr) {
+                uint16_t b = STATIC_EXPR_INVALID;
+                uint64_t rel = 0;
+                bool const dec = decompose_sym_ptr(dst_e, b, rel);
+                for (auto &ar : st.sym_arenas) {
+                    if (ar.base_expr == STATIC_EXPR_INVALID ||
+                        ar.cells.empty()) {
+                        continue;
+                    }
+                    if (dec && b == ar.base_expr) {
                         for (size_t r = static_cast<size_t>(rel);
-                             r < st.sym_rel_mem.size();
+                             r < ar.cells.size();
                              ++r) {
-                            st.sym_rel_mem[r] = SymByte{};
+                            ar.cells[r] = SymByte{};
                         }
                     }
                     else {
-                        uint64_t const base_hi = expr_hi[st.sym_base_expr];
-                        for (size_t r = 0; r < st.sym_rel_mem.size(); ++r) {
-                            if (base_hi + r >= d_lo) {
-                                st.sym_rel_mem[r] = SymByte{};
+                        BoundInt const base_hi = expr_hi[ar.base_expr];
+                        for (size_t r = 0; r < ar.cells.size(); ++r) {
+                            if (base_hi > BOUND_SAFE_MAX ||
+                                base_hi + r >= d_lo) {
+                                ar.cells[r] = SymByte{};
                             }
                         }
                     }
                 }
-                st.has_forwarded_calldata = false;
+                if (!keep_forwarded) {
+                    clear_forwarded_calldata(st);
+                }
+                else if (st.forward_prefix_end > min_c) {
+                    st.forward_prefix_end = static_cast<uint16_t>(min_c);
+                }
                 return;
             }
-            wipe_mem(st);
+            wipe_mem(st, 0, /*keep_forwarded=*/false);
         }
 
         uint16_t load_word_from_cells(
             SymByte const *const cells, size_t const cap, uint64_t const off)
         {
+            bool const allow_partial_unknown =
+                enable_router_templates &&
+                mode != AnalyzeModeKind::DiscoverSelectors;
             if (off + 32 > cap) {
-                return STATIC_EXPR_INVALID;
+                return allow_partial_unknown ? opaque_unknown_id
+                                             : STATIC_EXPR_INVALID;
             }
-            // Fast path: aligned 32-byte word
+            // Fast path: aligned 32-byte word or all-INVALID word
             uint16_t const first = cells[off].expr;
-            if (first == STATIC_EXPR_INVALID) {
-                return STATIC_EXPR_INVALID;
-            }
-            bool aligned = true;
+            bool any_valid = false;
+            bool any_invalid = false;
+            bool aligned = (first != STATIC_EXPR_INVALID);
             bool all_const = true;
             for (uint8_t b = 0; b < 32; ++b) {
                 auto const cell = cells[off + b];
                 if (cell.expr == STATIC_EXPR_INVALID) {
-                    return STATIC_EXPR_INVALID;
-                }
-                if (cell.expr != first || cell.byte_idx != b) {
+                    any_invalid = true;
                     aligned = false;
-                }
-                if (!is_const(cell.expr)) {
                     all_const = false;
+                    if (!allow_partial_unknown) {
+                        return STATIC_EXPR_INVALID;
+                    }
+                }
+                else {
+                    any_valid = true;
+                    if (cell.expr != first || cell.byte_idx != b) {
+                        aligned = false;
+                    }
+                    if (!is_const(cell.expr)) {
+                        all_const = false;
+                    }
                 }
             }
-            if (aligned) {
+            if (!any_valid) {
+                return allow_partial_unknown ? opaque_unknown_id
+                                             : STATIC_EXPR_INVALID;
+            }
+            if (aligned && !any_invalid) {
                 return first;
             }
-            if (all_const) {
+            if (all_const && !any_invalid) {
                 uint8_t buf[32]{};
                 for (uint8_t b = 0; b < 32; ++b) {
                     auto const cell = cells[off + b];
@@ -1359,6 +2354,28 @@ namespace
             uint8_t pos = 0;
             while (pos < 32) {
                 uint16_t const e = cells[off + pos].expr;
+                if (e == STATIC_EXPR_INVALID) {
+                    uint8_t len = 1;
+                    while (pos + len < 32 &&
+                           cells[off + pos + len].expr == STATIC_EXPR_INVALID) {
+                        ++len;
+                    }
+                    uint32_t const shl_bits = 8u * (32u - pos - len);
+                    uint16_t part = opaque_unknown_id;
+                    if (len < 32) {
+                        uint256_t const mask =
+                            (uint256_t{1} << (8u * len)) - 1u;
+                        part = make_binary(
+                            StaticExprOp::And, make_const(mask), part);
+                    }
+                    if (shl_bits > 0) {
+                        part = make_binary(
+                            StaticExprOp::Shl, make_const(shl_bits), part);
+                    }
+                    acc = make_binary(StaticExprOp::Or, acc, part);
+                    pos = static_cast<uint8_t>(pos + len);
+                    continue;
+                }
                 uint8_t const b0 = cells[off + pos].byte_idx;
                 uint8_t len = 1;
                 while (pos + len < 32 &&
@@ -1403,12 +2420,13 @@ namespace
                 return make_const(load_be<uint256_t>(h.bytes));
             }
             if (len > MAX_KECCAK_LEN || off + len > cap) {
-                return STATIC_EXPR_INVALID;
+                return opaque_keccak_id;
             }
             bool all_const = true;
             for (uint64_t i = 0; i < len; ++i) {
-                if (cells[off + i].expr == STATIC_EXPR_INVALID) {
-                    return STATIC_EXPR_INVALID;
+                if (cells[off + i].expr == STATIC_EXPR_INVALID ||
+                    is_nondet_expr(cells[off + i].expr)) {
+                    return opaque_keccak_id;
                 }
                 if (!is_const(cells[off + i].expr)) {
                     all_const = false;
@@ -1427,7 +2445,7 @@ namespace
             }
 
             if (sum.keccak_slices.size() + len > 0xFFFFu) {
-                return STATIC_EXPR_INVALID;
+                return opaque_keccak_id;
             }
             auto const start = static_cast<uint16_t>(sum.keccak_slices.size());
             uint16_t count = 0;
@@ -1509,13 +2527,73 @@ namespace
             return h;
         }
 
+        uint16_t build_path_guard_expr(Stage1State const &st)
+        {
+            if (!enable_router_templates ||
+                mode == AnalyzeModeKind::DiscoverSelectors || !st.path_valid ||
+                st.num_path_lits == 0u) {
+                return STATIC_EXPR_INVALID;
+            }
+            uint16_t guard = STATIC_EXPR_INVALID;
+            for (uint8_t k = 0; k < st.num_path_lits; ++k) {
+                auto const &lit = st.path_lits[k];
+                if (lit.expr == STATIC_EXPR_INVALID ||
+                    is_nondet_expr(lit.expr)) {
+                    continue;
+                }
+                uint16_t b = STATIC_EXPR_INVALID;
+                if (lit.is_zero) {
+                    b = make_unary(StaticExprOp::IsZero, lit.expr);
+                }
+                else if (expr_hi[lit.expr] <= 1u) {
+                    b = lit.expr;
+                }
+                else {
+                    b = make_unary(
+                        StaticExprOp::IsZero,
+                        make_unary(StaticExprOp::IsZero, lit.expr));
+                }
+                if (b == STATIC_EXPR_INVALID || is_const(b)) {
+                    if (b != STATIC_EXPR_INVALID && const_val(b) == 0u) {
+                        return zero_id;
+                    }
+                    continue;
+                }
+                guard = (guard == STATIC_EXPR_INVALID)
+                            ? b
+                            : make_binary(StaticExprOp::And, guard, b);
+            }
+            return guard;
+        }
+
+        void abort_path_or_mark_infinite(Stage1State const &st, bool &aborted_block)
+        {
+            if (mode == AnalyzeModeKind::DiscoverSelectors) {
+                return;
+            }
+            uint16_t const g = build_path_guard_expr(st);
+            if (enable_router_templates && g != STATIC_EXPR_INVALID &&
+                sum.subcalls.size() < 64u) {
+                StaticSubCallEffect poison{};
+                poison.kind = StaticSubCallKind::Call;
+                poison.pad = 0xFFu;
+                poison.guard_expr = g;
+                poison.target_expr = STATIC_EXPR_INVALID;
+                sum.subcalls.push_back(poison);
+                used_poison_abort = true;
+                aborted_block = true;
+                return;
+            }
+            sum.is_infinite = true;
+            aborted_block = true;
+        }
+
         [[nodiscard]] static bool states_subsumed(
             Stage1State const &dst, Stage1State const &src) noexcept
         {
             if (dst.stack != src.stack || dst.mem != src.mem ||
                 dst.last_rds_expr != src.last_rds_expr ||
-                dst.sym_base_expr != src.sym_base_expr ||
-                dst.sym_rel_mem != src.sym_rel_mem) {
+                dst.sym_arenas != src.sym_arenas) {
                 return false;
             }
             if (!dst.has_forwarded_calldata != !src.has_forwarded_calldata) {
@@ -1525,8 +2603,11 @@ namespace
             }
             else if (
                 dst.has_forwarded_calldata &&
-                (dst.forward_dest_off != src.forward_dest_off ||
-                 dst.forward_src_off != src.forward_src_off)) {
+                (dst.forward_dest_expr != src.forward_dest_expr ||
+                 dst.forward_src_off != src.forward_src_off ||
+                 dst.forward_prefix_end != src.forward_prefix_end ||
+                 dst.forward_src_expr != src.forward_src_expr ||
+                 dst.forward_len_expr != src.forward_len_expr)) {
                 return false;
             }
             if (src.saw_arbitrary_write_or_call &&
@@ -1536,8 +2617,16 @@ namespace
             if (src.saw_keccak_sstore && !dst.saw_keccak_sstore) {
                 return false;
             }
+            if (src.saw_loop_join && !dst.saw_loop_join) {
+                return false;
+            }
             if ((src.const_written_mask & ~dst.const_written_mask) != 0ULL) {
                 return false;
+            }
+            for (size_t c = 0; c < dst.call_site_visits.size(); ++c) {
+                if (src.call_site_visits[c] > dst.call_site_visits[c]) {
+                    return false;
+                }
             }
             return true;
         }
@@ -1640,50 +2729,60 @@ namespace
                 }
             }
 
-            if (dst.sym_base_expr != src.sym_base_expr) {
-                if (dst.sym_base_expr != STATIC_EXPR_INVALID) {
-                    clear_sym_rel_mem(dst);
+            for (auto &dar : dst.sym_arenas) {
+                if (dar.base_expr == STATIC_EXPR_INVALID) {
+                    continue;
+                }
+                SymRelArena const *sar = find_sym_arena(src, dar.base_expr);
+                if (sar == nullptr || sar->cells.size() != dar.cells.size()) {
+                    dar.base_expr = STATIC_EXPR_INVALID;
+                    dar.cells.clear();
                     value_changed = true;
                 }
-            }
-            else if (
-                dst.sym_base_expr != STATIC_EXPR_INVALID &&
-                dst.sym_rel_mem.size() == src.sym_rel_mem.size()) {
-                for (size_t i = 0; i < dst.sym_rel_mem.size(); ++i) {
-                    if (!(dst.sym_rel_mem[i] == src.sym_rel_mem[i])) {
-                        SymByte merged{};
-                        if (dst.sym_rel_mem[i].expr != STATIC_EXPR_INVALID &&
-                            src.sym_rel_mem[i].expr != STATIC_EXPR_INVALID &&
-                            dst.sym_rel_mem[i].byte_idx ==
-                                src.sym_rel_mem[i].byte_idx) {
-                            uint16_t const e_nz = dst_is_zero
-                                                      ? src.sym_rel_mem[i].expr
-                                                      : dst.sym_rel_mem[i].expr;
-                            uint16_t const e_z = dst_is_zero
-                                                     ? dst.sym_rel_mem[i].expr
-                                                     : src.sym_rel_mem[i].expr;
-                            uint16_t const sel_e = make_ternary(
-                                StaticExprOp::Select, cond, e_nz, e_z);
-                            if (sel_e != STATIC_EXPR_INVALID) {
-                                merged = SymByte{
-                                    .expr = sel_e,
-                                    .byte_idx = dst.sym_rel_mem[i].byte_idx};
+                else {
+                    for (size_t i = 0; i < dar.cells.size(); ++i) {
+                        if (!(dar.cells[i] == sar->cells[i])) {
+                            SymByte merged{};
+                            if (dar.cells[i].expr != STATIC_EXPR_INVALID &&
+                                sar->cells[i].expr != STATIC_EXPR_INVALID &&
+                                dar.cells[i].byte_idx ==
+                                    sar->cells[i].byte_idx) {
+                                uint16_t const e_nz = dst_is_zero
+                                                          ? sar->cells[i].expr
+                                                          : dar.cells[i].expr;
+                                uint16_t const e_z = dst_is_zero
+                                                         ? dar.cells[i].expr
+                                                         : sar->cells[i].expr;
+                                uint16_t const sel_e = make_ternary(
+                                    StaticExprOp::Select, cond, e_nz, e_z);
+                                if (sel_e != STATIC_EXPR_INVALID) {
+                                    merged = SymByte{
+                                        .expr = sel_e,
+                                        .byte_idx = dar.cells[i].byte_idx};
+                                }
                             }
-                        }
-                        if (!(dst.sym_rel_mem[i] == merged)) {
-                            dst.sym_rel_mem[i] = merged;
-                            value_changed = true;
+                            if (!(dar.cells[i] == merged)) {
+                                dar.cells[i] = merged;
+                                value_changed = true;
+                            }
                         }
                     }
                 }
             }
 
-            if (dst.has_forwarded_calldata &&
-                (!src.has_forwarded_calldata ||
-                 dst.forward_dest_off != src.forward_dest_off ||
-                 dst.forward_src_off != src.forward_src_off)) {
-                dst.has_forwarded_calldata = false;
-                value_changed = true;
+            if (dst.has_forwarded_calldata) {
+                if (!src.has_forwarded_calldata ||
+                    dst.forward_dest_expr != src.forward_dest_expr ||
+                    dst.forward_src_off != src.forward_src_off ||
+                    dst.forward_src_expr != src.forward_src_expr ||
+                    dst.forward_len_expr != src.forward_len_expr) {
+                    clear_forwarded_calldata(dst);
+                    value_changed = true;
+                }
+                else if (dst.forward_prefix_end > src.forward_prefix_end) {
+                    dst.forward_prefix_end = src.forward_prefix_end;
+                    value_changed = true;
+                }
             }
             if (!dst.saw_arbitrary_write_or_call &&
                 src.saw_arbitrary_write_or_call) {
@@ -1694,9 +2793,19 @@ namespace
                 dst.saw_keccak_sstore = true;
                 value_changed = true;
             }
+            if (!dst.saw_loop_join && src.saw_loop_join) {
+                dst.saw_loop_join = true;
+                value_changed = true;
+            }
             if ((src.const_written_mask & ~dst.const_written_mask) != 0ULL) {
                 dst.const_written_mask |= src.const_written_mask;
                 value_changed = true;
+            }
+            for (size_t c = 0; c < dst.call_site_visits.size(); ++c) {
+                if (src.call_site_visits[c] > dst.call_site_visits[c]) {
+                    dst.call_site_visits[c] = src.call_site_visits[c];
+                    value_changed = true;
+                }
             }
 
             for (uint8_t k = diff_idx; k + 1u < dst.num_path_lits; ++k) {
@@ -1712,6 +2821,10 @@ namespace
                 return false;
             }
             bool changed = false;
+            if (!dst.saw_loop_join) {
+                dst.saw_loop_join = true;
+                changed = true;
+            }
             for (size_t i = 0; i < dst.stack.size(); ++i) {
                 if (dst.stack[i] != src.stack[i] &&
                     dst.stack[i] != STATIC_EXPR_INVALID) {
@@ -1719,7 +2832,73 @@ namespace
                     changed = true;
                 }
             }
+
+            bool widened_fmp = false;
+            size_t fmp_wipe_from = mem_bytes;
+            if (enable_router_templates &&
+                mode != AnalyzeModeKind::DiscoverSelectors &&
+                mem_bytes >= 0x60u) {
+                uint16_t const dst_fmp =
+                    load_word_from_cells(dst.mem.data(), mem_bytes, 0x40u);
+                uint16_t const src_fmp =
+                    load_word_from_cells(src.mem.data(), mem_bytes, 0x40u);
+                if (dst_fmp != STATIC_EXPR_INVALID &&
+                    src_fmp != STATIC_EXPR_INVALID && dst_fmp != src_fmp &&
+                    expr_lo[dst_fmp] >= 0x80u &&
+                    expr_hi[dst_fmp] <= BOUND_SAFE_MAX &&
+                    expr_lo[src_fmp] >= 0x80u &&
+                    expr_hi[src_fmp] <= BOUND_SAFE_MAX) {
+                    if (sum.exprs[dst_fmp].op == StaticExprOp::OpaqueSym &&
+                        !is_nondet_expr(dst_fmp) &&
+                        expr_hi[dst_fmp] >= WIDENED_FMP_HI &&
+                        expr_lo[dst_fmp] <= expr_lo[src_fmp]) {
+                        widened_fmp = true;
+                        fmp_wipe_from = static_cast<size_t>(
+                            std::min<BoundInt>(mem_bytes, expr_lo[dst_fmp]));
+                    }
+                    else {
+                        BoundInt const min_lo =
+                            std::min(expr_lo[dst_fmp], expr_lo[src_fmp]);
+                        uint16_t const w_fmp =
+                            make_opaque_sym(min_lo, WIDENED_FMP_HI);
+                        if (w_fmp != STATIC_EXPR_INVALID) {
+                            widened_fmp = true;
+                            fmp_wipe_from = static_cast<size_t>(
+                                std::min<BoundInt>(mem_bytes, min_lo));
+                            for (uint8_t b = 0; b < 32u; ++b) {
+                                SymByte const cell{.expr = w_fmp, .byte_idx = b};
+                                if (!(dst.mem[0x40u + b] == cell)) {
+                                    dst.mem[0x40u + b] = cell;
+                                    changed = true;
+                                }
+                            }
+                            if (dst.sym_arenas[0].base_expr != w_fmp ||
+                                dst.sym_arenas[1].base_expr !=
+                                    STATIC_EXPR_INVALID) {
+                                dst.sym_arenas[0].base_expr = w_fmp;
+                                dst.sym_arenas[0].cells.assign(
+                                    SYM_REL_MEM_BYTES, SymByte{});
+                                dst.sym_arenas[1].base_expr =
+                                    STATIC_EXPR_INVALID;
+                                dst.sym_arenas[1].cells.clear();
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             for (size_t i = 0; i < mem_bytes; ++i) {
+                if (widened_fmp && i >= 0x40u && i < 0x60u) {
+                    continue;
+                }
+                if (widened_fmp && i >= fmp_wipe_from) {
+                    if (dst.mem[i].expr != STATIC_EXPR_INVALID) {
+                        dst.mem[i] = SymByte{};
+                        changed = true;
+                    }
+                    continue;
+                }
                 if (!(dst.mem[i] == src.mem[i]) &&
                     dst.mem[i].expr != STATIC_EXPR_INVALID) {
                     dst.mem[i] = SymByte{};
@@ -1731,29 +2910,60 @@ namespace
                 dst.last_rds_expr = STATIC_EXPR_INVALID;
                 changed = true;
             }
-            if (dst.sym_base_expr != src.sym_base_expr) {
-                if (dst.sym_base_expr != STATIC_EXPR_INVALID) {
-                    clear_sym_rel_mem(dst);
-                    changed = true;
-                }
-            }
-            else if (
-                dst.sym_base_expr != STATIC_EXPR_INVALID &&
-                dst.sym_rel_mem.size() == src.sym_rel_mem.size()) {
-                for (size_t i = 0; i < dst.sym_rel_mem.size(); ++i) {
-                    if (!(dst.sym_rel_mem[i] == src.sym_rel_mem[i]) &&
-                        dst.sym_rel_mem[i].expr != STATIC_EXPR_INVALID) {
-                        dst.sym_rel_mem[i] = SymByte{};
-                        changed = true;
+            if (widened_fmp) {
+                for (auto &dar : dst.sym_arenas) {
+                    for (size_t i = 0; i < dar.cells.size(); ++i) {
+                        if (dar.cells[i].expr != STATIC_EXPR_INVALID) {
+                            dar.cells[i] = SymByte{};
+                            changed = true;
+                        }
                     }
                 }
             }
-            if (dst.has_forwarded_calldata &&
-                (!src.has_forwarded_calldata ||
-                 dst.forward_dest_off != src.forward_dest_off ||
-                 dst.forward_src_off != src.forward_src_off)) {
-                dst.has_forwarded_calldata = false;
-                changed = true;
+            else {
+                for (auto &dar : dst.sym_arenas) {
+                    if (dar.base_expr == STATIC_EXPR_INVALID) {
+                        continue;
+                    }
+                    SymRelArena const *sar = find_sym_arena(src, dar.base_expr);
+                    if (sar == nullptr ||
+                        sar->cells.size() != dar.cells.size()) {
+                        dar.base_expr = STATIC_EXPR_INVALID;
+                        dar.cells.clear();
+                        changed = true;
+                    }
+                    else {
+                        for (size_t i = 0; i < dar.cells.size(); ++i) {
+                            if (!(dar.cells[i] == sar->cells[i]) &&
+                                dar.cells[i].expr != STATIC_EXPR_INVALID) {
+                                dar.cells[i] = SymByte{};
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (dst.has_forwarded_calldata) {
+                if (!src.has_forwarded_calldata ||
+                    dst.forward_dest_expr != src.forward_dest_expr ||
+                    dst.forward_src_off != src.forward_src_off ||
+                    dst.forward_src_expr != src.forward_src_expr ||
+                    dst.forward_len_expr != src.forward_len_expr ||
+                    (widened_fmp &&
+                     (dst.forward_dest_expr == STATIC_EXPR_INVALID ||
+                      expr_hi[dst.forward_dest_expr] > fmp_wipe_from))) {
+                    clear_forwarded_calldata(dst);
+                    changed = true;
+                }
+                else if (dst.forward_prefix_end > src.forward_prefix_end) {
+                    dst.forward_prefix_end = src.forward_prefix_end;
+                    changed = true;
+                }
+                else if (widened_fmp && dst.forward_prefix_end > fmp_wipe_from) {
+                    dst.forward_prefix_end =
+                        static_cast<uint16_t>(fmp_wipe_from);
+                    changed = true;
+                }
             }
             if (!dst.saw_arbitrary_write_or_call &&
                 src.saw_arbitrary_write_or_call) {
@@ -1766,6 +2976,15 @@ namespace
             }
             if ((src.const_written_mask & ~dst.const_written_mask) != 0ULL) {
                 dst.const_written_mask |= src.const_written_mask;
+                changed = true;
+            }
+            for (size_t c = 0; c < dst.call_site_visits.size(); ++c) {
+                if (src.call_site_visits[c] > dst.call_site_visits[c]) {
+                    dst.call_site_visits[c] = src.call_site_visits[c];
+                    changed = true;
+                }
+            }
+            if (dst.path_valid && dst.num_path_lits > 0u) {
                 changed = true;
             }
             dst.path_valid = false;
@@ -1904,76 +3123,55 @@ namespace
                     auto &dst = states.at(gk);
                     if (dst_mismatch_stack(dst, st)) {
                         sum.is_infinite = true;
-                        if (saw_calldata_branch) {
-                            sum.needs_concrete_eval = true;
-                        }
                         return false;
                     }
                     if (enable_router_templates &&
                         mode != AnalyzeModeKind::DiscoverSelectors) {
                         uint8_t diff_idx = 0;
                         if (is_complementary_diamond(dst, st, diff_idx)) {
-                            if (merge_diamond_into(dst, st, diff_idx)) {
+                            bool const val_chg =
+                                merge_diamond_into(dst, st, diff_idx);
+                            if (val_chg || !in_queue.contains(gk)) {
                                 push_queue(gk);
                             }
                             return true;
                         }
                     }
                     if (states_subsumed(dst, st)) {
-                        if (!enable_router_templates || !dst.path_valid) {
+                        if (!enable_router_templates || !dst.path_valid ||
+                            dst.num_path_lits == 0u) {
                             return true;
                         }
-                        if (in_queue.contains(gk)) {
-                            if (!st.path_valid) {
-                                dst.path_valid = false;
-                                dst.num_path_lits = 0u;
-                            }
-                            else {
-                                uint8_t out_k = 0u;
-                                for (uint8_t k = 0; k < dst.num_path_lits;
-                                     ++k) {
-                                    for (uint8_t j = 0; j < st.num_path_lits;
-                                         ++j) {
-                                        if (dst.path_lits[k] ==
-                                            st.path_lits[j]) {
-                                            dst.path_lits[out_k++] =
-                                                dst.path_lits[k];
-                                            break;
-                                        }
-                                    }
-                                }
-                                dst.num_path_lits = out_k;
+                        if (!st.path_valid) {
+                            dst.path_valid = false;
+                            dst.num_path_lits = 0u;
+                            if (!in_queue.contains(gk)) {
+                                push_queue(gk);
                             }
                             return true;
                         }
-                        if (st.path_valid) {
-                            bool subset = true;
-                            for (uint8_t k = 0; k < dst.num_path_lits; ++k) {
-                                bool found_l = false;
-                                for (uint8_t j = 0; j < st.num_path_lits; ++j) {
-                                    if (dst.path_lits[k] == st.path_lits[j]) {
-                                        found_l = true;
-                                        break;
-                                    }
-                                }
-                                if (!found_l) {
-                                    subset = false;
+                        uint8_t out_k = 0u;
+                        for (uint8_t k = 0; k < dst.num_path_lits; ++k) {
+                            for (uint8_t j = 0; j < st.num_path_lits; ++j) {
+                                if (dst.path_lits[k] == st.path_lits[j]) {
+                                    dst.path_lits[out_k++] = dst.path_lits[k];
                                     break;
                                 }
                             }
-                            if (subset) {
-                                return true;
+                        }
+                        if (out_k < dst.num_path_lits) {
+                            dst.num_path_lits = out_k;
+                            if (!in_queue.contains(gk)) {
+                                push_queue(gk);
                             }
                         }
+                        return true;
                     }
                 }
 
                 if (cnt < max_gen) {
                     if (states.size() >= max_states) {
                         sum.is_infinite = true;
-                        if (saw_calldata_branch) {
-                            sum.needs_concrete_eval = true;
-                        }
                         return false;
                     }
                     StateKey const nk{bid, rsig, cnt++};
@@ -1986,9 +3184,6 @@ namespace
                 auto &wdst = states.at(wk);
                 if (dst_mismatch_stack(wdst, st)) {
                     sum.is_infinite = true;
-                    if (saw_calldata_branch) {
-                        sum.needs_concrete_eval = true;
-                    }
                     return false;
                 }
                 if (join_into(wdst, st)) {
@@ -1998,6 +3193,7 @@ namespace
             };
 
             (void)enqueue(0u, init);
+            Stage1State st{};
 
             size_t steps = 0;
             while (queue_nonempty()) {
@@ -2006,16 +3202,13 @@ namespace
                 }
                 if (++steps > max_steps) {
                     sum.is_infinite = true;
-                    if (saw_calldata_branch) {
-                        sum.needs_concrete_eval = true;
-                    }
                     break;
                 }
 
                 StateKey const cur_key = pop_queue();
-
-                Stage1State st = states.at(cur_key);
-                auto const &blk = ir.blocks()[cur_key.block_id];
+                uint32_t const cur_bid = cur_key.block_id;
+                st = states.at(cur_key);
+                auto const &blk = ir.blocks()[cur_bid];
                 bool aborted_block = false;
 
                 auto const pop1 = [&]() -> uint16_t {
@@ -2215,14 +3408,29 @@ namespace
                         }
                         else if (
                             is_const_u64(len_e, len) &&
-                            decompose_sym_ptr(off_e, sym_b, sym_r) &&
-                            sym_b == st.sym_base_expr &&
-                            !st.sym_rel_mem.empty()) {
-                            st.stack.push_back(make_keccak_from_cells(
-                                st.sym_rel_mem.data(),
-                                st.sym_rel_mem.size(),
-                                sym_r,
-                                len));
+                            decompose_sym_ptr(off_e, sym_b, sym_r)) {
+                            if (SymRelArena const *ar =
+                                    find_sym_arena(st, sym_b);
+                                ar != nullptr) {
+                                st.stack.push_back(make_keccak_from_cells(
+                                    ar->cells.data(),
+                                    ar->cells.size(),
+                                    sym_r,
+                                    len));
+                            }
+                            else {
+                                st.stack.push_back(
+                                    len == 0u ? make_const(load_be<uint256_t>(
+                                                    keccak256({}).bytes))
+                                              : opaque_keccak_id);
+                            }
+                        }
+                        else if (is_const_u64(len_e, len)) {
+                            st.stack.push_back(
+                                len == 0u
+                                    ? make_const(
+                                          load_be<uint256_t>(keccak256({}).bytes))
+                                    : opaque_keccak_id);
                         }
                         else {
                             st.stack.push_back(STATIC_EXPR_INVALID);
@@ -2243,9 +3451,6 @@ namespace
                         break;
                     case OpCode::CallDataLoad: {
                         auto const off_e = pop1();
-                        if (depends_on_calldata(off_e)) {
-                            saw_calldata_branch = true;
-                        }
                         st.stack.push_back(make_calldataload(off_e));
                         break;
                     }
@@ -2314,17 +3519,13 @@ namespace
                     case OpCode::Balance: {
                         auto const addr_e = pop1();
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
-                            if (addr_e == STATIC_EXPR_INVALID) {
-                                sum.is_infinite = true;
-                                if (saw_calldata_branch) {
-                                    sum.needs_concrete_eval = true;
-                                }
+                            if (addr_e == STATIC_EXPR_INVALID ||
+                                is_nondet_expr(addr_e)) {
+                                abort_path_or_mark_infinite(st, aborted_block);
+                                break;
                             }
-                            else {
-                                add_acct_effect(
-                                    addr_e,
-                                    StaticAcctEffectKind::ExactBalanceRead);
-                            }
+                            add_acct_effect(
+                                addr_e, StaticAcctEffectKind::ExactBalanceRead);
                         }
                         st.stack.push_back(STATIC_EXPR_INVALID);
                         break;
@@ -2342,16 +3543,13 @@ namespace
                     case OpCode::ExtCodeHash: {
                         auto const addr_e = pop1();
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
-                            if (addr_e == STATIC_EXPR_INVALID) {
-                                sum.is_infinite = true;
-                                if (saw_calldata_branch) {
-                                    sum.needs_concrete_eval = true;
-                                }
+                            if (addr_e == STATIC_EXPR_INVALID ||
+                                is_nondet_expr(addr_e)) {
+                                abort_path_or_mark_infinite(st, aborted_block);
+                                break;
                             }
-                            else {
-                                add_acct_effect(
-                                    addr_e, StaticAcctEffectKind::MetaRead);
-                            }
+                            add_acct_effect(
+                                addr_e, StaticAcctEffectKind::MetaRead);
                         }
                         st.stack.push_back(STATIC_EXPR_INVALID);
                         break;
@@ -2362,16 +3560,13 @@ namespace
                         (void)pop1();
                         auto const len_e = pop1();
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
-                            if (addr_e == STATIC_EXPR_INVALID) {
-                                sum.is_infinite = true;
-                                if (saw_calldata_branch) {
-                                    sum.needs_concrete_eval = true;
-                                }
+                            if (addr_e == STATIC_EXPR_INVALID ||
+                                is_nondet_expr(addr_e)) {
+                                abort_path_or_mark_infinite(st, aborted_block);
+                                break;
                             }
-                            else {
-                                add_acct_effect(
-                                    addr_e, StaticAcctEffectKind::MetaRead);
-                            }
+                            add_acct_effect(
+                                addr_e, StaticAcctEffectKind::MetaRead);
                         }
                         uint64_t dst = 0, len = 0;
                         if (is_const_u64(len_e, len) && len == 0) {
@@ -2385,14 +3580,14 @@ namespace
                                  ++i) {
                                 st.mem[dst + i] = SymByte{};
                             }
-                            invalidate_sym_rel_for_const_write(st, dst, len);
-                            st.has_forwarded_calldata = false;
+                            invalidate_sym_arenas_for_const_write(st, dst, len);
+                            if (st.has_forwarded_calldata &&
+                                (st.forward_dest_expr == STATIC_EXPR_INVALID ||
+                                 dst + len > expr_lo[st.forward_dest_expr])) {
+                                clear_forwarded_calldata(st);
+                            }
                         }
                         else {
-                            if (depends_on_calldata(dst_e) ||
-                                depends_on_calldata(len_e)) {
-                                saw_calldata_branch = true;
-                            }
                             wipe_mem_from_expr(st, dst_e);
                         }
                         break;
@@ -2416,14 +3611,20 @@ namespace
                         if (is_const_u64(off_e, off)) {
                             st.stack.push_back(load_mem_word(st, off));
                         }
-                        else if (
-                            decompose_sym_ptr(off_e, sym_b, sym_r) &&
-                            sym_b == st.sym_base_expr &&
-                            !st.sym_rel_mem.empty()) {
-                            st.stack.push_back(load_word_from_cells(
-                                st.sym_rel_mem.data(),
-                                st.sym_rel_mem.size(),
-                                sym_r));
+                        else if (decompose_sym_ptr(off_e, sym_b, sym_r)) {
+                            if (SymRelArena const *ar =
+                                    find_sym_arena(st, sym_b);
+                                ar != nullptr) {
+                                st.stack.push_back(load_word_from_cells(
+                                    ar->cells.data(), ar->cells.size(), sym_r));
+                            }
+                            else {
+                                st.stack.push_back(
+                                    (enable_router_templates &&
+                                     mode != AnalyzeModeKind::DiscoverSelectors)
+                                        ? opaque_unknown_id
+                                        : STATIC_EXPR_INVALID);
+                            }
                         }
                         else {
                             st.stack.push_back(STATIC_EXPR_INVALID);
@@ -2445,40 +3646,50 @@ namespace
                                                   .expr = val_e, .byte_idx = b};
                                 }
                             }
-                            invalidate_sym_rel_for_const_write(st, off, 32u);
+                            invalidate_sym_arenas_for_const_write(st, off, 32u);
                             if (st.has_forwarded_calldata &&
-                                off + 32 > st.forward_dest_off) {
-                                st.has_forwarded_calldata = false;
+                                (st.forward_dest_expr == STATIC_EXPR_INVALID ||
+                                 off + 32u > expr_lo[st.forward_dest_expr])) {
+                                clear_forwarded_calldata(st);
                             }
                         }
                         else if (
                             decompose_sym_ptr(off_e, sym_b, sym_r) &&
                             sym_r + 32u <= SYM_REL_MEM_BYTES) {
-                            size_t const min_c = static_cast<size_t>(
-                                std::min<uint64_t>(mem_bytes, expr_lo[off_e]));
-                            for (size_t i = min_c; i < mem_bytes; ++i) {
-                                st.mem[i] = SymByte{};
-                            }
-                            if (st.sym_base_expr != sym_b ||
-                                st.sym_rel_mem.size() != SYM_REL_MEM_BYTES) {
-                                st.sym_base_expr = sym_b;
-                                st.sym_rel_mem.assign(
-                                    SYM_REL_MEM_BYTES, SymByte{});
-                            }
+                            bool const keep_fwd =
+                                is_at_or_past_forwarded_end(st, off_e);
+                            size_t const min_pres =
+                                (keep_fwd && val_e == zero_id)
+                                    ? static_cast<size_t>(st.forward_prefix_end)
+                                    : 0u;
+                            invalidate_other_arenas_for_sym_write(
+                                st, sym_b, sym_r, 32u, min_pres);
+                            SymRelArena *ar = alloc_sym_arena(st, sym_b);
                             for (uint8_t b = 0; b < 32; ++b) {
-                                st.sym_rel_mem[sym_r + b] =
+                                ar->cells[sym_r + b] =
                                     (val_e == STATIC_EXPR_INVALID)
                                         ? SymByte{}
                                         : SymByte{
                                               .expr = val_e, .byte_idx = b};
                             }
-                            st.has_forwarded_calldata = false;
+                            if (!keep_fwd) {
+                                clear_forwarded_calldata(st);
+                            }
+                            else if (val_e != zero_id) {
+                                st.forward_prefix_end = 0;
+                            }
                         }
                         else {
-                            if (depends_on_calldata(off_e)) {
-                                saw_calldata_branch = true;
+                            bool const keep_fwd =
+                                is_at_or_past_forwarded_end(st, off_e);
+                            size_t const min_pres =
+                                (keep_fwd && val_e == zero_id)
+                                    ? static_cast<size_t>(st.forward_prefix_end)
+                                    : 0u;
+                            wipe_mem_from_expr(st, off_e, keep_fwd, min_pres);
+                            if (val_e != zero_id) {
+                                st.forward_prefix_end = 0;
                             }
-                            wipe_mem_from_expr(st, off_e);
                         }
                         break;
                     }
@@ -2495,34 +3706,47 @@ namespace
                                          : SymByte{
                                                .expr = val_e, .byte_idx = 31};
                             }
-                            invalidate_sym_rel_for_const_write(st, off, 1u);
-                            st.has_forwarded_calldata = false;
+                            invalidate_sym_arenas_for_const_write(st, off, 1u);
+                            if (st.has_forwarded_calldata &&
+                                (st.forward_dest_expr == STATIC_EXPR_INVALID ||
+                                 off + 1u > expr_lo[st.forward_dest_expr])) {
+                                clear_forwarded_calldata(st);
+                            }
                         }
                         else if (
                             decompose_sym_ptr(off_e, sym_b, sym_r) &&
                             sym_r < SYM_REL_MEM_BYTES) {
-                            size_t const min_c = static_cast<size_t>(
-                                std::min<uint64_t>(mem_bytes, expr_lo[off_e]));
-                            for (size_t i = min_c; i < mem_bytes; ++i) {
-                                st.mem[i] = SymByte{};
-                            }
-                            if (st.sym_base_expr != sym_b ||
-                                st.sym_rel_mem.size() != SYM_REL_MEM_BYTES) {
-                                st.sym_base_expr = sym_b;
-                                st.sym_rel_mem.assign(
-                                    SYM_REL_MEM_BYTES, SymByte{});
-                            }
-                            st.sym_rel_mem[sym_r] =
+                            bool const keep_fwd =
+                                is_at_or_past_forwarded_end(st, off_e);
+                            size_t const min_pres =
+                                (keep_fwd && val_e == zero_id)
+                                    ? static_cast<size_t>(st.forward_prefix_end)
+                                    : 0u;
+                            invalidate_other_arenas_for_sym_write(
+                                st, sym_b, sym_r, 1u, min_pres);
+                            SymRelArena *ar = alloc_sym_arena(st, sym_b);
+                            ar->cells[sym_r] =
                                 (val_e == STATIC_EXPR_INVALID)
                                     ? SymByte{}
                                     : SymByte{.expr = val_e, .byte_idx = 31};
-                            st.has_forwarded_calldata = false;
+                            if (!keep_fwd) {
+                                clear_forwarded_calldata(st);
+                            }
+                            else if (val_e != zero_id) {
+                                st.forward_prefix_end = 0;
+                            }
                         }
                         else {
-                            if (depends_on_calldata(off_e)) {
-                                saw_calldata_branch = true;
+                            bool const keep_fwd =
+                                is_at_or_past_forwarded_end(st, off_e);
+                            size_t const min_pres =
+                                (keep_fwd && val_e == zero_id)
+                                    ? static_cast<size_t>(st.forward_prefix_end)
+                                    : 0u;
+                            wipe_mem_from_expr(st, off_e, keep_fwd, min_pres);
+                            if (val_e != zero_id) {
+                                st.forward_prefix_end = 0;
                             }
-                            wipe_mem_from_expr(st, off_e);
                         }
                         break;
                     }
@@ -2549,15 +3773,14 @@ namespace
                                  ++i) {
                                 st.mem[dst + i] = tmp[i];
                             }
-                            invalidate_sym_rel_for_const_write(st, dst, len);
-                            st.has_forwarded_calldata = false;
+                            invalidate_sym_arenas_for_const_write(st, dst, len);
+                            if (st.has_forwarded_calldata &&
+                                (st.forward_dest_expr == STATIC_EXPR_INVALID ||
+                                 dst + len > expr_lo[st.forward_dest_expr])) {
+                                clear_forwarded_calldata(st);
+                            }
                         }
                         else {
-                            if (depends_on_calldata(dst_e) ||
-                                depends_on_calldata(src_e) ||
-                                depends_on_calldata(len_e)) {
-                                saw_calldata_branch = true;
-                            }
                             wipe_mem_from_expr(st, dst_e);
                         }
                         break;
@@ -2588,8 +3811,8 @@ namespace
                                 st.mem[dst + i] =
                                     SymByte{.expr = w, .byte_idx = b_idx};
                             }
-                            invalidate_sym_rel_for_const_write(st, dst, len);
-                            st.has_forwarded_calldata = false;
+                            invalidate_sym_arenas_for_const_write(st, dst, len);
+                            clear_forwarded_calldata(st);
                         }
                         else if (
                             is_const_u64(src_e, src) &&
@@ -2597,17 +3820,9 @@ namespace
                             decompose_sym_ptr(dst_e, sym_b, sym_r) &&
                             len <= SYM_REL_MEM_BYTES &&
                             sym_r + len <= SYM_REL_MEM_BYTES) {
-                            size_t const min_c = static_cast<size_t>(
-                                std::min<uint64_t>(mem_bytes, expr_lo[dst_e]));
-                            for (size_t i = min_c; i < mem_bytes; ++i) {
-                                st.mem[i] = SymByte{};
-                            }
-                            if (st.sym_base_expr != sym_b ||
-                                st.sym_rel_mem.size() != SYM_REL_MEM_BYTES) {
-                                st.sym_base_expr = sym_b;
-                                st.sym_rel_mem.assign(
-                                    SYM_REL_MEM_BYTES, SymByte{});
-                            }
+                            invalidate_other_arenas_for_sym_write(
+                                st, sym_b, sym_r, len);
+                            SymRelArena *ar = alloc_sym_arena(st, sym_b);
                             for (uint64_t i = 0; i < len; ++i) {
                                 uint64_t const cd_pos = src + i;
                                 uint64_t const word_off = cd_pos & ~31ULL;
@@ -2615,39 +3830,100 @@ namespace
                                     static_cast<uint8_t>(cd_pos & 31ULL);
                                 uint16_t const w =
                                     make_calldataload(make_const(word_off));
-                                st.sym_rel_mem[sym_r + i] =
+                                ar->cells[sym_r + i] =
                                     SymByte{.expr = w, .byte_idx = b_idx};
                             }
-                            st.has_forwarded_calldata = false;
+                            clear_forwarded_calldata(st);
                         }
                         else if (
-                            is_const_u64(dst_e, dst) &&
-                            is_const_u64(src_e, src) && dst <= 256u &&
-                            src <= 256u &&
-                            ((len_e != STATIC_EXPR_INVALID &&
-                              sum.exprs[len_e].op ==
-                                  StaticExprOp::CallDataSize &&
-                              src == 0) ||
-                             (len_e != STATIC_EXPR_INVALID &&
-                              sum.exprs[len_e].op == StaticExprOp::Sub &&
-                              sum.exprs[len_e].a != STATIC_EXPR_INVALID &&
-                              sum.exprs[sum.exprs[len_e].a].op ==
-                                  StaticExprOp::CallDataSize &&
-                              is_const(sum.exprs[len_e].b) &&
-                              const_val(sum.exprs[len_e].b) == src))) {
-                            // Standard proxy CALLDATACOPY(dst, src,
-                            // CALLDATASIZE - src)!
-                            wipe_mem(st, static_cast<size_t>(dst));
+                            is_const_u64(src_e, src) && src <= 256u &&
+                            (src == 0u ||
+                             ((mode == AnalyzeModeKind::KnownSelector ||
+                               mode == AnalyzeModeKind::UnmatchedSelector) &&
+                              src <= 4u) ||
+                             (cd_spec != nullptr && cd_spec->active &&
+                              cd_spec->exact_cd_size >= src)) &&
+                            is_cds_minus_const(len_e, src) &&
+                            ((is_const_u64(dst_e, dst) && dst <= 1024u) ||
+                             (enable_router_templates &&
+                              dst_e != STATIC_EXPR_INVALID &&
+                              !is_nondet_expr(dst_e) &&
+                              expr_hi[dst_e] <= BOUND_SAFE_MAX))) {
+                            // Proxy / Diamond fallback CALLDATACOPY(dst_e, src,
+                            // CALLDATASIZE - src) (constant or symbolic dst_e)!
+                            uint16_t prefix_end = 0;
+                            if (is_const_u64(dst_e, dst)) {
+                                uint64_t zero_prefix = 0;
+                                if (enable_router_templates &&
+                                    mode !=
+                                        AnalyzeModeKind::DiscoverSelectors &&
+                                    dst < mem_bytes) {
+                                    uint64_t const max_p = std::min<uint64_t>(
+                                        256u, mem_bytes - dst);
+                                    while (zero_prefix < max_p &&
+                                           st.mem[dst + zero_prefix].expr ==
+                                               zero_id) {
+                                        ++zero_prefix;
+                                    }
+                                }
+                                wipe_mem(st, static_cast<size_t>(dst));
+                                for (uint64_t i = 0; i < zero_prefix; ++i) {
+                                    uint64_t const cd_pos = src + i;
+                                    uint64_t const word_off = cd_pos & ~31ULL;
+                                    uint8_t const b_idx =
+                                        static_cast<uint8_t>(cd_pos & 31ULL);
+                                    uint16_t const w =
+                                        make_calldataload(make_const(word_off));
+                                    st.mem[dst + i] =
+                                        SymByte{.expr = w, .byte_idx = b_idx};
+                                }
+                                prefix_end =
+                                    static_cast<uint16_t>(dst + zero_prefix);
+                            }
+                            else {
+                                wipe_mem_from_expr(st, dst_e);
+                            }
+                            clear_forwarded_calldata(st);
                             st.has_forwarded_calldata = true;
-                            st.forward_dest_off = static_cast<uint16_t>(dst);
+                            st.forward_dest_expr = dst_e;
                             st.forward_src_off = static_cast<uint16_t>(src);
+                            st.forward_prefix_end = prefix_end;
+                        }
+                        else if (
+                            enable_router_templates &&
+                            mode != AnalyzeModeKind::DiscoverSelectors &&
+                            dst_e != STATIC_EXPR_INVALID &&
+                            !is_nondet_expr(dst_e) &&
+                            expr_hi[dst_e] <= BOUND_SAFE_MAX &&
+                            src_e != STATIC_EXPR_INVALID &&
+                            !is_nondet_expr(src_e) &&
+                            len_e != STATIC_EXPR_INVALID &&
+                            !is_nondet_expr(len_e)) {
+                            // Dynamic calldata slice CALLDATACOPY(dst_e, src_e, len_e):
+                            // Surviving EVM memory-expansion gas proves len_e < 2^32.
+                            wipe_mem_from_expr(st, dst_e);
+                            uint16_t bounded_len = len_e;
+                            if (expr_hi[len_e] > 0xffffffffULL) {
+                                uint16_t const cl = make_binary(
+                                    StaticExprOp::And,
+                                    make_const(0xffffffffULL),
+                                    len_e);
+                                if (cl != STATIC_EXPR_INVALID) {
+                                    bounded_len = cl;
+                                    for (uint16_t &sv : st.stack) {
+                                        if (sv == len_e) {
+                                            sv = cl;
+                                        }
+                                    }
+                                }
+                            }
+                            clear_forwarded_calldata(st);
+                            st.has_forwarded_calldata = true;
+                            st.forward_dest_expr = dst_e;
+                            st.forward_src_expr = src_e;
+                            st.forward_len_expr = bounded_len;
                         }
                         else {
-                            if (depends_on_calldata(dst_e) ||
-                                depends_on_calldata(src_e) ||
-                                depends_on_calldata(len_e)) {
-                                saw_calldata_branch = true;
-                            }
                             wipe_mem_from_expr(st, dst_e);
                         }
                         break;
@@ -2676,8 +3952,12 @@ namespace
                                 st.mem[dst + i] = SymByte{
                                     .expr = make_const(byte_v), .byte_idx = 31};
                             }
-                            invalidate_sym_rel_for_const_write(st, dst, len);
-                            st.has_forwarded_calldata = false;
+                            invalidate_sym_arenas_for_const_write(st, dst, len);
+                            if (st.has_forwarded_calldata &&
+                                (st.forward_dest_expr == STATIC_EXPR_INVALID ||
+                                 dst + len > expr_lo[st.forward_dest_expr])) {
+                                clear_forwarded_calldata(st);
+                            }
                         }
                         else if (
                             is_const_u64(src_e, src) &&
@@ -2685,33 +3965,24 @@ namespace
                             decompose_sym_ptr(dst_e, sym_b, sym_r) &&
                             len <= SYM_REL_MEM_BYTES &&
                             sym_r + len <= SYM_REL_MEM_BYTES) {
-                            size_t const min_c = static_cast<size_t>(
-                                std::min<uint64_t>(mem_bytes, expr_lo[dst_e]));
-                            for (size_t i = min_c; i < mem_bytes; ++i) {
-                                st.mem[i] = SymByte{};
-                            }
-                            if (st.sym_base_expr != sym_b ||
-                                st.sym_rel_mem.size() != SYM_REL_MEM_BYTES) {
-                                st.sym_base_expr = sym_b;
-                                st.sym_rel_mem.assign(
-                                    SYM_REL_MEM_BYTES, SymByte{});
-                            }
+                            bool const keep_fwd =
+                                is_at_or_past_forwarded_end(st, dst_e);
+                            invalidate_other_arenas_for_sym_write(
+                                st, sym_b, sym_r, len);
+                            SymRelArena *ar = alloc_sym_arena(st, sym_b);
                             for (uint64_t i = 0; i < len; ++i) {
                                 uint8_t const byte_v =
                                     (src + i < bytecode.size())
                                         ? bytecode[src + i]
                                         : uint8_t{0};
-                                st.sym_rel_mem[sym_r + i] = SymByte{
+                                ar->cells[sym_r + i] = SymByte{
                                     .expr = make_const(byte_v), .byte_idx = 31};
                             }
-                            st.has_forwarded_calldata = false;
+                            if (!keep_fwd) {
+                                clear_forwarded_calldata(st);
+                            }
                         }
                         else {
-                            if (depends_on_calldata(dst_e) ||
-                                depends_on_calldata(src_e) ||
-                                depends_on_calldata(len_e)) {
-                                saw_calldata_branch = true;
-                            }
                             wipe_mem_from_expr(st, dst_e);
                         }
                         break;
@@ -2732,26 +4003,26 @@ namespace
                                  ++i) {
                                 st.mem[dst + i] = SymByte{};
                             }
-                            invalidate_sym_rel_for_const_write(st, dst, len);
-                            st.has_forwarded_calldata = false;
+                            invalidate_sym_arenas_for_const_write(st, dst, len);
+                            if (st.has_forwarded_calldata &&
+                                (st.forward_dest_expr == STATIC_EXPR_INVALID ||
+                                 dst + len > expr_lo[st.forward_dest_expr])) {
+                                clear_forwarded_calldata(st);
+                            }
                         }
                         else {
-                            if (depends_on_calldata(dst_e) ||
-                                depends_on_calldata(len_e)) {
-                                saw_calldata_branch = true;
-                            }
-                            wipe_mem_from_expr(st, dst_e);
+                            bool const keep_fwd =
+                                is_at_or_past_forwarded_end(st, dst_e);
+                            wipe_mem_from_expr(st, dst_e, keep_fwd);
                         }
                         break;
                     }
                     case OpCode::SLoad: {
                         auto const slot_e = pop1();
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
-                            if (slot_e == STATIC_EXPR_INVALID) {
-                                sum.is_infinite = true;
-                                if (saw_calldata_branch) {
-                                    sum.needs_concrete_eval = true;
-                                }
+                            if (slot_e == STATIC_EXPR_INVALID ||
+                                is_nondet_expr(slot_e)) {
+                                sum.reads_all_self_storage = true;
                                 st.stack.push_back(STATIC_EXPR_INVALID);
                             }
                             else {
@@ -2794,7 +4065,6 @@ namespace
                                         .a = slot_e}));
                                 }
                                 else {
-                                    saw_calldata_branch = true;
                                     st.stack.push_back(STATIC_EXPR_INVALID);
                                 }
                             }
@@ -2830,20 +4100,16 @@ namespace
                                 st.saw_arbitrary_write_or_call = true;
                             }
                         }
-                        else if (
-                            slot_e != STATIC_EXPR_INVALID &&
-                            sum.exprs[slot_e].op == StaticExprOp::Keccak256) {
+                        else if (is_keccak_slot_expr(slot_e)) {
                             st.saw_keccak_sstore = true;
                         }
                         else {
                             st.saw_arbitrary_write_or_call = true;
                         }
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
-                            if (slot_e == STATIC_EXPR_INVALID) {
-                                sum.is_infinite = true;
-                                if (saw_calldata_branch) {
-                                    sum.needs_concrete_eval = true;
-                                }
+                            if (slot_e == STATIC_EXPR_INVALID ||
+                                is_nondet_expr(slot_e)) {
+                                sum.writes_all_self_storage = true;
                             }
                             else {
                                 add_slot_effect(slot_e, /*is_write=*/true);
@@ -2859,15 +4125,7 @@ namespace
                             (void)pop1();
                         }
                         st.saw_arbitrary_write_or_call = true;
-                        st.last_rds_expr =
-                            (enable_router_templates &&
-                             mode != AnalyzeModeKind::DiscoverSelectors)
-                                ? make_opaque_sym(0u, 0x0fffffffULL)
-                                : STATIC_EXPR_INVALID;
-                        st.stack.push_back(STATIC_EXPR_INVALID);
-                        if (mode != AnalyzeModeKind::DiscoverSelectors) {
-                            sum.is_infinite = true;
-                        }
+                        abort_path_or_mark_infinite(st, aborted_block);
                         break;
                     }
                     case OpCode::Call:
@@ -2886,133 +4144,319 @@ namespace
                         }
 
                         if (mode != AnalyzeModeKind::DiscoverSelectors) {
-                            if (addr_e == STATIC_EXPR_INVALID) {
-                                sum.is_infinite = true;
-                                if (saw_calldata_branch) {
-                                    sum.needs_concrete_eval = true;
+                            size_t cs_idx = SIZE_MAX;
+                            for (size_t k = 0; k < all_call_pcs.size(); ++k) {
+                                if (all_call_pcs[k] == ins.pc()) {
+                                    cs_idx = k;
+                                    break;
+                                }
+                            }
+                            if (cs_idx == SIZE_MAX &&
+                                all_call_pcs.size() <
+                                    st.call_site_visits.size()) {
+                                cs_idx = all_call_pcs.size();
+                                all_call_pcs.push_back(ins.pc());
+                            }
+
+                            uint8_t const prev_visits =
+                                (cs_idx < st.call_site_visits.size())
+                                    ? st.call_site_visits[cs_idx]
+                                    : 255u;
+                            bool const in_loop = prev_visits >= 4u;
+                            if (cs_idx < st.call_site_visits.size() &&
+                                st.call_site_visits[cs_idx] < 4u) {
+                                ++st.call_site_visits[cs_idx];
+                            }
+
+                            StaticSubCallKind const sc_kind =
+                                (ins.opcode() == OpCode::Call)
+                                    ? StaticSubCallKind::Call
+                                    : (ins.opcode() == OpCode::StaticCall
+                                           ? StaticSubCallKind::StaticCall
+                                           : StaticSubCallKind::DelegateCall);
+
+                            if (cs_idx >= st.call_site_visits.size() ||
+                                addr_e == STATIC_EXPR_INVALID ||
+                                is_nondet_expr(addr_e) ||
+                                (in_loop &&
+                                 sc_kind == StaticSubCallKind::DelegateCall)) {
+                                abort_path_or_mark_infinite(st, aborted_block);
+                                break;
+                            }
+                            else if (in_loop) {
+                                uint8_t const site_tag =
+                                    static_cast<uint8_t>(cs_idx + 1u);
+                                bool target_mismatch = false;
+                                StaticSubCallEffect *existing_sc = nullptr;
+                                for (auto &esc : sum.subcalls) {
+                                    if (esc.pad == site_tag) {
+                                        if (esc.target_expr != addr_e ||
+                                            esc.kind != sc_kind) {
+                                            target_mismatch = true;
+                                            break;
+                                        }
+                                        if (existing_sc == nullptr ||
+                                            esc.repeated_in_loop) {
+                                            existing_sc = &esc;
+                                        }
+                                    }
+                                }
+                                if (target_mismatch) {
+                                    abort_path_or_mark_infinite(
+                                        st, aborted_block);
+                                    break;
+                                }
+                                else if (existing_sc != nullptr) {
+                                    existing_sc->repeated_in_loop = true;
+                                    existing_sc->forwards_parent_calldata =
+                                        false;
+                                    existing_sc->forward_len_expr =
+                                        STATIC_EXPR_INVALID;
+                                    existing_sc->guard_expr =
+                                        STATIC_EXPR_INVALID;
+                                    existing_sc->has_known_selector = false;
+                                    existing_sc->has_known_input_size = false;
+                                    existing_sc->arg_words_count = 0;
+                                    if (existing_sc->value_expr != val_e) {
+                                        existing_sc->value_expr =
+                                            STATIC_EXPR_INVALID;
+                                    }
+                                }
+                                else {
+                                    StaticSubCallEffect sc{};
+                                    sc.kind = sc_kind;
+                                    sc.repeated_in_loop = true;
+                                    sc.pad = site_tag;
+                                    sc.target_expr = addr_e;
+                                    sc.value_expr = val_e;
+                                    sum.subcalls.push_back(sc);
                                 }
                             }
                             else {
                                 StaticSubCallEffect sc{};
-                                sc.kind =
-                                    (ins.opcode() == OpCode::Call)
-                                        ? StaticSubCallKind::Call
-                                        : (ins.opcode() == OpCode::StaticCall
-                                               ? StaticSubCallKind::StaticCall
-                                               : StaticSubCallKind::DelegateCall);
+                                sc.kind = sc_kind;
+                                sc.pad = static_cast<uint8_t>(cs_idx + 1u);
+                                sc.guard_expr = build_path_guard_expr(st);
                                 sc.target_expr = addr_e;
                                 sc.value_expr = val_e;
+
+                                auto const matches_fwd_len =
+                                    [&](uint16_t const le) noexcept {
+                                        if (st.forward_len_expr ==
+                                                STATIC_EXPR_INVALID ||
+                                            le == STATIC_EXPR_INVALID) {
+                                            return false;
+                                        }
+                                        if (le == st.forward_len_expr) {
+                                            return true;
+                                        }
+                                        auto const &fn =
+                                            sum.exprs[st.forward_len_expr];
+                                        return fn.op == StaticExprOp::And &&
+                                               is_const(fn.a) &&
+                                               const_val(fn.a) ==
+                                                   0xffffffffULL &&
+                                               fn.b == le;
+                                    };
 
                                 uint64_t in_off = 0, in_len = 0;
                                 uint16_t sym_in_b = STATIC_EXPR_INVALID;
                                 uint64_t sym_in_r = 0;
                                 if (st.has_forwarded_calldata &&
-                                    is_const_u64(in_off_e, in_off) &&
-                                    in_off == st.forward_dest_off &&
-                                    in_len_e != STATIC_EXPR_INVALID &&
-                                    ((sum.exprs[in_len_e].op ==
-                                          StaticExprOp::CallDataSize &&
-                                      st.forward_src_off == 0) ||
-                                     (sum.exprs[in_len_e].op ==
-                                          StaticExprOp::Sub &&
-                                      sum.exprs[in_len_e].a !=
-                                          STATIC_EXPR_INVALID &&
-                                      sum.exprs[sum.exprs[in_len_e].a].op ==
-                                          StaticExprOp::CallDataSize &&
-                                      is_const(sum.exprs[in_len_e].b) &&
-                                      const_val(sum.exprs[in_len_e].b) ==
-                                          st.forward_src_off))) {
+                                    st.forward_len_expr == STATIC_EXPR_INVALID &&
+                                    in_off_e == st.forward_dest_expr &&
+                                    is_cds_minus_const(
+                                        in_len_e, st.forward_src_off)) {
                                     sc.forwards_parent_calldata = true;
                                     sc.forward_src_offset = st.forward_src_off;
+                                    sc.forward_len_expr = STATIC_EXPR_INVALID;
                                 }
-                                else if (is_const_u64(in_len_e, in_len)) {
-                                    SymByte const *in_cells = nullptr;
-                                    size_t in_cap = 0;
-                                    uint64_t cell_off = 0;
-                                    if (is_const_u64(in_off_e, in_off)) {
-                                        in_cells = st.mem.data();
-                                        in_cap = mem_bytes;
-                                        cell_off = in_off;
-                                    }
-                                    else if (
-                                        decompose_sym_ptr(
-                                            in_off_e, sym_in_b, sym_in_r) &&
-                                        sym_in_b == st.sym_base_expr &&
-                                        !st.sym_rel_mem.empty()) {
-                                        in_cells = st.sym_rel_mem.data();
-                                        in_cap = st.sym_rel_mem.size();
-                                        cell_off = sym_in_r;
-                                    }
-                                    if (in_cells != nullptr) {
-                                        sc.has_known_input_size = true;
-                                        sc.known_input_size =
-                                            static_cast<uint32_t>(in_len);
-                                        if (in_len >= 4 &&
-                                            cell_off + 4 <= in_cap) {
-                                            bool sel_const = true;
-                                            uint8_t sbuf[4]{};
-                                            for (uint8_t b = 0; b < 4; ++b) {
-                                                auto const c =
-                                                    in_cells[cell_off + b];
-                                                if (!is_const(c.expr)) {
-                                                    sel_const = false;
-                                                    break;
-                                                }
-                                                auto const wb =
-                                                    store_be_as<bytes32_t>(
-                                                        const_val(c.expr));
-                                                sbuf[b] = wb.bytes[c.byte_idx];
+                                else {
+                                    if (is_const_u64(in_len_e, in_len)) {
+                                        if (in_len == 0u) {
+                                            sc.has_known_input_size = true;
+                                            sc.known_input_size = 0u;
+                                        }
+                                        else {
+                                            SymByte const *in_cells = nullptr;
+                                            size_t in_cap = 0;
+                                            uint64_t cell_off = 0;
+                                            if (is_const_u64(in_off_e, in_off)) {
+                                                in_cells = st.mem.data();
+                                                in_cap = mem_bytes;
+                                                cell_off = in_off;
                                             }
-                                            if (sel_const) {
-                                                sc.has_known_selector = true;
-                                                sc.sub_selector =
-                                                    (static_cast<uint32_t>(
-                                                         sbuf[0])
-                                                     << 24) |
-                                                    (static_cast<uint32_t>(
-                                                         sbuf[1])
-                                                     << 16) |
-                                                    (static_cast<uint32_t>(
-                                                         sbuf[2])
-                                                     << 8) |
-                                                    static_cast<uint32_t>(
-                                                        sbuf[3]);
+                                            else if (decompose_sym_ptr(
+                                                         in_off_e,
+                                                         sym_in_b,
+                                                         sym_in_r)) {
+                                                if (SymRelArena const *ar =
+                                                        find_sym_arena(
+                                                            st, sym_in_b);
+                                                    ar != nullptr) {
+                                                    in_cells = ar->cells.data();
+                                                    in_cap = ar->cells.size();
+                                                    cell_off = sym_in_r;
+                                                }
+                                            }
+                                            if (in_cells != nullptr) {
+                                                sc.has_known_input_size = true;
+                                                sc.known_input_size =
+                                                    static_cast<uint32_t>(in_len);
+                                                if (in_len >= 4 &&
+                                                    cell_off + 4 <= in_cap) {
+                                                    bool sel_const = true;
+                                                    uint8_t sbuf[4]{};
+                                                    for (uint8_t b = 0; b < 4;
+                                                         ++b) {
+                                                        auto const c =
+                                                            in_cells[cell_off + b];
+                                                        if (!try_eval_known_byte(
+                                                                c.expr,
+                                                                c.byte_idx,
+                                                                sbuf[b])) {
+                                                            sel_const = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if (sel_const) {
+                                                        sc.has_known_selector =
+                                                            true;
+                                                        sc.sub_selector =
+                                                            (static_cast<uint32_t>(
+                                                                 sbuf[0])
+                                                             << 24) |
+                                                            (static_cast<uint32_t>(
+                                                                 sbuf[1])
+                                                             << 16) |
+                                                            (static_cast<uint32_t>(
+                                                                 sbuf[2])
+                                                             << 8) |
+                                                            static_cast<uint32_t>(
+                                                                sbuf[3]);
+                                                    }
+                                                }
+                                                if (in_len > 4 &&
+                                                    cell_off + 4 <= in_cap) {
+                                                    uint64_t const n_words =
+                                                        std::min<uint64_t>(
+                                                            (in_len - 4 + 31) / 32,
+                                                            16);
+                                                    sc.arg_words_start =
+                                                        static_cast<uint16_t>(
+                                                            sum.subcall_arg_words
+                                                                .size());
+                                                    sc.arg_words_count =
+                                                        static_cast<uint16_t>(
+                                                            n_words);
+                                                    for (uint64_t w = 0;
+                                                         w < n_words;
+                                                         ++w) {
+                                                        uint64_t const w_off =
+                                                            cell_off + 4 + w * 32;
+                                                        if (w_off + 32 <= in_cap) {
+                                                            sum.subcall_arg_words
+                                                                .push_back(
+                                                                    load_word_from_cells(
+                                                                        in_cells,
+                                                                        in_cap,
+                                                                        w_off));
+                                                        }
+                                                        else {
+                                                            sum.subcall_arg_words
+                                                                .push_back(
+                                                                    STATIC_EXPR_INVALID);
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
-                                        if (in_len > 4 &&
-                                            cell_off + 4 <= in_cap) {
-                                            uint64_t const n_words =
-                                                std::min<uint64_t>(
-                                                    (in_len - 4 + 31) / 32, 8);
-                                            sc.arg_words_start =
-                                                static_cast<uint16_t>(
-                                                    sum.subcall_arg_words
-                                                        .size());
-                                            sc.arg_words_count =
-                                                static_cast<uint16_t>(n_words);
-                                            for (uint64_t w = 0; w < n_words;
-                                                 ++w) {
-                                                uint64_t const w_off =
-                                                    cell_off + 4 + w * 32;
-                                                if (w_off + 32 <= in_cap) {
-                                                    sum.subcall_arg_words
-                                                        .push_back(
-                                                            load_word_from_cells(
-                                                                in_cells,
-                                                                in_cap,
-                                                                w_off));
-                                                }
-                                                else {
-                                                    sum.subcall_arg_words
-                                                        .push_back(
-                                                            STATIC_EXPR_INVALID);
-                                                }
-                                            }
+                                    }
+
+                                    if (!sc.has_known_selector &&
+                                        !(sc.has_known_input_size &&
+                                          sc.known_input_size == 0u) &&
+                                        st.has_forwarded_calldata &&
+                                        st.forward_len_expr !=
+                                            STATIC_EXPR_INVALID &&
+                                        in_off_e == st.forward_dest_expr &&
+                                        matches_fwd_len(in_len_e)) {
+                                        if (sc.arg_words_count > 0u) {
+                                            sum.subcall_arg_words.resize(
+                                                sc.arg_words_start);
+                                            sc.arg_words_count = 0u;
                                         }
+                                        sc.has_known_input_size = false;
+                                        sc.forwards_parent_calldata = true;
+                                        sc.forward_src_offset =
+                                            st.forward_src_expr;
+                                        sc.forward_len_expr =
+                                            st.forward_len_expr;
                                     }
                                 }
 
-                                sum.subcalls.push_back(sc);
+                                bool merged_existing_sc = false;
+                                for (auto &esc : sum.subcalls) {
+                                    if (esc.kind == sc.kind &&
+                                        esc.repeated_in_loop ==
+                                            sc.repeated_in_loop &&
+                                        esc.pad == sc.pad &&
+                                        esc.target_expr == sc.target_expr &&
+                                        esc.value_expr == sc.value_expr &&
+                                        esc.forwards_parent_calldata ==
+                                            sc.forwards_parent_calldata &&
+                                        esc.forward_src_offset ==
+                                            sc.forward_src_offset &&
+                                        esc.forward_len_expr ==
+                                            sc.forward_len_expr &&
+                                        esc.has_known_input_size ==
+                                            sc.has_known_input_size &&
+                                        esc.known_input_size ==
+                                            sc.known_input_size &&
+                                        esc.has_known_selector ==
+                                            sc.has_known_selector &&
+                                        esc.sub_selector == sc.sub_selector &&
+                                        esc.arg_words_count ==
+                                            sc.arg_words_count) {
+                                        bool same_args = true;
+                                        for (uint16_t w = 0;
+                                             w < sc.arg_words_count;
+                                             ++w) {
+                                            if (sum.subcall_arg_words
+                                                    [esc.arg_words_start + w] !=
+                                                sum.subcall_arg_words
+                                                    [sc.arg_words_start + w]) {
+                                                same_args = false;
+                                                break;
+                                            }
+                                        }
+                                        if (same_args) {
+                                            if (esc.guard_expr ==
+                                                    sc.guard_expr ||
+                                                esc.guard_expr ==
+                                                    STATIC_EXPR_INVALID) {
+                                                merged_existing_sc = true;
+                                                break;
+                                            }
+                                            if (sc.guard_expr ==
+                                                STATIC_EXPR_INVALID) {
+                                                esc.guard_expr =
+                                                    STATIC_EXPR_INVALID;
+                                                merged_existing_sc = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (merged_existing_sc) {
+                                    if (sc.arg_words_count > 0u) {
+                                        sum.subcall_arg_words.resize(
+                                            sc.arg_words_start);
+                                    }
+                                }
+                                else {
+                                    sum.subcalls.push_back(sc);
+                                }
                             }
                         }
 
@@ -3031,36 +4475,40 @@ namespace
                                  ++i) {
                                 st.mem[ro + i] = SymByte{};
                             }
-                            invalidate_sym_rel_for_const_write(st, ro, rl);
+                            invalidate_sym_arenas_for_const_write(st, ro, rl);
                             if (st.has_forwarded_calldata &&
-                                ro + rl > st.forward_dest_off) {
-                                st.has_forwarded_calldata = false;
+                                (st.forward_dest_expr == STATIC_EXPR_INVALID ||
+                                 ro + rl > expr_lo[st.forward_dest_expr])) {
+                                clear_forwarded_calldata(st);
                             }
                         }
                         else if (
                             is_const_u64(ret_len_e, rl) &&
-                            decompose_sym_ptr(ret_off_e, sym_ret_b, sym_ret_r) &&
-                            sym_ret_b == st.sym_base_expr &&
-                            !st.sym_rel_mem.empty()) {
-                            size_t const min_c = static_cast<size_t>(
-                                std::min<uint64_t>(
-                                    mem_bytes, expr_lo[ret_off_e]));
-                            for (size_t i = min_c; i < mem_bytes; ++i) {
-                                st.mem[i] = SymByte{};
+                            decompose_sym_ptr(ret_off_e, sym_ret_b, sym_ret_r)) {
+                            bool const keep_fwd =
+                                is_at_or_past_forwarded_end(st, ret_off_e);
+                            invalidate_other_arenas_for_sym_write(
+                                st, sym_ret_b, sym_ret_r, rl);
+                            if (SymRelArena *ar = alloc_sym_arena(st, sym_ret_b);
+                                ar != nullptr) {
+                                for (uint64_t i = 0;
+                                     i < rl && sym_ret_r + i < ar->cells.size();
+                                     ++i) {
+                                    ar->cells[sym_ret_r + i] = SymByte{};
+                                }
                             }
-                            for (uint64_t i = 0;
-                                 i < rl && sym_ret_r + i < st.sym_rel_mem.size();
-                                 ++i) {
-                                st.sym_rel_mem[sym_ret_r + i] = SymByte{};
+                            if (!keep_fwd) {
+                                clear_forwarded_calldata(st);
                             }
-                            st.has_forwarded_calldata = false;
                         }
                         else if (
                             is_const_u64(ret_off_e, ro) && ro < mem_bytes) {
                             wipe_mem(st, static_cast<size_t>(ro));
                         }
                         else {
-                            wipe_mem_from_expr(st, ret_off_e);
+                            bool const keep_fwd =
+                                is_at_or_past_forwarded_end(st, ret_off_e);
+                            wipe_mem_from_expr(st, ret_off_e, keep_fwd);
                         }
 
                         st.last_rds_expr =
@@ -3085,9 +4533,7 @@ namespace
                 case Terminator::InvalidInstruction:
                     break;
                 case Terminator::SelfDestruct:
-                    if (mode != AnalyzeModeKind::DiscoverSelectors) {
-                        sum.is_infinite = true;
-                    }
+                    abort_path_or_mark_infinite(st, aborted_block);
                     break;
                 case Terminator::FallThrough:
                     (void)enqueue(
@@ -3101,10 +4547,7 @@ namespace
                     st.stack.pop_back();
                     uint64_t pc = 0;
                     if (!is_const_u64(dst_e, pc)) {
-                        sum.is_infinite = true;
-                        if (saw_calldata_branch || depends_on_calldata(dst_e)) {
-                            sum.needs_concrete_eval = true;
-                        }
+                        abort_path_or_mark_infinite(st, aborted_block);
                         break;
                     }
                     auto const jit = ir.jump_dests().find(
@@ -3139,6 +4582,10 @@ namespace
                         norm_c = sum.exprs[norm_c].a;
                         inv_c = !inv_c;
                     }
+                    if (is_nondet_expr(norm_c)) {
+                        norm_c = STATIC_EXPR_INVALID;
+                        inv_c = false;
+                    }
 
                     if (enable_router_templates &&
                         mode != AnalyzeModeKind::DiscoverSelectors &&
@@ -3161,14 +4608,110 @@ namespace
                         }
                     }
 
-                    if (take_true && take_false && depends_on_calldata(cond_e)) {
-                        saw_calldata_branch = true;
-                    }
-
                     if (take_true && take_false && enable_router_templates &&
                         mode != AnalyzeModeKind::DiscoverSelectors) {
                         Stage1State st_false = st;
                         Stage1State st_true = st;
+
+                        // solc 0.8 uint64 ABI allocation guard refinement:
+                        // On the branch where unsigned `x <= C <= 2^64 - 1` is
+                        // proven, `x == (x & 0xffffffffffffffff)` is an exact
+                        // 256-bit identity with `expr_hi <= 2^64 - 1`!
+                        if (norm_c != STATIC_EXPR_INVALID) {
+                            auto const &nce = sum.exprs[norm_c];
+                            uint16_t bound_x = STATIC_EXPR_INVALID;
+                            bool clamp_on_norm_zero = false;
+                            if (nce.op == StaticExprOp::Gt) {
+                                if (is_const(nce.b) &&
+                                    const_val(nce.b) <=
+                                        0xffffffffffffffffULL) {
+                                    bound_x = nce.a;
+                                    clamp_on_norm_zero = true;
+                                }
+                                else if (
+                                    is_const(nce.a) &&
+                                    const_val(nce.a) <=
+                                        (uint256_t{1} << 64)) {
+                                    bound_x = nce.b;
+                                    clamp_on_norm_zero = false;
+                                }
+                            }
+                            else if (nce.op == StaticExprOp::Lt) {
+                                if (is_const(nce.b) &&
+                                    const_val(nce.b) <=
+                                        (uint256_t{1} << 64)) {
+                                    bound_x = nce.a;
+                                    clamp_on_norm_zero = false;
+                                }
+                                else if (
+                                    is_const(nce.a) &&
+                                    const_val(nce.a) <=
+                                        0xffffffffffffffffULL) {
+                                    bound_x = nce.b;
+                                    clamp_on_norm_zero = true;
+                                }
+                            }
+                            if (bound_x != STATIC_EXPR_INVALID &&
+                                !is_nondet_expr(bound_x) &&
+                                expr_hi[bound_x] > 0xffffffffffffffffULL) {
+                                Stage1State &clamped_st =
+                                    (clamp_on_norm_zero == !inv_c) ? st_false
+                                                                   : st_true;
+                                uint16_t clamped_x = STATIC_EXPR_INVALID;
+                                for (uint16_t &slot_v : clamped_st.stack) {
+                                    if (slot_v == bound_x) {
+                                        if (clamped_x == STATIC_EXPR_INVALID) {
+                                            clamped_x = make_binary(
+                                                StaticExprOp::And,
+                                                make_const(
+                                                    0xffffffffffffffffULL),
+                                                bound_x);
+                                        }
+                                        if (clamped_x != STATIC_EXPR_INVALID) {
+                                            slot_v = clamped_x;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        uint64_t pc = 0;
+                        bool const dst_is_const = is_const_u64(dst_e, pc);
+                        auto const jit =
+                            dst_is_const
+                                ? ir.jump_dests().find(
+                                      static_cast<vm::compiler::byte_offset>(pc))
+                                : ir.jump_dests().end();
+
+                        // If one side of JumpI is a pure revert sink (0 state
+                        // reads/writes, 0 external calls, ends in REVERT),
+                        // skip enqueuing the revert sink and do not pollute
+                        // path_lits with the revert check!
+                        if (dst_is_const && pure_revert_blks != nullptr) {
+                            uint32_t const false_bid =
+                                static_cast<uint32_t>(blk.fallthrough_dest);
+                            bool const false_rev =
+                                false_bid < pure_revert_blks->size() &&
+                                (*pure_revert_blks)[false_bid] != 0u;
+                            bool const true_rev =
+                                (jit == ir.jump_dests().end()) ||
+                                (jit->second < pure_revert_blks->size() &&
+                                 (*pure_revert_blks)[jit->second] != 0u);
+                            if (false_rev && true_rev) {
+                                break;
+                            }
+                            if (true_rev && !false_rev) {
+                                (void)enqueue(false_bid, st_false);
+                                break;
+                            }
+                            if (false_rev && !true_rev) {
+                                (void)enqueue(
+                                    static_cast<uint32_t>(jit->second),
+                                    st_true);
+                                break;
+                            }
+                        }
+
                         if (norm_c == STATIC_EXPR_INVALID && st.path_valid) {
                             norm_c = make_opaque_sym(0u, 1u);
                             inv_c = false;
@@ -3207,17 +4750,10 @@ namespace
                             static_cast<uint32_t>(blk.fallthrough_dest),
                             st_false);
 
-                        uint64_t pc = 0;
-                        if (!is_const_u64(dst_e, pc)) {
-                            sum.is_infinite = true;
-                            if (saw_calldata_branch ||
-                                depends_on_calldata(dst_e)) {
-                                sum.needs_concrete_eval = true;
-                            }
+                        if (!dst_is_const) {
+                            abort_path_or_mark_infinite(st_true, aborted_block);
                             break;
                         }
-                        auto const jit = ir.jump_dests().find(
-                            static_cast<vm::compiler::byte_offset>(pc));
                         if (jit != ir.jump_dests().end()) {
                             (void)enqueue(
                                 static_cast<uint32_t>(jit->second), st_true);
@@ -3232,11 +4768,7 @@ namespace
                     if (take_true) {
                         uint64_t pc = 0;
                         if (!is_const_u64(dst_e, pc)) {
-                            sum.is_infinite = true;
-                            if (saw_calldata_branch ||
-                                depends_on_calldata(dst_e)) {
-                                sum.needs_concrete_eval = true;
-                            }
+                            abort_path_or_mark_infinite(st, aborted_block);
                             break;
                         }
                         auto const jit = ir.jump_dests().find(
@@ -3312,6 +4844,8 @@ namespace
         ankerl::unordered_dense::set<DirtySlotKey, DirtySlotKeyHash>
             dirty_slots{};
         ankerl::unordered_dense::set<Address, AddressHash>
+            all_storage_dirty_accts{};
+        ankerl::unordered_dense::set<Address, AddressHash>
             created_or_meta_dirty_accts{};
         ankerl::unordered_dense::set<Address, AddressHash>
             balance_debited_accts{};
@@ -3322,6 +4856,7 @@ namespace
         {
             has_prior_inf = false;
             dirty_slots.clear();
+            all_storage_dirty_accts.clear();
             created_or_meta_dirty_accts.clear();
             balance_debited_accts.clear();
             guard_index.clear();
@@ -3330,7 +4865,8 @@ namespace
         [[nodiscard]] bool
         is_slot_dirty(Address const &addr, bytes32_t const &slot) const noexcept
         {
-            if (created_or_meta_dirty_accts.contains(addr)) {
+            if (created_or_meta_dirty_accts.contains(addr) ||
+                all_storage_dirty_accts.contains(addr)) {
                 return true;
             }
             return dirty_slots.contains(DirtySlotKey{addr, slot});
@@ -3342,6 +4878,7 @@ namespace
     struct TxPendingDirty
     {
         std::vector<DirtySlotKey> written_slots{};
+        std::vector<Address> all_storage_written_accts{};
         std::vector<Address> meta_dirty_accts{};
         std::vector<Address> debited_accts{};
         std::vector<PrestateGuard> guards{};
@@ -3358,7 +4895,7 @@ namespace
         bool has_known_selector{false};
         uint32_t selector{0};
         // Optional known 32-byte words at offset 4 + 32*w
-        std::array<std::optional<uint256_t>, 8> arg_words{};
+        std::array<std::optional<uint256_t>, 16> arg_words{};
         uint8_t num_arg_words{0};
 
         static SymCallDataView from_raw(std::span<uint8_t const> const bytes)
@@ -3387,16 +4924,38 @@ namespace
             if (has_known_size && off >= size) {
                 return uint256_t{0};
             }
-            if (off == 0 && has_known_selector && has_known_size && size == 4) {
-                return uint256_t{selector} << 224;
-            }
-            if (off >= 4 && ((off - 4) & 31ULL) == 0) {
-                uint64_t const idx = (off - 4) >> 5;
-                if (idx < num_arg_words) {
-                    return arg_words[idx];
+            if (off == 0 && has_known_selector) {
+                if (has_known_size && size == 4) {
+                    return uint256_t{selector} << 224;
                 }
-                if (has_known_size && off >= size) {
-                    return uint256_t{0};
+                if (num_arg_words >= 1 && arg_words[0].has_value()) {
+                    return (uint256_t{selector} << 224) |
+                           (*arg_words[0] >> 32);
+                }
+            }
+            if (off >= 4) {
+                uint64_t const rel = off - 4;
+                uint64_t const idx0 = rel >> 5;
+                uint64_t const rem = rel & 31ULL;
+                auto const word_at =
+                    [&](uint64_t const idx) -> std::optional<uint256_t> {
+                    if (idx < num_arg_words) {
+                        return arg_words[idx];
+                    }
+                    if (has_known_size && 4u + idx * 32u >= size) {
+                        return uint256_t{0};
+                    }
+                    return std::nullopt;
+                };
+                if (rem == 0) {
+                    return word_at(idx0);
+                }
+                auto const w0 = word_at(idx0);
+                auto const w1 = word_at(idx0 + 1u);
+                if (w0.has_value() && w1.has_value()) {
+                    unsigned const shl_bits = static_cast<unsigned>(rem * 8u);
+                    unsigned const shr_bits = 256u - shl_bits;
+                    return (*w0 << shl_bits) | (*w1 >> shr_bits);
                 }
             }
             return std::nullopt;
@@ -3414,6 +4973,67 @@ namespace
         bool is_static{false};
     };
 
+    struct MemoEntry
+    {
+        uint256_t val{};
+        bool has_val{false};
+    };
+
+    struct StaticSet4
+    {
+        std::array<uint256_t, 4> vals{};
+        uint8_t count{0};
+        bool ok{false};
+
+        bool add_unique(uint256_t const &v) noexcept
+        {
+            for (uint8_t i = 0; i < count; ++i) {
+                if (vals[i] == v) {
+                    return true;
+                }
+            }
+            if (count >= vals.size()) {
+                return false;
+            }
+            vals[count++] = v;
+            return true;
+        }
+    };
+
+    struct PreEvalSubCall
+    {
+        StaticSubCallKind kind{StaticSubCallKind::Call};
+        bool repeated_in_loop{false};
+        StaticSet4 targets{};
+        std::optional<uint256_t> val_u{};
+        SymCallDataView sub_cd{};
+    };
+
+    struct FrameScratch
+    {
+        std::vector<MemoEntry> memo{};
+        std::vector<uint8_t> memo_vis{};
+        std::vector<DirtySlotKey> written_slots{};
+        std::vector<PreEvalSubCall> pre_subcalls{};
+    };
+
+    struct InstantiatorScratch
+    {
+        TxPendingDirty pending_dirty{};
+        std::vector<std::pair<Address, uint8_t>> addr_storage_flags{};
+        std::array<FrameScratch, MAX_SUBCALL_DEPTH + 2> frames{};
+
+        void clear_tx() noexcept
+        {
+            pending_dirty.written_slots.clear();
+            pending_dirty.all_storage_written_accts.clear();
+            pending_dirty.meta_dirty_accts.clear();
+            pending_dirty.debited_accts.clear();
+            pending_dirty.guards.clear();
+            addr_storage_flags.clear();
+        }
+    };
+
     struct Instantiator
     {
         StaticSummaryStore const &store;
@@ -3421,16 +5041,20 @@ namespace
         BlockHeader const &header;
         BlockStaticEnv const &env;
         BlockDirtyTracker const &block_dirty;
+        InstantiatorScratch &scratch;
         uint32_t tx_index{0};
         bool allow_prestate_guards{false};
 
         TxFootprint fp{};
-        TxPendingDirty pending_dirty{};
+        TxPendingDirty &pending_dirty{scratch.pending_dirty};
         uint32_t subcall_count{0};
         bool hit_cache_miss{false};
         bool sload_cache_missed{false};
         bool sload_dirty_or_missed{false};
         bool used_router_spec{false};
+        bool used_wildcard_storage{false};
+        std::vector<std::pair<Address, uint8_t>> &addr_storage_flags{
+            scratch.addr_storage_flags};
 
         [[nodiscard]] bool is_pure_precompile(Address const &a) const noexcept
         {
@@ -3626,19 +5250,89 @@ namespace
             fp.reads.push_back(hash_acct_bal_exact_key(addr));
         }
 
-        void emit_slot_access(
+        uint8_t &storage_flags_for(Address const &addr)
+        {
+            for (auto &[a, fl] : addr_storage_flags) {
+                if (a == addr) {
+                    return fl;
+                }
+            }
+            addr_storage_flags.emplace_back(addr, 0u);
+            return addr_storage_flags.back().second;
+        }
+
+        void emit_slot_key_only(
             Address const &addr, bytes32_t const &slot, bool const is_write)
         {
             if (addr == env.fee_recipient) {
                 fp.touches_fee_recipient = true;
             }
+            uint8_t &fl = storage_flags_for(addr);
+            if ((fl & 1u) == 0u) {
+                fl |= 1u;
+                fp.reads.push_back(hash_storage_wildcard_write_key(addr));
+            }
             uint64_t const sk = hash_slot_key(addr, slot);
             if (is_write) {
+                if ((fl & 2u) == 0u) {
+                    fl |= 2u;
+                    fp.reads.push_back(hash_storage_wildcard_read_key(addr));
+                }
                 fp.writes.push_back(sk);
-                pending_dirty.written_slots.push_back(DirtySlotKey{addr, slot});
             }
             else {
                 fp.reads.push_back(sk);
+            }
+        }
+
+        void emit_all_storage_raw(Address const &addr, bool const is_write)
+        {
+            if (addr == env.fee_recipient) {
+                fp.touches_fee_recipient = true;
+            }
+            used_wildcard_storage = true;
+            fp.has_wildcard_storage = true;
+            uint8_t &fl = storage_flags_for(addr);
+            if (is_write) {
+                if ((fl & 8u) == 0u) {
+                    fl |= (8u | 4u | 2u | 1u);
+                    fp.writes.push_back(hash_storage_wildcard_write_key(addr));
+                    fp.writes.push_back(hash_storage_wildcard_read_key(addr));
+                }
+            }
+            else {
+                if ((fl & (8u | 4u)) == 0u) {
+                    fl |= (4u | 2u);
+                    if ((fl & 1u) == 0u) {
+                        fl |= 1u;
+                        fp.reads.push_back(
+                            hash_storage_wildcard_write_key(addr));
+                    }
+                    fp.writes.push_back(hash_storage_wildcard_read_key(addr));
+                }
+            }
+        }
+
+        void emit_slot_access(
+            Address const &addr, bytes32_t const &slot, bool const is_write)
+        {
+            emit_slot_key_only(addr, slot, is_write);
+            if (is_write) {
+                pending_dirty.written_slots.push_back(DirtySlotKey{addr, slot});
+            }
+        }
+
+        void emit_all_storage_access(Address const &addr, bool const is_write)
+        {
+            emit_all_storage_raw(addr, is_write);
+            if (is_write) {
+                if (std::find(
+                        pending_dirty.all_storage_written_accts.begin(),
+                        pending_dirty.all_storage_written_accts.end(),
+                        addr) ==
+                    pending_dirty.all_storage_written_accts.end()) {
+                    pending_dirty.all_storage_written_accts.push_back(addr);
+                }
             }
         }
 
@@ -3658,8 +5352,15 @@ namespace
                 sload_dirty_or_missed = true;
                 return std::nullopt;
             }
-            // Also check if THIS tx already wrote (addr, slot) in an earlier
-            // subcall!
+            // Also check if THIS tx already wrote (addr, slot) or wildcard
+            // storage on addr in an earlier subcall!
+            if (std::find(
+                    pending_dirty.all_storage_written_accts.begin(),
+                    pending_dirty.all_storage_written_accts.end(),
+                    addr) != pending_dirty.all_storage_written_accts.end()) {
+                sload_dirty_or_missed = true;
+                return std::nullopt;
+            }
             for (auto const &ws : pending_dirty.written_slots) {
                 if (ws.addr == addr && ws.slot == slot) {
                     sload_dirty_or_missed = true;
@@ -3719,15 +5420,16 @@ namespace
         // Evaluate an expression node from a Stage 1 StaticSelectorSummary
         std::optional<uint256_t> eval_summary_expr(
             StaticSelectorSummary const &sum, FrameCtx const &fctx,
-            uint16_t const eid,
-            std::vector<std::optional<uint256_t>> &memo,
-            std::vector<uint8_t> &memo_vis)
+            uint16_t const eid, MemoEntry *const memo,
+            uint8_t *const memo_vis)
         {
             if (eid == STATIC_EXPR_INVALID || eid >= sum.exprs.size()) {
                 return std::nullopt;
             }
             if (memo_vis[eid] == 2u) {
-                return memo[eid];
+                return memo[eid].has_val
+                           ? std::optional<uint256_t>{memo[eid].val}
+                           : std::nullopt;
             }
             if (memo_vis[eid] == 1u) {
                 return std::nullopt;
@@ -3798,8 +5500,11 @@ namespace
                     eval_summary_expr(sum, fctx, n.a, memo, memo_vis);
                 if (slot_u.has_value()) {
                     bytes32_t const sk = store_be_as<bytes32_t>(*slot_u);
-                    emit_slot_access(fctx.self_addr, sk, /*is_write=*/false);
+                    emit_slot_key_only(fctx.self_addr, sk, /*is_write=*/false);
                     res = try_read_clean_sload(fctx.self_addr, sk);
+                }
+                else {
+                    emit_all_storage_raw(fctx.self_addr, /*is_write=*/false);
                 }
                 break;
             }
@@ -3863,6 +5568,15 @@ namespace
                               : eval_summary_expr(
                                     sum, fctx, n.c, memo, memo_vis);
                 }
+                else {
+                    auto const vb =
+                        eval_summary_expr(sum, fctx, n.b, memo, memo_vis);
+                    auto const vc =
+                        eval_summary_expr(sum, fctx, n.c, memo, memo_vis);
+                    if (vb.has_value() && vc.has_value() && *vb == *vc) {
+                        res = *vb;
+                    }
+                }
                 break;
             }
             case StaticExprOp::OpaqueSym:
@@ -3885,6 +5599,40 @@ namespace
                     res = eval_binary_u256(n.op, *va, *vb);
                 }
                 else if (
+                    fctx.calldata.has_known_selector &&
+                    (!fctx.calldata.has_known_size ||
+                     fctx.calldata.size >= 4u)) {
+                    auto const is_cd0 = [&](uint16_t const id) noexcept {
+                        if (id == STATIC_EXPR_INVALID) {
+                            return false;
+                        }
+                        auto const &ce = sum.exprs[id];
+                        return ce.op == StaticExprOp::CallDataLoad &&
+                               ce.a != STATIC_EXPR_INVALID &&
+                               sum.exprs[ce.a].op == StaticExprOp::Const &&
+                               sum.exprs[ce.a].imm == 0u;
+                    };
+                    uint256_t const top4_m = uint256_t{0xffffffffULL} << 224;
+                    if (n.op == StaticExprOp::Shr && va && *va >= 224u &&
+                        *va < 256u && is_cd0(n.b)) {
+                        res = (uint256_t{fctx.calldata.selector} << 224) >>
+                              static_cast<unsigned>(*va);
+                    }
+                    else if (
+                        n.op == StaticExprOp::And &&
+                        ((va && (*va & ~top4_m) == 0u && is_cd0(n.b)) ||
+                         (vb && (*vb & ~top4_m) == 0u && is_cd0(n.a)))) {
+                        uint256_t const m = va ? *va : *vb;
+                        res = (uint256_t{fctx.calldata.selector} << 224) & m;
+                    }
+                    else if (n.op == StaticExprOp::Shr && va && *va >= 256) {
+                        res = uint256_t{0};
+                    }
+                    else if (n.op == StaticExprOp::Shl && va && *va >= 256) {
+                        res = uint256_t{0};
+                    }
+                }
+                else if (
                     n.op == StaticExprOp::Shr && va &&
                     *va >= 256) {
                     res = uint256_t{0};
@@ -3898,9 +5646,179 @@ namespace
             }
             }
 
-            memo[eid] = res;
+            if (res.has_value()) {
+                memo[eid].val = *res;
+                memo[eid].has_val = true;
+            }
+            else {
+                memo[eid].has_val = false;
+            }
             memo_vis[eid] = 2u;
             return res;
+        }
+
+        // Bounded multi-value evaluation (<= 4 concrete values) when a Select
+        // condition is unknown at runtime (e.g. Select(runtime_cond, token0, token1)).
+        StaticSet4 eval_summary_expr_set(
+            StaticSelectorSummary const &sum, FrameCtx const &fctx,
+            uint16_t const eid, MemoEntry *const memo,
+            uint8_t *const memo_vis, uint32_t const depth = 0)
+        {
+            auto const single =
+                eval_summary_expr(sum, fctx, eid, memo, memo_vis);
+            if (single.has_value()) {
+                StaticSet4 out{};
+                out.vals[0] = *single;
+                out.count = 1u;
+                out.ok = true;
+                return out;
+            }
+            if (depth > 6u || eid == STATIC_EXPR_INVALID ||
+                eid >= sum.exprs.size()) {
+                return {};
+            }
+
+            auto const &n = sum.exprs[eid];
+            switch (n.op) {
+            case StaticExprOp::Select: {
+                if (n.a < sum.exprs.size() && memo_vis[n.a] == 2u &&
+                    memo[n.a].has_val) {
+                    uint16_t const chosen = (memo[n.a].val != 0) ? n.b : n.c;
+                    return eval_summary_expr_set(
+                        sum, fctx, chosen, memo, memo_vis, depth + 1u);
+                }
+                auto const sb = eval_summary_expr_set(
+                    sum, fctx, n.b, memo, memo_vis, depth + 1u);
+                if (!sb.ok) {
+                    return {};
+                }
+                auto const sc = eval_summary_expr_set(
+                    sum, fctx, n.c, memo, memo_vis, depth + 1u);
+                if (!sc.ok) {
+                    return {};
+                }
+                StaticSet4 out = sb;
+                for (uint8_t i = 0; i < sc.count; ++i) {
+                    if (!out.add_unique(sc.vals[i])) {
+                        return {};
+                    }
+                }
+                return out;
+            }
+            case StaticExprOp::CallDataLoad: {
+                auto const sa = eval_summary_expr_set(
+                    sum, fctx, n.a, memo, memo_vis, depth + 1u);
+                if (!sa.ok || sa.count == 0u) {
+                    return {};
+                }
+                StaticSet4 out{};
+                out.ok = true;
+                for (uint8_t i = 0; i < sa.count; ++i) {
+                    if (sa.vals[i] > std::numeric_limits<uint64_t>::max()) {
+                        return {};
+                    }
+                    auto const w = fctx.calldata.load_word(
+                        static_cast<uint64_t>(sa.vals[i]));
+                    if (!w.has_value() || !out.add_unique(*w)) {
+                        return {};
+                    }
+                }
+                return out;
+            }
+            case StaticExprOp::Add:
+            case StaticExprOp::Sub:
+            case StaticExprOp::And:
+            case StaticExprOp::Or:
+            case StaticExprOp::XOr:
+            case StaticExprOp::Shl:
+            case StaticExprOp::Shr: {
+                auto const sa = eval_summary_expr_set(
+                    sum, fctx, n.a, memo, memo_vis, depth + 1u);
+                if (!sa.ok) {
+                    return {};
+                }
+                auto const sb = eval_summary_expr_set(
+                    sum, fctx, n.b, memo, memo_vis, depth + 1u);
+                if (!sb.ok) {
+                    return {};
+                }
+                if (static_cast<uint32_t>(sa.count) *
+                        static_cast<uint32_t>(sb.count) >
+                    4u) {
+                    return {};
+                }
+                StaticSet4 out{};
+                out.ok = true;
+                for (uint8_t i = 0; i < sa.count; ++i) {
+                    for (uint8_t j = 0; j < sb.count; ++j) {
+                        if (!out.add_unique(eval_binary_u256(
+                                n.op, sa.vals[i], sb.vals[j]))) {
+                            return {};
+                        }
+                    }
+                }
+                return out;
+            }
+            case StaticExprOp::Keccak256: {
+                if (n.b == 0u || n.b > 3u) {
+                    return {};
+                }
+                std::array<StaticSet4, 3> slice_sets{};
+                uint32_t prod = 1u;
+                size_t total_bytes = 0u;
+                for (uint16_t k = 0; k < n.b; ++k) {
+                    auto const &sl = sum.keccak_slices[n.a + k];
+                    total_bytes += sl.byte_len;
+                    if (total_bytes > MAX_KECCAK_LEN) {
+                        return {};
+                    }
+                    slice_sets[k] = eval_summary_expr_set(
+                        sum, fctx, sl.expr, memo, memo_vis, depth + 1u);
+                    if (!slice_sets[k].ok || slice_sets[k].count == 0u) {
+                        return {};
+                    }
+                    prod *= slice_sets[k].count;
+                    if (prod > 4u) {
+                        return {};
+                    }
+                }
+                StaticSet4 out{};
+                out.ok = true;
+                uint8_t const c0 = slice_sets[0].count;
+                uint8_t const c1 = (n.b >= 2u) ? slice_sets[1].count : 1u;
+                uint8_t const c2 = (n.b >= 3u) ? slice_sets[2].count : 1u;
+                for (uint8_t i0 = 0; i0 < c0; ++i0) {
+                    for (uint8_t i1 = 0; i1 < c1; ++i1) {
+                        for (uint8_t i2 = 0; i2 < c2; ++i2) {
+                            std::array<uint8_t, MAX_KECCAK_LEN> buf{};
+                            size_t pos = 0;
+                            uint256_t const chosen[3]{
+                                slice_sets[0].vals[i0],
+                                (n.b >= 2u) ? slice_sets[1].vals[i1]
+                                            : uint256_t{0},
+                                (n.b >= 3u) ? slice_sets[2].vals[i2]
+                                            : uint256_t{0}};
+                            for (uint16_t k = 0; k < n.b; ++k) {
+                                auto const &sl = sum.keccak_slices[n.a + k];
+                                auto const wb = store_be_as<bytes32_t>(chosen[k]);
+                                std::memcpy(
+                                    buf.data() + pos,
+                                    wb.bytes + sl.byte_off,
+                                    sl.byte_len);
+                                pos += sl.byte_len;
+                            }
+                            auto const h = keccak256({buf.data(), pos});
+                            if (!out.add_unique(load_be<uint256_t>(h.bytes))) {
+                                return {};
+                            }
+                        }
+                    }
+                }
+                return out;
+            }
+            default:
+                return {};
+            }
         }
 
         void handle_blockhash_effect(std::optional<uint256_t> const &bn)
@@ -3919,7 +5837,8 @@ namespace
                         /*is_write=*/false);
                 }
                 else {
-                    mark_inf();
+                    emit_all_storage_access(
+                        BLOCK_HISTORY_ADDRESS, /*is_write=*/false);
                 }
             }
         }
@@ -3927,7 +5846,7 @@ namespace
         void dispatch_subcall(
             FrameCtx const &parent_ctx, StaticSubCallKind const kind,
             Address const &target, std::optional<uint256_t> const &val_opt,
-            SymCallDataView const &sub_cd)
+            SymCallDataView const &sub_cd, bool const repeated_in_loop = false)
         {
             if (fp.infinite) {
                 return;
@@ -3943,7 +5862,12 @@ namespace
                 return;
             }
 
-            bool const is_zero_val = val_opt.has_value() && *val_opt == 0;
+            std::optional<uint256_t> const eff_val =
+                (repeated_in_loop &&
+                 !(val_opt.has_value() && *val_opt == 0))
+                    ? std::nullopt
+                    : val_opt;
+            bool const is_zero_val = eff_val.has_value() && *eff_val == 0;
             bool const definitely_nonzero_val =
                 val_opt.has_value() && *val_opt > 0;
 
@@ -3982,7 +5906,7 @@ namespace
                     mark_inf(/*cache_miss=*/true);
                     return;
                 }
-                emit_value_transfer(parent_ctx.self_addr, target, ra, val_opt);
+                emit_value_transfer(parent_ctx.self_addr, target, ra, eff_val);
                 return;
             }
 
@@ -4006,12 +5930,19 @@ namespace
                     mark_inf(/*cache_miss=*/true);
                     return;
                 }
+                if (repeated_in_loop && !ra.contract->is_trivial_empty &&
+                    !ra.contract->is_self_contained) {
+                    mark_inf();
+                    return;
+                }
                 FrameCtx child{};
                 child.self_addr = target;
                 child.caller = parent_ctx.self_addr;
                 child.origin = parent_ctx.origin;
                 child.call_value = uint256_t{0};
-                child.calldata = sub_cd;
+                child.calldata =
+                    repeated_in_loop ? SymCallDataView{.exact_bytes = false, .has_known_size = false}
+                                     : sub_cd;
                 child.depth = parent_ctx.depth + 1u;
                 child.is_static = true;
                 execute_contract_frame(*ra.contract, child);
@@ -4019,6 +5950,10 @@ namespace
             }
 
             if (kind == StaticSubCallKind::DelegateCall) {
+                if (repeated_in_loop) {
+                    mark_inf();
+                    return;
+                }
                 emit_meta_read(target, ra);
                 if (ra.status == AcctStatus::KnownDead ||
                     ra.acct->code_hash == NULL_HASH) {
@@ -4059,7 +5994,7 @@ namespace
                 emit_meta_read(target, ra);
             }
             else {
-                emit_value_transfer(parent_ctx.self_addr, target, ra, val_opt);
+                emit_value_transfer(parent_ctx.self_addr, target, ra, eff_val);
             }
 
             if (ra.status == AcctStatus::KnownDead ||
@@ -4070,14 +6005,22 @@ namespace
                 mark_inf(/*cache_miss=*/true);
                 return;
             }
+            if (repeated_in_loop && !ra.contract->is_trivial_empty &&
+                !ra.contract->is_self_contained) {
+                mark_inf();
+                return;
+            }
 
             FrameCtx child{};
             child.self_addr = target;
             child.caller = parent_ctx.self_addr;
             child.origin = parent_ctx.origin;
             child.call_value =
-                effective_zero_val ? std::optional<uint256_t>{0} : val_opt;
-            child.calldata = sub_cd;
+                effective_zero_val ? std::optional<uint256_t>{0} : eff_val;
+            child.calldata =
+                repeated_in_loop
+                    ? SymCallDataView{.exact_bytes = false, .has_known_size = false}
+                    : sub_cd;
             child.depth = parent_ctx.depth + 1u;
             child.is_static = parent_ctx.is_static;
             execute_contract_frame(*ra.contract, child);
@@ -4144,11 +6087,35 @@ namespace
                 return;
             }
 
+            auto const apply_self_contained_fallback = [&]() -> bool {
+                if (!contract.is_self_contained) {
+                    return false;
+                }
+                if (contract.contract_has_selfbalance) {
+                    emit_exact_balance_read(fctx.self_addr);
+                }
+                if (!fctx.is_static && contract.contract_has_sstore) {
+                    emit_all_storage_access(fctx.self_addr, /*is_write=*/true);
+                }
+                else if (
+                    contract.contract_has_sload ||
+                    contract.contract_has_sstore) {
+                    emit_all_storage_access(fctx.self_addr, /*is_write=*/false);
+                }
+                return true;
+            };
+
             StaticSelectorSummary const *sel_sum = nullptr;
             if (fctx.calldata.exact_bytes) {
-                uint32_t const sel_idx =
-                    contract.lookup_calldata_idx(fctx.calldata.raw);
-                sel_sum = &contract.summaries[sel_idx];
+                if (fctx.calldata.raw.size() >= 1u &&
+                    fctx.calldata.raw.size() < 4u) {
+                    sel_sum = nullptr;
+                }
+                else {
+                    uint32_t const sel_idx =
+                        contract.lookup_calldata_idx(fctx.calldata.raw);
+                    sel_sum = &contract.summaries[sel_idx];
+                }
             }
             else if (fctx.calldata.has_known_size && fctx.calldata.size == 0) {
                 sel_sum = &contract.summaries[contract.empty_calldata_idx];
@@ -4159,12 +6126,7 @@ namespace
                 sel_sum = &contract.summaries[sel_idx];
             }
 
-            if (sel_sum == nullptr) {
-                mark_inf();
-                return;
-            }
-
-            if (sel_sum->is_infinite) {
+            if (sel_sum != nullptr) {
                 if (sel_sum->spec_count > 0u && fctx.calldata.has_known_size) {
                     for (uint16_t k = 0; k < sel_sum->spec_count; ++k) {
                         auto const &spec =
@@ -4187,8 +6149,7 @@ namespace
                     }
                 }
 
-                if (sel_sum->is_infinite &&
-                    sel_sum->self_multicall_arg_idx >= 0 &&
+                if (sel_sum->self_multicall_arg_idx >= 0 &&
                     fctx.calldata.exact_bytes) {
                     if (fctx.depth >= MAX_SUBCALL_DEPTH) {
                         mark_inf();
@@ -4271,16 +6232,28 @@ namespace
                         }
                     }
                 }
-
-                if (sel_sum->is_infinite) {
-                    mark_inf();
-                    return;
-                }
             }
 
-            std::vector<std::optional<uint256_t>> memo(
-                sel_sum->exprs.size(), std::nullopt);
-            std::vector<uint8_t> memo_vis(sel_sum->exprs.size(), 0u);
+            if (sel_sum == nullptr || sel_sum->is_infinite) {
+                if (!apply_self_contained_fallback()) {
+                    mark_inf();
+                }
+                return;
+            }
+
+            auto &fs = scratch.frames[fctx.depth];
+            size_t const n_exprs = sel_sum->exprs.size();
+            if (fs.memo.size() < n_exprs) {
+                fs.memo.resize(n_exprs);
+            }
+            if (fs.memo_vis.size() < n_exprs) {
+                fs.memo_vis.resize(n_exprs);
+            }
+            if (n_exprs > 0u) {
+                std::memset(fs.memo_vis.data(), 0, n_exprs);
+            }
+            MemoEntry *const memo = fs.memo.data();
+            uint8_t *const memo_vis = fs.memo_vis.data();
 
             for (auto const &ae : sel_sum->acct_effects) {
                 if (ae.kind == StaticAcctEffectKind::BlockHashRead) {
@@ -4289,56 +6262,109 @@ namespace
                     handle_blockhash_effect(bn);
                     continue;
                 }
-                auto const addr_u = eval_summary_expr(
+                auto const addr_set = eval_summary_expr_set(
                     *sel_sum, fctx, ae.addr_expr, memo, memo_vis);
-                if (!addr_u.has_value()) {
-                    mark_inf(sload_cache_missed);
+                if (!addr_set.ok || addr_set.count == 0u) {
+                    if (!apply_self_contained_fallback()) {
+                        mark_inf(sload_cache_missed);
+                    }
                     return;
                 }
-                Address const target = u256_to_address(*addr_u);
-                if (ae.kind == StaticAcctEffectKind::ExactBalanceRead) {
-                    emit_exact_balance_read(target);
-                }
-                else {
-                    emit_meta_read(target, resolve_account(target));
+                for (uint8_t k = 0; k < addr_set.count; ++k) {
+                    Address const target = u256_to_address(addr_set.vals[k]);
+                    if (ae.kind == StaticAcctEffectKind::ExactBalanceRead) {
+                        emit_exact_balance_read(target);
+                    }
+                    else {
+                        emit_meta_read(target, resolve_account(target));
+                    }
                 }
             }
 
-            std::vector<DirtySlotKey> frame_written_slots{};
+            bool frame_all_write =
+                !fctx.is_static && sel_sum->writes_all_self_storage;
+            bool frame_all_read =
+                sel_sum->reads_all_self_storage ||
+                (fctx.is_static && sel_sum->writes_all_self_storage);
+            auto &frame_written_slots = fs.written_slots;
+            frame_written_slots.clear();
             for (auto const &se : sel_sum->slot_effects) {
                 bool const eff_write = se.is_write && !fctx.is_static;
                 if (!eff_write && !se.is_read) {
                     continue;
                 }
-                auto const slot_u = eval_summary_expr(
+                auto const slot_set = eval_summary_expr_set(
                     *sel_sum, fctx, se.slot_expr, memo, memo_vis);
-                if (!slot_u.has_value()) {
-                    mark_inf(sload_cache_missed);
-                    return;
+                if (!slot_set.ok || slot_set.count == 0u) {
+                    if (eff_write) {
+                        frame_all_write = true;
+                    }
+                    else {
+                        frame_all_read = true;
+                    }
+                    continue;
                 }
-                bytes32_t const sk = store_be_as<bytes32_t>(*slot_u);
-                if (fctx.self_addr == env.fee_recipient) {
-                    fp.touches_fee_recipient = true;
+                for (uint8_t k = 0; k < slot_set.count; ++k) {
+                    bytes32_t const sk = store_be_as<bytes32_t>(slot_set.vals[k]);
+                    emit_slot_key_only(fctx.self_addr, sk, eff_write);
+                    if (eff_write) {
+                        frame_written_slots.push_back(
+                            DirtySlotKey{fctx.self_addr, sk});
+                    }
                 }
-                uint64_t const hsk = hash_slot_key(fctx.self_addr, sk);
-                if (eff_write) {
-                    fp.writes.push_back(hsk);
-                    frame_written_slots.push_back(
-                        DirtySlotKey{fctx.self_addr, sk});
-                }
-                else {
-                    fp.reads.push_back(hsk);
-                }
-            }
-            for (auto const &ws : frame_written_slots) {
-                pending_dirty.written_slots.push_back(ws);
             }
 
+            auto &pre_subcalls = fs.pre_subcalls;
+            pre_subcalls.clear();
+
+            uint64_t repeated_site_mask = 0ULL;
             for (auto const &sc : sel_sum->subcalls) {
-                auto const target_u = eval_summary_expr(
+                if (sc.repeated_in_loop && sc.pad > 0u && sc.pad <= 64u) {
+                    repeated_site_mask |= (1ULL << (sc.pad - 1u));
+                }
+            }
+
+            for (size_t sc_idx = 0; sc_idx < sel_sum->subcalls.size();
+                 ++sc_idx) {
+                auto const &sc = sel_sum->subcalls[sc_idx];
+                if (!sc.repeated_in_loop && sc.pad > 0u && sc.pad <= 64u &&
+                    ((repeated_site_mask >> (sc.pad - 1u)) & 1ULL) != 0ULL) {
+                    continue;
+                }
+
+                bool guard_definitely_true = false;
+                if (sc.guard_expr != STATIC_EXPR_INVALID) {
+                    bool const saved_sload_cmiss = sload_cache_missed;
+                    size_t const saved_guards_sz = pending_dirty.guards.size();
+                    auto const gv = eval_summary_expr(
+                        *sel_sum, fctx, sc.guard_expr, memo, memo_vis);
+                    if (gv.has_value() && *gv == 0u) {
+                        sload_cache_missed = saved_sload_cmiss;
+                        continue;
+                    }
+                    if (gv.has_value()) {
+                        guard_definitely_true = true;
+                    }
+                    // Since we are NOT pruning `sc`, soundness does not rely
+                    // on `guard_expr` evaluating to non-zero; roll back any
+                    // PrestateGuards added solely for `guard_expr` SLOADs!
+                    if (pending_dirty.guards.size() > saved_guards_sz) {
+                        pending_dirty.guards.resize(saved_guards_sz);
+                        if (n_exprs > 0u) {
+                            std::memset(memo_vis, 0, n_exprs);
+                        }
+                    }
+                }
+
+                auto const target_set = eval_summary_expr_set(
                     *sel_sum, fctx, sc.target_expr, memo, memo_vis);
-                if (!target_u.has_value()) {
-                    mark_inf(sload_cache_missed);
+                if (!target_set.ok || target_set.count == 0u) {
+                    if (!apply_self_contained_fallback()) {
+                        bool const blame_cm =
+                            !(sc.pad == 0xFFu && guard_definitely_true) &&
+                            sload_cache_missed;
+                        mark_inf(blame_cm);
+                    }
                     return;
                 }
                 auto const val_u =
@@ -4348,8 +6374,48 @@ namespace
                         : std::optional<uint256_t>{0};
 
                 SymCallDataView sub_cd{};
-                if (sc.forwards_parent_calldata) {
-                    if (fctx.calldata.exact_bytes) {
+                if (sc.repeated_in_loop) {
+                    sub_cd.exact_bytes = false;
+                    sub_cd.has_known_size = false;
+                }
+                else if (sc.forwards_parent_calldata) {
+                    if (sc.forward_len_expr != STATIC_EXPR_INVALID) {
+                        auto const src_u = eval_summary_expr(
+                            *sel_sum,
+                            fctx,
+                            sc.forward_src_offset,
+                            memo,
+                            memo_vis);
+                        auto const len_u = eval_summary_expr(
+                            *sel_sum, fctx, sc.forward_len_expr, memo, memo_vis);
+                        if (len_u.has_value() && *len_u <= 65536u) {
+                            uint32_t const dlen = static_cast<uint32_t>(*len_u);
+                            if (dlen == 0u) {
+                                sub_cd = SymCallDataView::from_raw({});
+                            }
+                            else if (
+                                fctx.calldata.exact_bytes &&
+                                src_u.has_value() &&
+                                *src_u <= fctx.calldata.raw.size() &&
+                                dlen <=
+                                    fctx.calldata.raw.size() -
+                                        static_cast<size_t>(*src_u)) {
+                                sub_cd = SymCallDataView::from_raw(
+                                    fctx.calldata.raw.subspan(
+                                        static_cast<size_t>(*src_u), dlen));
+                            }
+                            else {
+                                sub_cd.exact_bytes = false;
+                                sub_cd.has_known_size = true;
+                                sub_cd.size = dlen;
+                            }
+                        }
+                        else {
+                            sub_cd.exact_bytes = false;
+                            sub_cd.has_known_size = false;
+                        }
+                    }
+                    else if (fctx.calldata.exact_bytes) {
                         size_t const off = std::min<size_t>(
                             sc.forward_src_offset, fctx.calldata.raw.size());
                         sub_cd = SymCallDataView::from_raw(
@@ -4370,19 +6436,51 @@ namespace
                     sub_cd.has_known_selector = sc.has_known_selector;
                     sub_cd.selector = sc.sub_selector;
                     sub_cd.num_arg_words =
-                        static_cast<uint8_t>(sc.arg_words_count);
-                    for (uint16_t w = 0; w < sc.arg_words_count && w < 8; ++w) {
+                        static_cast<uint8_t>(std::min<uint16_t>(
+                            sc.arg_words_count,
+                            static_cast<uint16_t>(sub_cd.arg_words.size())));
+                    for (uint16_t w = 0;
+                         w < sc.arg_words_count && w < sub_cd.arg_words.size();
+                         ++w) {
                         uint16_t const we =
                             sel_sum->subcall_arg_words[sc.arg_words_start + w];
-                        sub_cd.arg_words[w] =
-                            eval_summary_expr(*sel_sum, fctx, we, memo, memo_vis);
+                        sub_cd.arg_words[w] = eval_summary_expr(
+                            *sel_sum, fctx, we, memo, memo_vis);
                     }
                 }
+                pre_subcalls.push_back(PreEvalSubCall{
+                    .kind = sc.kind,
+                    .repeated_in_loop = sc.repeated_in_loop,
+                    .targets = target_set,
+                    .val_u = val_u,
+                    .sub_cd = sub_cd});
+            }
 
-                dispatch_subcall(
-                    fctx, sc.kind, u256_to_address(*target_u), val_u, sub_cd);
-                if (fp.infinite) {
-                    return;
+            // Commit intra-frame writes to pending_dirty BEFORE dispatching
+            // child frames (so any reentrant/callback view call sees self_addr's
+            // written slots as dirty)!
+            for (auto const &ws : frame_written_slots) {
+                pending_dirty.written_slots.push_back(ws);
+            }
+            if (frame_all_write) {
+                emit_all_storage_access(fctx.self_addr, /*is_write=*/true);
+            }
+            else if (frame_all_read) {
+                emit_all_storage_access(fctx.self_addr, /*is_write=*/false);
+            }
+
+            for (auto const &psc : pre_subcalls) {
+                for (uint8_t k = 0; k < psc.targets.count; ++k) {
+                    dispatch_subcall(
+                        fctx,
+                        psc.kind,
+                        u256_to_address(psc.targets.vals[k]),
+                        psc.val_u,
+                        psc.sub_cd,
+                        psc.repeated_in_loop);
+                    if (fp.infinite) {
+                        return;
+                    }
                 }
             }
         }
@@ -4458,6 +6556,10 @@ namespace
         uint8_t const cflags = read_pod_buf<uint8_t>(data, sz, off);
         cs.can_be_destroyed = (cflags & 1u) != 0;
         cs.is_trivial_empty = (cflags & 2u) != 0;
+        cs.is_self_contained = (cflags & 4u) != 0;
+        cs.contract_has_sload = (cflags & 8u) != 0;
+        cs.contract_has_sstore = (cflags & 16u) != 0;
+        cs.contract_has_selfbalance = (cflags & 32u) != 0;
         cs.empty_calldata_idx = read_pod_buf<uint32_t>(data, sz, off);
         cs.unmatched_selector_idx = read_pod_buf<uint32_t>(data, sz, off);
         read_vec_pod(data, sz, off, cs.selectors);
@@ -4469,7 +6571,8 @@ namespace
             auto &s = cs.summaries[k];
             uint8_t const sflags = read_pod_buf<uint8_t>(data, sz, off);
             s.is_infinite = (sflags & 1u) != 0;
-            s.needs_concrete_eval = (sflags & 2u) != 0;
+            s.reads_all_self_storage = (sflags & 2u) != 0;
+            s.writes_all_self_storage = (sflags & 4u) != 0;
             s.self_multicall_arg_idx = read_pod_buf<int8_t>(data, sz, off);
             s.spec_count = read_pod_buf<uint16_t>(data, sz, off);
             s.spec_start = read_pod_buf<uint32_t>(data, sz, off);
@@ -4982,6 +7085,7 @@ namespace
 
             CallDataSpecConfig spec{
                 .active = true,
+                .has_fixed_raw = true,
                 .exact_cd_size = total_cd,
                 .head_off = head_off,
                 .rel_off = rel_off,
@@ -4999,10 +7103,17 @@ namespace
                 &rpo_ranks,
                 &spec};
             tb.run();
-            if (!tb.sum.is_infinite && tb.sum.acct_effects.empty() &&
-                tb.sum.slot_effects.empty() && tb.sum.subcalls.size() == 2u) {
-                auto const &sc0 = tb.sum.subcalls[0];
-                auto const &sc1 = tb.sum.subcalls[1];
+            std::vector<StaticSubCallEffect const *> real_scs{};
+            for (auto const &tsc : tb.sum.subcalls) {
+                if (tsc.pad != 0xFFu) {
+                    real_scs.push_back(&tsc);
+                }
+            }
+            if (!tb.sum.is_infinite && !tb.sum.reads_all_self_storage &&
+                !tb.sum.writes_all_self_storage && tb.sum.acct_effects.empty() &&
+                tb.sum.slot_effects.empty() && real_scs.size() == 2u) {
+                auto const &sc0 = *real_scs[0];
+                auto const &sc1 = *real_scs[1];
                 if (sc0.kind == StaticSubCallKind::DelegateCall &&
                     sc1.kind == StaticSubCallKind::DelegateCall &&
                     sc0.target_expr != STATIC_EXPR_INVALID &&
@@ -5032,23 +7143,25 @@ namespace
         return -1;
     }
 
-    bool compact_selector_summary(StaticSelectorSummary &s)
+    void compact_selector_summary(StaticSelectorSummary &s)
     {
         if (s.is_infinite ||
             (s.acct_effects.empty() && s.slot_effects.empty() &&
              s.subcalls.empty())) {
             bool const inf = s.is_infinite;
-            bool const ce = s.needs_concrete_eval;
+            bool const ras = !inf && s.reads_all_self_storage;
+            bool const was = !inf && s.writes_all_self_storage;
             int8_t const mca = s.self_multicall_arg_idx;
             uint16_t const spc = s.spec_count;
             uint32_t const sps = s.spec_start;
             s = StaticSelectorSummary{
                 .is_infinite = inf,
-                .needs_concrete_eval = ce,
+                .reads_all_self_storage = ras,
+                .writes_all_self_storage = was,
                 .self_multicall_arg_idx = mca,
                 .spec_count = spc,
                 .spec_start = sps};
-            return ce;
+            return;
         }
 
         size_t const n_exprs = s.exprs.size();
@@ -5067,9 +7180,15 @@ namespace
             mark(se.slot_expr);
         }
         for (auto const &sc : s.subcalls) {
+            mark(sc.guard_expr);
             mark(sc.target_expr);
             if (sc.kind == StaticSubCallKind::Call) {
                 mark(sc.value_expr);
+            }
+            if (sc.forwards_parent_calldata &&
+                sc.forward_len_expr != STATIC_EXPR_INVALID) {
+                mark(sc.forward_src_offset);
+                mark(sc.forward_len_expr);
             }
         }
         for (uint16_t const aw : s.subcall_arg_words) {
@@ -5097,7 +7216,6 @@ namespace
         std::vector<uint16_t> remap(n_exprs, STATIC_EXPR_INVALID);
         std::vector<StaticExprNode> new_exprs{};
         std::vector<StaticKeccakSlice> new_slices{};
-        bool has_dyn_cdload = false;
 
         for (uint16_t id = 0; id < n_exprs; ++id) {
             if (!live[id]) {
@@ -5127,11 +7245,6 @@ namespace
                 if (nn.c != STATIC_EXPR_INVALID) {
                     nn.c = remap[nn.c];
                 }
-                if (nn.op == StaticExprOp::CallDataLoad &&
-                    (nn.a == STATIC_EXPR_INVALID ||
-                     new_exprs[nn.a].op != StaticExprOp::Const)) {
-                    has_dyn_cdload = true;
-                }
             }
             new_exprs.push_back(nn);
         }
@@ -5149,10 +7262,16 @@ namespace
             se.slot_expr = map_id(se.slot_expr);
         }
         for (auto &sc : s.subcalls) {
+            sc.guard_expr = map_id(sc.guard_expr);
             sc.target_expr = map_id(sc.target_expr);
             sc.value_expr = (sc.kind == StaticSubCallKind::Call)
                                 ? map_id(sc.value_expr)
                                 : STATIC_EXPR_INVALID;
+            if (sc.forwards_parent_calldata &&
+                sc.forward_len_expr != STATIC_EXPR_INVALID) {
+                sc.forward_src_offset = map_id(sc.forward_src_offset);
+                sc.forward_len_expr = map_id(sc.forward_len_expr);
+            }
         }
         for (uint16_t &aw : s.subcall_arg_words) {
             aw = map_id(aw);
@@ -5166,7 +7285,6 @@ namespace
         s.slot_effects.shrink_to_fit();
         s.subcalls.shrink_to_fit();
         s.subcall_arg_words.shrink_to_fit();
-        return s.needs_concrete_eval || has_dyn_cdload;
     }
 } // namespace
 
@@ -5224,6 +7342,7 @@ StaticContractSummary analyze_contract_bytecode(
 
     if (bytecode.empty()) {
         res.is_trivial_empty = true;
+        res.is_self_contained = true;
         StaticSelectorSummary empty_sum{};
         empty_sum.is_infinite = false;
         res.summaries.push_back(std::move(empty_sum));
@@ -5232,14 +7351,41 @@ StaticContractSummary analyze_contract_bytecode(
 
     auto const ir =
         BasicBlocksIR::unsafe_from<EvmTraits<MONAD_ETH_PRAGUE>>(bytecode);
+    res.is_self_contained = true;
     for (auto const &blk : ir.blocks()) {
         if (blk.terminator == Terminator::SelfDestruct) {
             res.can_be_destroyed = true;
+            res.is_self_contained = false;
         }
         for (auto const &ins : blk.instrs) {
-            if (ins.opcode() == OpCode::DelegateCall ||
-                ins.opcode() == OpCode::CallCode) {
+            switch (ins.opcode()) {
+            case OpCode::DelegateCall:
+            case OpCode::CallCode:
                 res.can_be_destroyed = true;
+                res.is_self_contained = false;
+                break;
+            case OpCode::Call:
+            case OpCode::StaticCall:
+            case OpCode::Create:
+            case OpCode::Create2:
+            case OpCode::Balance:
+            case OpCode::ExtCodeSize:
+            case OpCode::ExtCodeCopy:
+            case OpCode::ExtCodeHash:
+            case OpCode::BlockHash:
+                res.is_self_contained = false;
+                break;
+            case OpCode::SLoad:
+                res.contract_has_sload = true;
+                break;
+            case OpCode::SStore:
+                res.contract_has_sstore = true;
+                break;
+            case OpCode::SelfBalance:
+                res.contract_has_selfbalance = true;
+                break;
+            default:
+                break;
             }
         }
     }
@@ -5250,6 +7396,11 @@ StaticContractSummary analyze_contract_bytecode(
                        : std::vector<uint32_t>{};
     std::vector<uint32_t> const *const rpo_ptr =
         enable_routers ? &rpo_ranks : nullptr;
+    std::vector<uint8_t> const pure_revert_blks =
+        enable_routers ? compute_pure_revert_blocks(ir, bytecode.size())
+                       : std::vector<uint8_t>{};
+    std::vector<uint8_t> const *const pure_rev_ptr =
+        enable_routers ? &pure_revert_blks : nullptr;
 
     // 1. Discover 4-byte function selectors compared in entry dispatchers
     std::vector<uint32_t> discovered{};
@@ -5277,7 +7428,9 @@ StaticContractSummary analyze_contract_bytecode(
             discovered,
             nullptr,
             enable_routers,
-            rpo_ptr};
+            rpo_ptr,
+            nullptr,
+            pure_rev_ptr};
         b_empty.run();
         (void)compact_selector_summary(b_empty.sum);
         res.empty_calldata_idx = static_cast<uint32_t>(res.summaries.size());
@@ -5294,7 +7447,9 @@ StaticContractSummary analyze_contract_bytecode(
             discovered,
             nullptr,
             enable_routers,
-            rpo_ptr};
+            rpo_ptr,
+            nullptr,
+            pure_rev_ptr};
         b_unmatched.run();
         (void)compact_selector_summary(b_unmatched.sum);
         res.unmatched_selector_idx = static_cast<uint32_t>(res.summaries.size());
@@ -5312,13 +7467,16 @@ StaticContractSummary analyze_contract_bytecode(
             discovered,
             nullptr,
             enable_routers,
-            rpo_ptr};
+            rpo_ptr,
+            nullptr,
+            pure_rev_ptr};
         b_sel.run();
 
-        auto const has_opaque_delegatecall =
+        auto const has_unconditional_opaque_delegatecall =
             [](StaticSelectorSummary const &s) noexcept {
                 for (auto const &sc : s.subcalls) {
                     if (sc.kind == StaticSubCallKind::DelegateCall &&
+                        sc.guard_expr == STATIC_EXPR_INVALID &&
                         !sc.forwards_parent_calldata && !sc.has_known_selector &&
                         !(sc.has_known_input_size && sc.known_input_size == 0u)) {
                         return true;
@@ -5327,15 +7485,34 @@ StaticContractSummary analyze_contract_bytecode(
                 return false;
             };
 
-        if (!b_sel.sum.is_infinite && has_opaque_delegatecall(b_sel.sum)) {
+        if (!b_sel.sum.is_infinite &&
+            has_unconditional_opaque_delegatecall(b_sel.sum)) {
             b_sel.sum.is_infinite = true;
+        }
+
+        bool has_unspecialized_subcall = false;
+        if (!b_sel.sum.is_infinite) {
+            for (auto const &sc : b_sel.sum.subcalls) {
+                if (sc.repeated_in_loop || sc.pad == 0xFFu ||
+                    (!sc.forwards_parent_calldata && !sc.has_known_selector &&
+                     !(sc.has_known_input_size && sc.known_input_size == 0u))) {
+                    has_unspecialized_subcall = true;
+                    break;
+                }
+            }
         }
 
         std::vector<StaticSelectorSummary> spec_sums{};
         std::vector<StaticCalldataSpec> new_specs{};
 
-        if (enable_routers && b_sel.sum.is_infinite) {
-            if (b_sel.dynamic_head_offsets.size() == 1u) {
+        if (enable_routers &&
+            (b_sel.sum.is_infinite || b_sel.used_poison_abort ||
+             has_unspecialized_subcall)) {
+            b_sel.sum.self_multicall_arg_idx = detect_self_multicall_arg_idx(
+                ir, bytecode, rpo_ranks, sel, discovered);
+
+            if (b_sel.sum.self_multicall_arg_idx < 0 &&
+                b_sel.dynamic_head_offsets.size() == 1u) {
                 uint16_t const head_off = b_sel.dynamic_head_offsets[0];
                 uint16_t inferred_tuple_bytes = 0u;
                 for (auto const &en : b_sel.sum.exprs) {
@@ -5379,10 +7556,18 @@ StaticContractSummary analyze_contract_bytecode(
                         nullptr,
                         true,
                         rpo_ptr,
-                        &cfg};
+                        &cfg,
+                        pure_rev_ptr};
                     sb.run();
-                    if (!sb.sum.is_infinite &&
-                        !has_opaque_delegatecall(sb.sum)) {
+                    bool sb_has_loop_or_poison = false;
+                    for (auto const &ssc : sb.sum.subcalls) {
+                        if (ssc.repeated_in_loop || ssc.pad == 0xFFu) {
+                            sb_has_loop_or_poison = true;
+                            break;
+                        }
+                    }
+                    if (!sb.sum.is_infinite && !sb_has_loop_or_poison &&
+                        !has_unconditional_opaque_delegatecall(sb.sum)) {
                         (void)compact_selector_summary(sb.sum);
                         new_specs.push_back(StaticCalldataSpec{
                             .exact_cd_size = exact_sz,
@@ -5394,11 +7579,6 @@ StaticContractSummary analyze_contract_bytecode(
                         spec_sums.push_back(std::move(sb.sum));
                     }
                 }
-            }
-
-            if (new_specs.size() <= 1u) {
-                b_sel.sum.self_multicall_arg_idx = detect_self_multicall_arg_idx(
-                    ir, bytecode, rpo_ranks, sel, discovered);
             }
         }
 
@@ -5427,7 +7607,8 @@ StaticContractSummary analyze_contract_bytecode(
     // Check if every summary has zero effects and !is_infinite:
     bool all_noop = !res.summaries.empty();
     for (auto const &s : res.summaries) {
-        if (s.is_infinite || s.spec_count > 0u ||
+        if (s.is_infinite || s.reads_all_self_storage ||
+            s.writes_all_self_storage || s.spec_count > 0u ||
             s.self_multicall_arg_idx >= 0 || !s.acct_effects.empty() ||
             !s.slot_effects.empty() || !s.subcalls.empty()) {
             all_noop = false;
@@ -5515,13 +7696,21 @@ void StaticSummaryStore::enqueue_async_analyze(
     async_cv_.notify_one();
 }
 
+StaticSummaryStore::StaticSummaryStore(StaticAnalysisMode const mode) noexcept
+    : mode_{mode}
+    , store_id_{next_summary_store_id()}
+{
+}
+
 StaticSummaryStore::StaticSummaryStore(std::filesystem::path const &path)
+    : store_id_{next_summary_store_id()}
 {
     load_from_file(path);
 }
 
 StaticSummaryStore::~StaticSummaryStore()
 {
+    store_id_ = 0u;
     stop_async_workers();
     if (mmap_base_ != nullptr) {
         (void)::munmap(const_cast<uint8_t *>(mmap_base_), mmap_size_);
@@ -5543,18 +7732,40 @@ void StaticSummaryStore::insert_preloaded(StaticContractSummary &&summary)
 StaticContractSummary const *
 StaticSummaryStore::find(bytes32_t const &code_hash) const noexcept
 {
-    if (auto const it = preloaded_index_.find(code_hash);
-        it != preloaded_index_.end()) {
-        return &preloaded_summaries_[it->second];
+    if (!preloaded_index_.empty()) {
+        if (auto const it = preloaded_index_.find(code_hash);
+            it != preloaded_index_.end()) {
+            return &preloaded_summaries_[it->second];
+        }
     }
+
+    struct TlSummaryCacheEntry
+    {
+        uint64_t store_id{0};
+        bytes32_t code_hash{};
+        StaticContractSummary const *ptr{nullptr};
+    };
+    thread_local std::array<TlSummaryCacheEntry, 2048> tl_cache{};
+
+    uint64_t w0 = 0;
+    std::memcpy(&w0, code_hash.bytes, sizeof(w0));
+    size_t const cidx =
+        static_cast<size_t>((w0 * 0x9e3779b97f4a7c15ULL) >> 53);
+    auto &ce = tl_cache[cidx];
+    uint64_t const sid = store_id_;
+    if (sid != 0u && ce.store_id == sid && ce.code_hash == code_hash) {
+        return ce.ptr;
+    }
+
+    StaticContractSummary const *found = nullptr;
     {
         std::shared_lock<std::shared_mutex> const rlock{dynamic_mutex_};
         if (auto const dit = dynamic_cache_.find(code_hash);
             dit != dynamic_cache_.end()) {
-            return dit->second.get();
+            found = dit->second.get();
         }
     }
-    if (mmap_base_ != nullptr) {
+    if (found == nullptr && mmap_base_ != nullptr) {
         if (auto const mit = mmap_offsets_.find(code_hash);
             mit != mmap_offsets_.end()) {
             auto decoded = std::make_shared<StaticContractSummary const>(
@@ -5562,10 +7773,15 @@ StaticSummaryStore::find(bytes32_t const &code_hash) const noexcept
             std::unique_lock<std::shared_mutex> const wlock{dynamic_mutex_};
             auto const [it, _] =
                 dynamic_cache_.emplace(code_hash, std::move(decoded));
-            return it->second.get();
+            found = it->second.get();
         }
     }
-    return nullptr;
+    if (found != nullptr && sid != 0u) {
+        ce.store_id = sid;
+        ce.code_hash = code_hash;
+        ce.ptr = found;
+    }
+    return found;
 }
 
 StaticContractSummary const *StaticSummaryStore::find_or_analyze(
@@ -5616,7 +7832,11 @@ void StaticSummaryStore::save_to_file(std::filesystem::path const &path) const
         write_pod(buf, cs.code_hash);
         write_pod(buf, cs.code_size);
         uint8_t const cflags =
-            (cs.can_be_destroyed ? 1u : 0u) | (cs.is_trivial_empty ? 2u : 0u);
+            (cs.can_be_destroyed ? 1u : 0u) | (cs.is_trivial_empty ? 2u : 0u) |
+            (cs.is_self_contained ? 4u : 0u) |
+            (cs.contract_has_sload ? 8u : 0u) |
+            (cs.contract_has_sstore ? 16u : 0u) |
+            (cs.contract_has_selfbalance ? 32u : 0u);
         write_pod(buf, cflags);
         write_pod(buf, cs.empty_calldata_idx);
         write_pod(buf, cs.unmatched_selector_idx);
@@ -5627,7 +7847,9 @@ void StaticSummaryStore::save_to_file(std::filesystem::path const &path) const
         write_pod(buf, n_sums);
         for (auto const &s : cs.summaries) {
             uint8_t const sflags =
-                (s.is_infinite ? 1u : 0u) | (s.needs_concrete_eval ? 2u : 0u);
+                (s.is_infinite ? 1u : 0u) |
+                (s.reads_all_self_storage ? 2u : 0u) |
+                (s.writes_all_self_storage ? 4u : 0u);
             write_pod(buf, sflags);
             write_pod(buf, s.self_multicall_arg_idx);
             write_pod(buf, s.spec_count);
@@ -5655,6 +7877,7 @@ void StaticSummaryStore::save_to_file(std::filesystem::path const &path) const
 void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
 {
     stop_async_workers();
+    store_id_ = next_summary_store_id();
     if (mmap_base_ != nullptr) {
         (void)::munmap(const_cast<uint8_t *>(mmap_base_), mmap_size_);
         mmap_base_ = nullptr;
@@ -5848,20 +8071,28 @@ size_t build_static_summary_file(
     StaticSummaryStore store{mode};
     uint64_t total_selectors = 0;
     uint64_t finite_selectors = 0;
+    uint64_t wildcard_selectors = 0;
     uint64_t spec_selectors = 0;
     uint64_t multicall_selectors = 0;
+    uint64_t self_contained_contracts = 0;
     for (auto &cs : results) {
+        if (cs.is_self_contained) {
+            ++self_contained_contracts;
+        }
         for (auto const &[_, sidx] : cs.selectors) {
             ++total_selectors;
             auto const &s = cs.summaries[sidx];
-            if (!s.is_infinite) {
-                ++finite_selectors;
-            }
-            else if (s.self_multicall_arg_idx >= 0) {
+            if (s.self_multicall_arg_idx >= 0) {
                 ++multicall_selectors;
             }
             else if (s.spec_count > 0u) {
                 ++spec_selectors;
+            }
+            if (!s.is_infinite) {
+                ++finite_selectors;
+                if (s.reads_all_self_storage || s.writes_all_self_storage) {
+                    ++wildcard_selectors;
+                }
             }
         }
         store.insert_preloaded(std::move(cs));
@@ -5873,14 +8104,16 @@ size_t build_static_summary_file(
                         std::chrono::steady_clock::now() - t0)
                         .count();
     LOG_INFO(
-        "Wrote {} contract summaries to {} in {} ms (selectors={}, "
-        "template_finite={}, calldata_spec_selectors={}, "
-        "multicall_selectors={})",
+        "Wrote {} contract summaries to {} in {} ms (self_contained={}, "
+        "selectors={}, template_finite={}, wildcard_selectors={}, "
+        "calldata_spec_selectors={}, multicall_selectors={})",
         store.size(),
         out_path,
         ms,
+        self_contained_contracts,
         total_selectors,
         finite_selectors,
+        wildcard_selectors,
         spec_selectors,
         multicall_selectors);
     return store.size();
@@ -5903,6 +8136,7 @@ void instantiate_block_static_footprints(
     }
 
     thread_local BlockDirtyTracker block_dirty{};
+    thread_local InstantiatorScratch inst_scratch{};
     block_dirty.clear();
 
     if (env.eip_7702_active) {
@@ -5919,6 +8153,7 @@ void instantiate_block_static_footprints(
     uint64_t cnt_eoa = 0;
     uint64_t cnt_tmpl = 0;
     uint64_t cnt_rspec = 0;
+    uint64_t cnt_wcard = 0;
     uint64_t cnt_cmiss = 0;
     uint64_t cnt_ainf = 0;
 
@@ -5935,12 +8170,14 @@ void instantiate_block_static_footprints(
             continue;
         }
 
+        inst_scratch.clear_tx();
         Instantiator inst{
             .store = store,
             .block_state = block_state,
             .header = header,
             .env = env,
             .block_dirty = block_dirty,
+            .scratch = inst_scratch,
             .tx_index = static_cast<uint32_t>(i),
             .allow_prestate_guards = (out_guards != nullptr)};
         inst.fp.infinite = false;
@@ -6100,11 +8337,17 @@ void instantiate_block_static_footprints(
             for (auto const &ws : inst.pending_dirty.written_slots) {
                 block_dirty.dirty_slots.insert(ws);
             }
+            for (auto const &wa : inst.pending_dirty.all_storage_written_accts) {
+                block_dirty.all_storage_dirty_accts.insert(wa);
+            }
             for (auto const &ma : inst.pending_dirty.meta_dirty_accts) {
                 block_dirty.created_or_meta_dirty_accts.insert(ma);
             }
             for (auto const &da : inst.pending_dirty.debited_accts) {
                 block_dirty.balance_debited_accts.insert(da);
+            }
+            if (inst.used_wildcard_storage) {
+                ++cnt_wcard;
             }
             out_footprints[i] = std::move(inst.fp);
             ++cnt_pred;
@@ -6130,6 +8373,7 @@ void instantiate_block_static_footprints(
         stats->eoa_txs.fetch_add(cnt_eoa, std::memory_order_relaxed);
         stats->template_txs.fetch_add(cnt_tmpl, std::memory_order_relaxed);
         stats->router_spec_txs.fetch_add(cnt_rspec, std::memory_order_relaxed);
+        stats->wildcard_txs.fetch_add(cnt_wcard, std::memory_order_relaxed);
         stats->cache_miss_inf_txs.fetch_add(
             cnt_cmiss, std::memory_order_relaxed);
         stats->analysis_inf_txs.fetch_add(cnt_ainf, std::memory_order_relaxed);
@@ -6232,6 +8476,13 @@ uint64_t verify_static_footprints_against_ideal(
 
         bool bad = false;
         for (uint64_t const iw : ifp.writes) {
+            if (sfp.has_wildcard_storage &&
+                (iw & FP_KEY_TAG_MASK) == FP_KEY_TAG_SLOT) {
+                // Exact (addr, slot) coverage for wildcard-storage txs is
+                // verified against live State in ParallelCommitSystem::
+                // verify_committed_tx_state().
+                continue;
+            }
             uint64_t const ck = canonical_commit_key(iw);
             if (!s_writes.contains(ck)) {
                 if (total_logged_violations.fetch_add(
@@ -6263,6 +8514,10 @@ uint64_t verify_static_footprints_against_ideal(
         }
         if (!bad) {
             for (uint64_t const ir_k : ifp.reads) {
+                if (sfp.has_wildcard_storage &&
+                    (ir_k & FP_KEY_TAG_MASK) == FP_KEY_TAG_SLOT) {
+                    continue;
+                }
                 uint64_t const ck = canonical_commit_key(ir_k);
                 if (!s_reads.contains(ck) && !s_writes.contains(ck)) {
                     if (total_logged_violations.fetch_add(
@@ -6315,6 +8570,7 @@ std::string StaticFootprintStats::format() const
     uint64_t const eoa = eoa_txs.load(std::memory_order_relaxed);
     uint64_t const tmpl = template_txs.load(std::memory_order_relaxed);
     uint64_t const rspec = router_spec_txs.load(std::memory_order_relaxed);
+    uint64_t const wcard = wildcard_txs.load(std::memory_order_relaxed);
     uint64_t const cmiss = cache_miss_inf_txs.load(std::memory_order_relaxed);
     uint64_t const ainf = analysis_inf_txs.load(std::memory_order_relaxed);
     uint64_t const ns = analyze_ns.load(std::memory_order_relaxed);
@@ -6324,7 +8580,7 @@ std::string StaticFootprintStats::format() const
     double const pct = 100.0 * static_cast<double>(pred) /
                        static_cast<double>(std::max<uint64_t>(1u, tot));
     std::string out = std::format(
-        ",static_fp=[predicted={}/{} ({:.2f}%),eoa={},tmpl={},rspec={},"
+        ",static_fp=[predicted={}/{} ({:.2f}%),eoa={},tmpl={},rspec={},wcard={},"
         "cache_miss_inf={},analysis_inf={},inst_time={:.3f}s",
         pred,
         tot,
@@ -6332,6 +8588,7 @@ std::string StaticFootprintStats::format() const
         eoa,
         tmpl,
         rspec,
+        wcard,
         cmiss,
         ainf,
         static_cast<double>(ns) * 1e-9);

@@ -168,6 +168,8 @@ try {
     fs::path code_snapshot_path;
     fs::path static_summaries_path;
     fs::path verify_static_footprints_path;
+    bool verify_live_footprints = false;
+    bool dynamic_promotion = false;
     StaticAnalysisMode static_mode = StaticAnalysisMode::Phase1Routers;
     auto log_level = quill::LogLevel::Info;
 
@@ -276,6 +278,15 @@ try {
         "--verify-static-footprints,--verify_static_footprints",
         verify_static_footprints_path,
         "verify static footprints against ideal footprints file");
+    cli.add_flag(
+        "--verify-live-footprints,--verify_live_footprints",
+        verify_live_footprints,
+        "verify static footprints directly against committed State at commit "
+        "time");
+    cli.add_flag(
+        "--dynamic-promotion,--dynamic_promotion",
+        dynamic_promotion,
+        "enable dynamic speculative promotion of unpredicted txs");
     auto *const group =
         cli.add_option_group("load", "methods to initialize the db");
     group
@@ -553,7 +564,9 @@ try {
         exec_gate,
         static_summary_store.get(),
         verify_footprint_reader.get(),
-        static_summary_store != nullptr ? &static_fp_stats : nullptr};
+        static_summary_store != nullptr ? &static_fp_stats : nullptr,
+        verify_live_footprints,
+        dynamic_promotion};
 
     auto const start_time = std::chrono::steady_clock::now();
 

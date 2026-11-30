@@ -265,6 +265,7 @@ Result<std::vector<Receipt>> execute_block_transactions(
         thread_local std::vector<TxFootprint> owned_footprints;
         thread_local std::vector<PrestateGuard> prestate_guards;
         prestate_guards.clear();
+        bool fallback_to_ideal = false;
         if (pcfg.custom_provider) {
             owned_footprints = pcfg.custom_provider(
                 header, transactions, senders, authorities);
@@ -303,6 +304,7 @@ Result<std::vector<Receipt>> execute_block_transactions(
                     }
                 }
                 else if (
+                    !pcfg.static_summaries->has_async_workers() &&
                     tmp.has_value() && tmp->code_hash != NULL_HASH &&
                     pcfg.static_summaries->find(tmp->code_hash) == nullptr &&
                     block_state.try_find_intercode_cached(tmp->code_hash) ==
@@ -333,7 +335,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
                          summaries = pcfg.static_summaries,
                          &prewarm_latch]() {
                             auto const acct = block_state.read_account(addr);
-                            if (acct.has_value() &&
+                            if (!summaries->has_async_workers() &&
+                                acct.has_value() &&
                                 acct->code_hash != NULL_HASH &&
                                 summaries->find(acct->code_hash) == nullptr) {
                                 (void)block_state.read_code(acct->code_hash);
@@ -367,7 +370,6 @@ Result<std::vector<Receipt>> execute_block_transactions(
                 &prestate_guards);
             MONAD_ASSERT(owned_footprints.size() == txn_count);
 
-            bool fallback_to_ideal = false;
             if (pcfg.verify_ideal_reader != nullptr) {
                 thread_local std::vector<TxFootprintView> ideal_views;
                 if (pcfg.verify_ideal_reader->load_block_views(
@@ -421,6 +423,11 @@ Result<std::vector<Receipt>> execute_block_transactions(
         block_state.init_parallel_fee_recipient(
             fee_recipient, header.number, txn_count);
 
+        bool const enable_dyn_promo =
+            pcfg.dynamic_promotion &&
+            (pcfg.static_summaries != nullptr ||
+             pcfg.footprint_reader != nullptr ||
+             static_cast<bool>(pcfg.custom_provider));
         auto const dag_begin = std::chrono::steady_clock::now();
         ParallelCommitSystem pcs{
             static_cast<uint32_t>(txn_count),
@@ -430,7 +437,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
             /*strict_account_exec_gate=*/false,
             block_state.fee_recipient_initially_dead(),
             block_state.fee_recipient_immortal_eoa(),
-            prestate_guards};
+            prestate_guards,
+            enable_dyn_promo};
         auto const dag_ns =
             static_cast<uint64_t>(std::chrono::duration_cast<
                                       std::chrono::nanoseconds>(
@@ -438,6 +446,20 @@ Result<std::vector<Receipt>> execute_block_transactions(
                                       dag_begin)
                                       .count());
 
+        if (pcfg.static_summaries != nullptr && pcfg.static_stats != nullptr &&
+            (pcfg.verify_ideal_reader != nullptr || pcfg.verify_live_state) &&
+            !fallback_to_ideal) {
+            if (pcfg.verify_ideal_reader == nullptr) {
+                pcfg.static_stats->verified_blocks.fetch_add(
+                    1u, std::memory_order_relaxed);
+                pcfg.static_stats->verified_txs.fetch_add(
+                    txn_count, std::memory_order_relaxed);
+            }
+            pcs.enable_live_verification(
+                std::span<TxFootprintView const>{
+                    footprint_views.data(), txn_count},
+                pcfg.static_stats);
+        }
         block_state.set_parallel_commit_system(&pcs);
 
         struct PcsScopeReset
@@ -558,12 +580,20 @@ Result<std::vector<Receipt>> execute_block_transactions(
                     ctx->pcs->wait_for_commit_ready(i);
                     ctx->exceptions[i] = current_exception;
                 }
-                else if (
-                    ctx->pcs->is_infinite_tx(i) &&
-                    !ctx->pcs->serial_fallback_active() &&
-                    !ctx->pcs->prestate_guards().empty()) {
-                    if (MONAD_UNLIKELY(!ctx->block_state.check_prestate_guards(
+                else if (!ctx->pcs->serial_fallback_active()) {
+                    if (ctx->pcs->is_infinite_tx(i) &&
+                        !ctx->pcs->was_promoted(i) &&
+                        !ctx->pcs->prestate_guards().empty() &&
+                        MONAD_UNLIKELY(!ctx->block_state.check_prestate_guards(
                             i, ctx->pcs->prestate_guards()))) {
+                        ctx->pcs->activate_serial_fallback(i + 1u);
+                    }
+                    else if (
+                        ctx->pcs->dynamic_mode() &&
+                        !ctx->block_state.fee_recipient_immortal_eoa() &&
+                        ctx->pcs->must_sync_fee_recipient(i) &&
+                        MONAD_UNLIKELY(is_dead(ctx->block_state.read_account(
+                            ctx->block_state.fee_recipient())))) {
                         ctx->pcs->activate_serial_fallback(i + 1u);
                     }
                 }
@@ -599,6 +629,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
             pcs.total_exec_edges(), std::memory_order_relaxed);
         pcfg.fee_sync_txs.fetch_add(
             pcs.fee_sync_txs(), std::memory_order_relaxed);
+        pcfg.promoted_inf_txs.fetch_add(
+            pcs.promoted_inf_txs(), std::memory_order_relaxed);
         pcfg.dag_build_ns.fetch_add(dag_ns, std::memory_order_relaxed);
         if (pcs.serial_fallback_active()) {
             pcfg.serial_fallback_blocks.fetch_add(

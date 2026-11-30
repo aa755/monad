@@ -153,7 +153,11 @@ struct StaticSubCallEffect
     bool forwards_parent_calldata{false};
     bool has_known_selector{false};
     bool has_known_input_size{false};
+    bool repeated_in_loop{false};
+    uint8_t pad{0};
     uint16_t forward_src_offset{0};
+    uint16_t forward_len_expr{STATIC_EXPR_INVALID};
+    uint16_t guard_expr{STATIC_EXPR_INVALID};
     uint16_t target_expr{STATIC_EXPR_INVALID};
     uint16_t value_expr{STATIC_EXPR_INVALID};
     uint16_t arg_words_start{0};
@@ -161,6 +165,7 @@ struct StaticSubCallEffect
     uint32_t sub_selector{0};
     uint32_t known_input_size{0};
 };
+static_assert(sizeof(StaticSubCallEffect) == 28);
 
 struct StaticCalldataSpec
 {
@@ -176,7 +181,8 @@ static_assert(sizeof(StaticCalldataSpec) == 16);
 struct StaticSelectorSummary
 {
     bool is_infinite{true};
-    bool needs_concrete_eval{false};
+    bool reads_all_self_storage{false};
+    bool writes_all_self_storage{false};
     int8_t self_multicall_arg_idx{-1};
     uint16_t spec_count{0};
     uint32_t spec_start{0};
@@ -194,21 +200,21 @@ struct StaticSelectorMapEntry
     uint32_t summary_idx{0};
 };
 
-struct StaticContractRuntimeCache;
-
 struct StaticContractSummary
 {
     bytes32_t code_hash{};
     uint32_t code_size{0};
     bool can_be_destroyed{false};
     bool is_trivial_empty{false};
+    bool is_self_contained{false};
+    bool contract_has_sload{false};
+    bool contract_has_sstore{false};
+    bool contract_has_selfbalance{false};
     uint32_t empty_calldata_idx{0};
     uint32_t unmatched_selector_idx{0};
     std::vector<StaticSelectorMapEntry> selectors{};
     std::vector<StaticSelectorSummary> summaries{};
     std::vector<StaticCalldataSpec> calldata_specs{};
-    std::vector<uint8_t> bytecode{};
-    std::shared_ptr<StaticContractRuntimeCache> runtime_cache{};
 
     [[nodiscard]] uint32_t
     lookup_calldata_idx(std::span<uint8_t const> calldata) const noexcept;
@@ -241,6 +247,7 @@ struct Bytes32Hash
 class StaticSummaryStore final
 {
     StaticAnalysisMode mode_{StaticAnalysisMode::Phase1Routers};
+    uint64_t store_id_{0};
     ankerl::unordered_dense::map<bytes32_t, uint32_t, Bytes32Hash>
         preloaded_index_{};
     std::vector<StaticContractSummary> preloaded_summaries_{};
@@ -271,10 +278,7 @@ class StaticSummaryStore final
 
 public:
     explicit StaticSummaryStore(
-        StaticAnalysisMode mode = StaticAnalysisMode::Phase1Routers) noexcept
-        : mode_{mode}
-    {
-    }
+        StaticAnalysisMode mode = StaticAnalysisMode::Phase1Routers) noexcept;
     explicit StaticSummaryStore(std::filesystem::path const &path);
     ~StaticSummaryStore();
 
@@ -327,7 +331,7 @@ struct StaticFootprintStats
     std::atomic<uint64_t> eoa_txs{0};
     std::atomic<uint64_t> template_txs{0};
     std::atomic<uint64_t> router_spec_txs{0};
-    std::atomic<uint64_t> concrete_eval_txs{0};
+    std::atomic<uint64_t> wildcard_txs{0};
     std::atomic<uint64_t> cache_miss_inf_txs{0};
     std::atomic<uint64_t> analysis_inf_txs{0};
     std::atomic<uint64_t> analyze_ns{0};
@@ -342,7 +346,7 @@ struct StaticFootprintStats
         eoa_txs.store(0, std::memory_order_relaxed);
         template_txs.store(0, std::memory_order_relaxed);
         router_spec_txs.store(0, std::memory_order_relaxed);
-        concrete_eval_txs.store(0, std::memory_order_relaxed);
+        wildcard_txs.store(0, std::memory_order_relaxed);
         cache_miss_inf_txs.store(0, std::memory_order_relaxed);
         analysis_inf_txs.store(0, std::memory_order_relaxed);
         analyze_ns.store(0, std::memory_order_relaxed);

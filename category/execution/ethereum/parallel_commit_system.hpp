@@ -23,6 +23,7 @@
 #include <boost/fiber/condition_variable.hpp>
 #include <boost/fiber/mutex.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +40,7 @@ MONAD_NAMESPACE_BEGIN
 
 struct BlockHeader;
 struct Transaction;
+class BlockState;
 class State;
 class StaticSummaryStore;
 struct StaticFootprintStats;
@@ -113,6 +115,29 @@ hash_acct_bal_exact_key(Address const &addr) noexcept
             FP_KEY_PAYLOAD_MASK);
 }
 
+// Per-contract wildcard storage conflict gadget:
+// - ReadSlot(addr, s):     reads {SLOT(addr, s), wildcard_write(addr)}
+// - WriteSlot(addr, s):    writes {SLOT(addr, s)},
+//                          reads {wildcard_write(addr), wildcard_read(addr)}
+// - ReadAllStorage(addr):  writes {wildcard_read(addr)},
+//                          reads {wildcard_write(addr)}
+// - WriteAllStorage(addr): writes {wildcard_write(addr), wildcard_read(addr)}
+[[nodiscard]] inline uint64_t
+hash_storage_wildcard_write_key(Address const &addr) noexcept
+{
+    return FP_KEY_TAG_ACCT |
+           (fp_hash_bytes(0x94d049bb133111ebULL, addr.bytes, sizeof(addr.bytes)) &
+            FP_KEY_PAYLOAD_MASK);
+}
+
+[[nodiscard]] inline uint64_t
+hash_storage_wildcard_read_key(Address const &addr) noexcept
+{
+    return FP_KEY_TAG_ACCT |
+           (fp_hash_bytes(0xbf58476d1ce4e5b9ULL, addr.bytes, sizeof(addr.bytes)) &
+            FP_KEY_PAYLOAD_MASK);
+}
+
 [[nodiscard]] constexpr uint64_t canonical_commit_key(uint64_t const key) noexcept
 {
     return (key & (1ULL << 63)) ? (key & ~(1ULL << 62)) : key;
@@ -132,6 +157,7 @@ struct TxFootprint
 {
     bool infinite{true};
     bool touches_fee_recipient{false};
+    bool has_wildcard_storage{false};
     // 64-bit conflict keys only read at commit (R_i \ W_i)
     std::vector<uint64_t> reads{};
     // 64-bit conflict keys mutated at commit (W_i), implicitly also read
@@ -190,11 +216,34 @@ class ParallelCommitSystem final
         boost::fibers::condition_variable cv{};
     };
 
+    enum class DynTxState : uint8_t
+    {
+        StaticFinite = 0,
+        UnresolvedInf = 1,
+        SpecReady = 2,
+        CheckingMerge = 3,
+        MustRetryFrontier = 4,
+        CommittingStatic = 5,
+        CommittingPromoted = 6,
+        Committed = 7,
+    };
+
+    struct CompactFootprint
+    {
+        std::array<uint64_t, 4> r_bloom{};
+        std::array<uint64_t, 4> w_bloom{};
+        std::vector<uint64_t> reads_sorted{};
+        std::vector<uint64_t> writes_sorted{};
+    };
+
     uint32_t txn_count_{0};
     bool enable_exec_gate_{false};
+    bool dynamic_mode_{false};
+    bool fee_recipient_immortal_eoa_{true};
     uint32_t immediately_unblocked_{0};
     uint32_t exec_immediately_unblocked_{0};
-    uint32_t fee_sync_txs_{0};
+    std::atomic<uint32_t> fee_sync_txs_{0};
+    std::atomic<uint32_t> promoted_inf_txs_{0};
     uint64_t total_edges_{0};
     uint64_t total_exec_edges_{0};
 
@@ -215,11 +264,26 @@ class ParallelCommitSystem final
     std::atomic<bool> serial_fallback_{false};
     std::atomic<uint32_t> serial_cursor_{UINT32_MAX};
     FiberWaitSlot serial_waiter_{};
+    std::span<TxFootprintView const> live_verify_views_{};
+    StaticFootprintStats *live_verify_stats_{nullptr};
+
+    // Dynamic speculative promotion state (active when dynamic_mode_ == true):
+    mutable boost::fibers::mutex dyn_mtx_{};
+    std::unique_ptr<boost::fibers::condition_variable[]> dyn_cvs_{};
+    std::unique_ptr<DynTxState[]> dyn_state_{};
+    std::unique_ptr<uint8_t[]> dyn_waiting_{};
+    std::unique_ptr<uint8_t[]> dyn_promoted_{};
+    std::vector<CompactFootprint> dyn_fps_{};
+    std::atomic<uint32_t> dyn_committed_prefix_{0};
+
+    [[nodiscard]] bool can_lock_or_commit_locked(uint32_t i) const noexcept;
+    void wake_eligible_locked() noexcept;
 
     void init_from_views(
         std::span<TxFootprintView const> footprints,
         Address const &fee_recipient, bool strict_account_exec_gate,
-        bool fee_recipient_initially_dead, bool fee_recipient_immortal_eoa);
+        bool fee_recipient_initially_dead, bool fee_recipient_immortal_eoa,
+        bool enable_dynamic_promotion);
 
 public:
     ParallelCommitSystem(
@@ -229,7 +293,8 @@ public:
         bool strict_account_exec_gate = false,
         bool fee_recipient_initially_dead = false,
         bool fee_recipient_immortal_eoa = true,
-        std::span<PrestateGuard const> prestate_guards = {});
+        std::span<PrestateGuard const> prestate_guards = {},
+        bool enable_dynamic_promotion = false);
 
     ParallelCommitSystem(
         uint32_t txn_count, std::span<TxFootprint const> footprints,
@@ -238,13 +303,33 @@ public:
         bool strict_account_exec_gate = false,
         bool fee_recipient_initially_dead = false,
         bool fee_recipient_immortal_eoa = true,
-        std::span<PrestateGuard const> prestate_guards = {});
+        std::span<PrestateGuard const> prestate_guards = {},
+        bool enable_dynamic_promotion = false);
 
     ParallelCommitSystem(ParallelCommitSystem const &) = delete;
     ParallelCommitSystem &operator=(ParallelCommitSystem const &) = delete;
 
+    [[nodiscard]] bool dynamic_mode() const noexcept
+    {
+        return dynamic_mode_;
+    }
+
+    [[nodiscard]] bool was_promoted(uint32_t const i) const noexcept
+    {
+        return dyn_promoted_ != nullptr &&
+               std::atomic_ref<uint8_t const>(dyn_promoted_[i])
+                       .load(std::memory_order_acquire) != 0u;
+    }
+
+    [[nodiscard]] bool resolve_and_wait_infinite(
+        uint32_t i, BlockState const &block_state, State &state,
+        Address const &sender, Address const &fee_sink, bool exec_succeeded);
+
     [[nodiscard]] bool is_ready(uint32_t const i) const noexcept
     {
+        if (dynamic_mode_) {
+            return dyn_committed_prefix_.load(std::memory_order_acquire) == i;
+        }
         if (serial_fallback_.load(std::memory_order_acquire)) {
             uint32_t const cur = serial_cursor_.load(std::memory_order_acquire);
             if (cur != i) {
@@ -275,6 +360,25 @@ public:
 
     void activate_serial_fallback(uint32_t next_tx) noexcept;
 
+    void enable_live_verification(
+        std::span<TxFootprintView const> views,
+        StaticFootprintStats *stats) noexcept
+    {
+        live_verify_views_ = views;
+        live_verify_stats_ = stats;
+    }
+
+    [[nodiscard]] bool live_verify_enabled() const noexcept
+    {
+        return !live_verify_views_.empty() && live_verify_stats_ != nullptr;
+    }
+
+    void verify_committed_tx_state(
+        uint64_t block_number, uint32_t tx_index, Transaction const &tx,
+        State const &state, Address const &fee_recipient,
+        FeeSinkDeferralInfo fee_info, bool had_fee_recipient_before_fee,
+        bool merged) const;
+
     [[nodiscard]] bool exec_gate_enabled() const noexcept
     {
         return enable_exec_gate_;
@@ -297,7 +401,8 @@ public:
 
     [[nodiscard]] bool must_sync_fee_recipient(uint32_t const i) const noexcept
     {
-        return must_sync_fee_recipient_[i] != 0 ||
+        return std::atomic_ref<uint8_t const>(must_sync_fee_recipient_[i])
+                       .load(std::memory_order_acquire) != 0u ||
                serial_fallback_.load(std::memory_order_acquire);
     }
 
@@ -320,7 +425,12 @@ public:
 
     [[nodiscard]] uint32_t fee_sync_txs() const noexcept
     {
-        return fee_sync_txs_;
+        return fee_sync_txs_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] uint32_t promoted_inf_txs() const noexcept
+    {
+        return promoted_inf_txs_.load(std::memory_order_relaxed);
     }
 
     [[nodiscard]] uint64_t total_edges() const noexcept
@@ -409,6 +519,8 @@ struct ParallelCommitRuntimeConfig
     StaticSummaryStore const *static_summaries{nullptr};
     IdealFootprintReader const *verify_ideal_reader{nullptr};
     StaticFootprintStats *static_stats{nullptr};
+    bool verify_live_state{false};
+    bool dynamic_promotion{false};
 
     std::atomic<uint64_t> blocks_executed{0};
     std::atomic<uint64_t> txs_executed{0};
@@ -417,6 +529,7 @@ struct ParallelCommitRuntimeConfig
     std::atomic<uint64_t> total_dag_edges{0};
     std::atomic<uint64_t> total_exec_dag_edges{0};
     std::atomic<uint64_t> fee_sync_txs{0};
+    std::atomic<uint64_t> promoted_inf_txs{0};
     std::atomic<uint64_t> dag_build_ns{0};
     std::atomic<uint64_t> serial_fallback_blocks{0};
 
@@ -429,6 +542,7 @@ struct ParallelCommitRuntimeConfig
         total_dag_edges.store(0, std::memory_order_relaxed);
         total_exec_dag_edges.store(0, std::memory_order_relaxed);
         fee_sync_txs.store(0, std::memory_order_relaxed);
+        promoted_inf_txs.store(0, std::memory_order_relaxed);
         dag_build_ns.store(0, std::memory_order_relaxed);
         serial_fallback_blocks.store(0, std::memory_order_relaxed);
     }
@@ -448,6 +562,8 @@ class ScopedParallelCommitConfig final
     StaticSummaryStore const *prev_static_summaries_;
     IdealFootprintReader const *prev_verify_ideal_reader_;
     StaticFootprintStats *prev_static_stats_;
+    bool prev_verify_live_state_;
+    bool prev_dynamic_promotion_;
 
 public:
     ScopedParallelCommitConfig(
@@ -456,7 +572,9 @@ public:
         CustomFootprintProvider provider = {}, bool exec_gate = false,
         StaticSummaryStore const *static_summaries = nullptr,
         IdealFootprintReader const *verify_ideal_reader = nullptr,
-        StaticFootprintStats *static_stats = nullptr);
+        StaticFootprintStats *static_stats = nullptr,
+        bool verify_live_state = false,
+        bool dynamic_promotion = false);
     ~ScopedParallelCommitConfig();
 
     ScopedParallelCommitConfig(ScopedParallelCommitConfig const &) = delete;
