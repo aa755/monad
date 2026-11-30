@@ -265,32 +265,16 @@ Result<std::vector<Receipt>> execute_block_transactions(
         thread_local std::vector<TxFootprint> owned_footprints;
         thread_local std::vector<PrestateGuard> prestate_guards;
         prestate_guards.clear();
-        bool fallback_to_ideal = false;
-        if (pcfg.custom_provider) {
-            owned_footprints = pcfg.custom_provider(
-                header, transactions, senders, authorities);
-            MONAD_ASSERT(owned_footprints.size() == txn_count);
-            footprint_views.resize(txn_count);
-            for (size_t i = 0; i < txn_count; ++i) {
-                footprint_views[i] = TxFootprintView{
-                    .infinite = owned_footprints[i].infinite,
-                    .touches_fee_recipient =
-                        owned_footprints[i].touches_fee_recipient,
-                    .reads = owned_footprints[i].reads,
-                    .writes = owned_footprints[i].writes};
-            }
-        }
-        else if (pcfg.static_summaries != nullptr) {
-            // Parallel io_uring pre-warm of deduplicated cold EOA transfer
-            // recipients (`tx.data.empty()`) so cold ETH transfers are
-            // predicted finite without stalling on cold contract calls:
-            struct ColdTarget
-            {
-                Address addr{};
-                uint32_t first_idx{0};
-            };
-            thread_local std::vector<ColdTarget> cold_targets;
-            cold_targets.clear();
+
+        struct ColdTarget
+        {
+            Address addr{};
+            uint32_t first_idx{0};
+        };
+        thread_local std::vector<ColdTarget> cold_targets;
+        cold_targets.clear();
+
+        if (pcfg.static_summaries != nullptr) {
             for (uint32_t i = 0; i < txn_count; ++i) {
                 if (!transactions[i].to.has_value()) {
                     continue;
@@ -324,6 +308,124 @@ Result<std::vector<Receipt>> execute_block_transactions(
                     }
                 }
             }
+        }
+
+        block_state.init_parallel_fee_recipient(
+            fee_recipient, header.number, txn_count);
+
+        bool const enable_dyn_promo =
+            pcfg.dynamic_promotion &&
+            (pcfg.static_summaries != nullptr ||
+             pcfg.footprint_reader != nullptr ||
+             static_cast<bool>(pcfg.custom_provider));
+
+        bool const pipeline_dag =
+            !pcfg.exec_gate && !pcfg.custom_provider &&
+            block_state.can_read_cached_concurrently();
+
+        auto const compute_footprints_onto_views = [&]() -> bool {
+            bool fallback_to_ideal = false;
+            if (pcfg.custom_provider) {
+                owned_footprints = pcfg.custom_provider(
+                    header, transactions, senders, authorities);
+                MONAD_ASSERT(owned_footprints.size() == txn_count);
+                footprint_views.resize(txn_count);
+                for (size_t i = 0; i < txn_count; ++i) {
+                    footprint_views[i] = TxFootprintView{
+                        .infinite = owned_footprints[i].infinite,
+                        .touches_fee_recipient =
+                            owned_footprints[i].touches_fee_recipient,
+                        .reads = owned_footprints[i].reads,
+                        .writes = owned_footprints[i].writes};
+                }
+            }
+            else if (pcfg.static_summaries != nullptr) {
+                BlockStaticEnv const static_env{
+                    .chain_id = chain.get_chain_id(),
+                    .is_monad_chain = ::monad::is_monad_trait_v<traits>,
+                    .eip_3651_active = traits::eip_3651_active(),
+                    .eip_6780_active = traits::eip_6780_active(),
+                    .eip_7702_active = traits::eip_7702_active(),
+                    .eip_8246_active = traits::eip_8246_active(),
+                    .eip_2935_active = traits::eip_2935_active(),
+                    .is_pure_precompile = &::monad::is_eth_precompile<traits>,
+                    .fee_recipient = fee_recipient};
+                instantiate_block_static_footprints(
+                    *pcfg.static_summaries,
+                    block_state,
+                    header,
+                    static_env,
+                    transactions,
+                    senders,
+                    authorities,
+                    owned_footprints,
+                    pcfg.static_stats,
+                    &prestate_guards);
+                MONAD_ASSERT(owned_footprints.size() == txn_count);
+
+                if (pcfg.verify_ideal_reader != nullptr) {
+                    thread_local std::vector<TxFootprintView> ideal_views;
+                    if (pcfg.verify_ideal_reader->load_block_views(
+                            header.number,
+                            static_cast<uint32_t>(txn_count),
+                            ideal_views)) {
+                        uint64_t const viol =
+                            verify_static_footprints_against_ideal(
+                                header.number,
+                                transactions,
+                                owned_footprints,
+                                ideal_views,
+                                prestate_guards);
+                        if (pcfg.static_stats != nullptr) {
+                            pcfg.static_stats->verified_blocks.fetch_add(
+                                1u, std::memory_order_relaxed);
+                            pcfg.static_stats->verified_txs.fetch_add(
+                                txn_count, std::memory_order_relaxed);
+                            pcfg.static_stats->soundness_violations.fetch_add(
+                                viol, std::memory_order_relaxed);
+                        }
+                        if (viol > 0) {
+                            footprint_views = ideal_views;
+                            prestate_guards.clear();
+                            fallback_to_ideal = true;
+                        }
+                    }
+                }
+
+                if (!fallback_to_ideal) {
+                    footprint_views.resize(txn_count);
+                    for (size_t i = 0; i < txn_count; ++i) {
+                        footprint_views[i] = TxFootprintView{
+                            .infinite = owned_footprints[i].infinite,
+                            .touches_fee_recipient =
+                                owned_footprints[i].touches_fee_recipient,
+                            .reads = owned_footprints[i].reads,
+                            .writes = owned_footprints[i].writes};
+                    }
+                }
+            }
+            else if (
+                pcfg.footprint_reader == nullptr ||
+                !pcfg.footprint_reader->load_block_views(
+                    header.number,
+                    static_cast<uint32_t>(txn_count),
+                    footprint_views)) {
+                footprint_views.assign(
+                    txn_count, TxFootprintView{.infinite = true});
+            }
+            MONAD_ASSERT(footprint_views.size() == txn_count);
+            return fallback_to_ideal;
+        };
+
+        std::optional<ParallelCommitSystem> pcs_storage;
+        uint64_t dag_ns = 0;
+        if (pipeline_dag) {
+            pcs_storage.emplace(
+                static_cast<uint32_t>(txn_count),
+                ParallelCommitSystem::DeferDagInitTag{},
+                block_state.fee_recipient_immortal_eoa());
+        }
+        else {
             if (!cold_targets.empty()) {
                 BlockCompletionLatch prewarm_latch{
                     .remaining = static_cast<uint32_t>(cold_targets.size())};
@@ -347,119 +449,43 @@ Result<std::vector<Receipt>> execute_block_transactions(
                 prewarm_latch.wait();
             }
 
-            BlockStaticEnv const static_env{
-                .chain_id = chain.get_chain_id(),
-                .is_monad_chain = ::monad::is_monad_trait_v<traits>,
-                .eip_3651_active = traits::eip_3651_active(),
-                .eip_6780_active = traits::eip_6780_active(),
-                .eip_7702_active = traits::eip_7702_active(),
-                .eip_8246_active = traits::eip_8246_active(),
-                .eip_2935_active = traits::eip_2935_active(),
-                .is_pure_precompile = &::monad::is_eth_precompile<traits>,
-                .fee_recipient = fee_recipient};
-            instantiate_block_static_footprints(
-                *pcfg.static_summaries,
-                block_state,
-                header,
-                static_env,
-                transactions,
-                senders,
-                authorities,
-                owned_footprints,
-                pcfg.static_stats,
-                &prestate_guards);
-            MONAD_ASSERT(owned_footprints.size() == txn_count);
-
-            if (pcfg.verify_ideal_reader != nullptr) {
-                thread_local std::vector<TxFootprintView> ideal_views;
-                if (pcfg.verify_ideal_reader->load_block_views(
-                        header.number,
-                        static_cast<uint32_t>(txn_count),
-                        ideal_views)) {
-                    uint64_t const viol = verify_static_footprints_against_ideal(
-                        header.number,
-                        transactions,
-                        owned_footprints,
-                        ideal_views,
-                        prestate_guards);
-                    if (pcfg.static_stats != nullptr) {
-                        pcfg.static_stats->verified_blocks.fetch_add(
-                            1u, std::memory_order_relaxed);
-                        pcfg.static_stats->verified_txs.fetch_add(
-                            txn_count, std::memory_order_relaxed);
-                        pcfg.static_stats->soundness_violations.fetch_add(
-                            viol, std::memory_order_relaxed);
-                    }
-                    if (viol > 0) {
-                        footprint_views = ideal_views;
-                        prestate_guards.clear();
-                        fallback_to_ideal = true;
-                    }
-                }
-            }
-
-            if (!fallback_to_ideal) {
-                footprint_views.resize(txn_count);
-                for (size_t i = 0; i < txn_count; ++i) {
-                    footprint_views[i] = TxFootprintView{
-                        .infinite = owned_footprints[i].infinite,
-                        .touches_fee_recipient =
-                            owned_footprints[i].touches_fee_recipient,
-                        .reads = owned_footprints[i].reads,
-                        .writes = owned_footprints[i].writes};
-                }
-            }
-        }
-        else if (
-            pcfg.footprint_reader == nullptr ||
-            !pcfg.footprint_reader->load_block_views(
-                header.number,
+            bool const fallback_to_ideal = compute_footprints_onto_views();
+            auto const dag_begin = std::chrono::steady_clock::now();
+            pcs_storage.emplace(
                 static_cast<uint32_t>(txn_count),
-                footprint_views)) {
-            footprint_views.assign(txn_count, TxFootprintView{.infinite = true});
-        }
-        MONAD_ASSERT(footprint_views.size() == txn_count);
-
-        block_state.init_parallel_fee_recipient(
-            fee_recipient, header.number, txn_count);
-
-        bool const enable_dyn_promo =
-            pcfg.dynamic_promotion &&
-            (pcfg.static_summaries != nullptr ||
-             pcfg.footprint_reader != nullptr ||
-             static_cast<bool>(pcfg.custom_provider));
-        auto const dag_begin = std::chrono::steady_clock::now();
-        ParallelCommitSystem pcs{
-            static_cast<uint32_t>(txn_count),
-            std::span<TxFootprintView const>{footprint_views.data(), txn_count},
-            fee_recipient,
-            pcfg.exec_gate,
-            /*strict_account_exec_gate=*/false,
-            block_state.fee_recipient_initially_dead(),
-            block_state.fee_recipient_immortal_eoa(),
-            prestate_guards,
-            enable_dyn_promo};
-        auto const dag_ns =
-            static_cast<uint64_t>(std::chrono::duration_cast<
-                                      std::chrono::nanoseconds>(
-                                      std::chrono::steady_clock::now() -
-                                      dag_begin)
-                                      .count());
-
-        if (pcfg.static_summaries != nullptr && pcfg.static_stats != nullptr &&
-            (pcfg.verify_ideal_reader != nullptr || pcfg.verify_live_state) &&
-            !fallback_to_ideal) {
-            if (pcfg.verify_ideal_reader == nullptr) {
-                pcfg.static_stats->verified_blocks.fetch_add(
-                    1u, std::memory_order_relaxed);
-                pcfg.static_stats->verified_txs.fetch_add(
-                    txn_count, std::memory_order_relaxed);
-            }
-            pcs.enable_live_verification(
                 std::span<TxFootprintView const>{
                     footprint_views.data(), txn_count},
-                pcfg.static_stats);
+                fee_recipient,
+                pcfg.exec_gate,
+                /*strict_account_exec_gate=*/false,
+                block_state.fee_recipient_initially_dead(),
+                block_state.fee_recipient_immortal_eoa(),
+                prestate_guards,
+                enable_dyn_promo);
+            dag_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - dag_begin)
+                    .count());
+
+            if (pcfg.static_summaries != nullptr &&
+                pcfg.static_stats != nullptr &&
+                (pcfg.verify_ideal_reader != nullptr ||
+                 pcfg.verify_live_state) &&
+                !fallback_to_ideal) {
+                if (pcfg.verify_ideal_reader == nullptr) {
+                    pcfg.static_stats->verified_blocks.fetch_add(
+                        1u, std::memory_order_relaxed);
+                    pcfg.static_stats->verified_txs.fetch_add(
+                        txn_count, std::memory_order_relaxed);
+                }
+                pcs_storage->enable_live_verification(
+                    std::span<TxFootprintView const>{
+                        footprint_views.data(), txn_count},
+                    pcfg.static_stats);
+            }
         }
+
+        ParallelCommitSystem &pcs = *pcs_storage;
         block_state.set_parallel_commit_system(&pcs);
 
         struct PcsScopeReset
@@ -481,6 +507,30 @@ Result<std::vector<Receipt>> execute_block_transactions(
         std::vector<std::exception_ptr> exceptions(txn_count, nullptr);
         BlockCompletionLatch completion_latch{
             .remaining = static_cast<uint32_t>(txn_count)};
+
+        BlockCompletionLatch pipeline_prewarm_latch{
+            .remaining = pipeline_dag
+                             ? static_cast<uint32_t>(cold_targets.size())
+                             : 0u};
+        if (pipeline_dag && !cold_targets.empty()) {
+            for (auto const &ct : cold_targets) {
+                priority_pool.submit(
+                    0u,
+                    [addr = ct.addr,
+                     &block_state,
+                     summaries = pcfg.static_summaries,
+                     &pipeline_prewarm_latch]() {
+                        auto const acct = block_state.read_account(addr);
+                        if (!summaries->has_async_workers() &&
+                            acct.has_value() &&
+                            acct->code_hash != NULL_HASH &&
+                            summaries->find(acct->code_hash) == nullptr) {
+                            (void)block_state.read_code(acct->code_hash);
+                        }
+                        pipeline_prewarm_latch.count_down();
+                    });
+            }
+        }
 
         struct ParallelExecCtx
         {
@@ -522,6 +572,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
             .dummy_future = &dummy_ready_future,
             .latch = &completion_latch};
 
+        uint64_t const prio_off =
+            (pipeline_dag && !cold_targets.empty()) ? 1u : 0u;
         for (uint32_t i = 0; i < txn_count; ++i) {
             auto task = [ctx = &exec_ctx, i]() {
                 std::exception_ptr current_exception = nullptr;
@@ -601,7 +653,58 @@ Result<std::vector<Receipt>> execute_block_transactions(
                 ctx->latch->count_down();
             };
             static_assert(sizeof(task) <= 2 * sizeof(void *));
-            priority_pool.submit(pcs.submit_priority(i), std::move(task));
+            uint64_t const prio =
+                pipeline_dag ? (static_cast<uint64_t>(i) + prio_off)
+                             : pcs.submit_priority(i);
+            priority_pool.submit(prio, std::move(task));
+        }
+
+        if (pipeline_dag) {
+            try {
+                if (!cold_targets.empty()) {
+                    pipeline_prewarm_latch.wait();
+                }
+                bool const fallback_to_ideal = compute_footprints_onto_views();
+                std::span<TxFootprintView const> live_views{};
+                StaticFootprintStats *live_stats = nullptr;
+                if (pcfg.static_summaries != nullptr &&
+                    pcfg.static_stats != nullptr &&
+                    (pcfg.verify_ideal_reader != nullptr ||
+                     pcfg.verify_live_state) &&
+                    !fallback_to_ideal) {
+                    if (pcfg.verify_ideal_reader == nullptr) {
+                        pcfg.static_stats->verified_blocks.fetch_add(
+                            1u, std::memory_order_relaxed);
+                        pcfg.static_stats->verified_txs.fetch_add(
+                            txn_count, std::memory_order_relaxed);
+                    }
+                    live_views = std::span<TxFootprintView const>{
+                        footprint_views.data(), txn_count};
+                    live_stats = pcfg.static_stats;
+                }
+
+                auto const dag_begin = std::chrono::steady_clock::now();
+                pcs.finish_deferred_init(
+                    std::span<TxFootprintView const>{
+                        footprint_views.data(), txn_count},
+                    fee_recipient,
+                    block_state.fee_recipient_initially_dead(),
+                    block_state.fee_recipient_immortal_eoa(),
+                    prestate_guards,
+                    enable_dyn_promo,
+                    live_views,
+                    live_stats);
+                dag_ns = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - dag_begin)
+                        .count());
+            }
+            catch (...) {
+                pipeline_prewarm_latch.wait();
+                pcs.abort_deferred_init();
+                completion_latch.wait();
+                throw;
+            }
         }
 
         completion_latch.wait();

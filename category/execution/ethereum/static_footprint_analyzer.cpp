@@ -80,7 +80,14 @@ namespace
     constexpr BoundInt WIDENED_FMP_HI = BoundInt{1} << 84;
 
     constexpr char SUMMARY_FILE_MAGIC[8] = {
-        'M', 'S', 'U', 'M', '_', 'V', '0', '7'};
+        'M', 'S', 'U', 'M', '_', 'V', '0', '8'};
+
+    struct SummaryIndexEntry
+    {
+        bytes32_t code_hash{};
+        uint64_t offset{0};
+    };
+    static_assert(sizeof(SummaryIndexEntry) == 40);
 
     [[nodiscard]] uint64_t next_summary_store_id() noexcept
     {
@@ -4840,6 +4847,12 @@ namespace
 
     struct BlockDirtyTracker
     {
+        struct CachedPreblockAcct
+        {
+            std::optional<Account> acct{};
+            StaticContractSummary const *contract{nullptr};
+        };
+
         bool has_prior_inf{false};
         ankerl::unordered_dense::set<DirtySlotKey, DirtySlotKeyHash>
             dirty_slots{};
@@ -4851,6 +4864,12 @@ namespace
             balance_debited_accts{};
         ankerl::unordered_dense::map<GuardDedupKey, uint32_t, GuardDedupKeyHash>
             guard_index{};
+        mutable ankerl::unordered_dense::map<
+            Address, CachedPreblockAcct, AddressHash>
+            preblock_accts{};
+        mutable ankerl::unordered_dense::map<
+            DirtySlotKey, bytes32_t, DirtySlotKeyHash>
+            preblock_slots{};
 
         void clear()
         {
@@ -4860,6 +4879,8 @@ namespace
             created_or_meta_dirty_accts.clear();
             balance_debited_accts.clear();
             guard_index.clear();
+            preblock_accts.clear();
+            preblock_slots.clear();
         }
 
         [[nodiscard]] bool
@@ -5022,6 +5043,7 @@ namespace
         TxPendingDirty pending_dirty{};
         std::vector<std::pair<Address, uint8_t>> addr_storage_flags{};
         std::array<FrameScratch, MAX_SUBCALL_DEPTH + 2> frames{};
+        std::vector<std::vector<uint64_t>> recycled_u64_vecs{};
 
         void clear_tx() noexcept
         {
@@ -5042,10 +5064,10 @@ namespace
         BlockStaticEnv const &env;
         BlockDirtyTracker const &block_dirty;
         InstantiatorScratch &scratch;
+        TxFootprint &fp;
         uint32_t tx_index{0};
         bool allow_prestate_guards{false};
 
-        TxFootprint fp{};
         TxPendingDirty &pending_dirty{scratch.pending_dirty};
         uint32_t subcall_count{0};
         bool hit_cache_miss{false};
@@ -5102,33 +5124,57 @@ namespace
                        addr) != pending_dirty.meta_dirty_accts.end();
         }
 
-        ResolvedAccount resolve_account(Address const &addr)
+        bool lookup_preblock_account(
+            Address const &addr, std::optional<Account> &out_acct,
+            StaticContractSummary const **const out_contract = nullptr) const
         {
-            ResolvedAccount r{};
-            if (!block_state.try_read_account_cached(addr, r.acct)) {
-                r.status = AcctStatus::CacheMiss;
-                return r;
+            if (auto const it = block_dirty.preblock_accts.find(addr);
+                it != block_dirty.preblock_accts.end()) {
+                out_acct = it->second.acct;
+                if (out_contract != nullptr) {
+                    *out_contract = it->second.contract;
+                }
+                return true;
             }
-
-            if (r.acct.has_value() && r.acct->code_hash != NULL_HASH) {
-                r.contract = store.find(r.acct->code_hash);
-                if (r.contract == nullptr) {
-                    if (auto icode =
-                            block_state.try_find_intercode_cached(
-                                r.acct->code_hash);
+            if (!block_state.try_read_account_cached(addr, out_acct)) {
+                return false;
+            }
+            StaticContractSummary const *contract = nullptr;
+            if (out_acct.has_value() && out_acct->code_hash != NULL_HASH) {
+                contract = store.find(out_acct->code_hash);
+                if (contract == nullptr) {
+                    if (auto icode = block_state.try_find_intercode_cached(
+                            out_acct->code_hash);
                         icode != nullptr) {
                         if (store.has_async_workers()) {
                             store.enqueue_async_analyze(
-                                r.acct->code_hash,
+                                out_acct->code_hash,
                                 {icode->code(), *icode->code_size()});
                         }
                         else {
-                            r.contract = store.find_or_analyze(
-                                r.acct->code_hash,
+                            contract = store.find_or_analyze(
+                                out_acct->code_hash,
                                 {icode->code(), *icode->code_size()});
                         }
                     }
                 }
+            }
+            block_dirty.preblock_accts.emplace(
+                addr,
+                BlockDirtyTracker::CachedPreblockAcct{
+                    .acct = out_acct, .contract = contract});
+            if (out_contract != nullptr) {
+                *out_contract = contract;
+            }
+            return true;
+        }
+
+        ResolvedAccount resolve_account(Address const &addr)
+        {
+            ResolvedAccount r{};
+            if (!lookup_preblock_account(addr, r.acct, &r.contract)) {
+                r.status = AcctStatus::CacheMiss;
+                return r;
             }
 
             if (is_dead(r.acct)) {
@@ -5368,7 +5414,7 @@ namespace
                 }
             }
             std::optional<Account> acct;
-            if (!block_state.try_read_account_cached(addr, acct)) {
+            if (!lookup_preblock_account(addr, acct)) {
                 sload_cache_missed = true;
                 sload_dirty_or_missed = true;
                 return std::nullopt;
@@ -5393,11 +5439,19 @@ namespace
                 return uint256_t{0};
             }
             bytes32_t val{};
-            if (!block_state.try_read_storage_cached(
-                    addr, acct->incarnation, slot, val)) {
+            DirtySlotKey const dsk{addr, slot};
+            if (auto const sit = block_dirty.preblock_slots.find(dsk);
+                sit != block_dirty.preblock_slots.end()) {
+                val = sit->second;
+            }
+            else if (!block_state.try_read_storage_cached(
+                         addr, acct->incarnation, slot, val)) {
                 sload_cache_missed = true;
                 sload_dirty_or_missed = true;
                 return std::nullopt;
+            }
+            else {
+                block_dirty.preblock_slots.emplace(dsk, val);
             }
             if (block_dirty.has_prior_inf) {
                 PrestateGuard g{
@@ -6547,6 +6601,63 @@ namespace
         off += bytes;
     }
 
+    void write_exprs_compact(
+        std::vector<uint8_t> &buf, std::vector<StaticExprNode> const &exprs)
+    {
+        uint32_t const n = static_cast<uint32_t>(exprs.size());
+        write_pod(buf, n);
+        for (auto const &en : exprs) {
+            uint8_t imm_kind = 0u;
+            if (en.imm != 0) {
+                imm_kind = ((en.imm >> 64) == 0) ? 1u : 2u;
+            }
+            uint8_t const tag = static_cast<uint8_t>(
+                (imm_kind << 6) | (static_cast<uint8_t>(en.op) & 0x3Fu));
+            write_pod(buf, tag);
+            write_pod(buf, en.pad);
+            write_pod(buf, en.a);
+            write_pod(buf, en.b);
+            write_pod(buf, en.c);
+            if (imm_kind == 1u) {
+                uint64_t const lo = static_cast<uint64_t>(en.imm);
+                write_pod(buf, lo);
+            }
+            else if (imm_kind == 2u) {
+                write_pod(buf, en.imm);
+            }
+        }
+    }
+
+    void read_exprs_compact(
+        uint8_t const *const data, size_t const sz, size_t &off,
+        std::vector<StaticExprNode> &out)
+    {
+        uint32_t const n = read_pod_buf<uint32_t>(data, sz, off);
+        out.resize(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            uint8_t const tag = read_pod_buf<uint8_t>(data, sz, off);
+            uint8_t const pad = read_pod_buf<uint8_t>(data, sz, off);
+            uint16_t const a = read_pod_buf<uint16_t>(data, sz, off);
+            uint16_t const b = read_pod_buf<uint16_t>(data, sz, off);
+            uint16_t const c = read_pod_buf<uint16_t>(data, sz, off);
+            uint8_t const imm_kind = tag >> 6;
+            uint256_t imm{0};
+            if (imm_kind == 1u) {
+                imm = uint256_t{read_pod_buf<uint64_t>(data, sz, off)};
+            }
+            else if (imm_kind == 2u) {
+                imm = read_pod_buf<uint256_t>(data, sz, off);
+            }
+            out[i] = StaticExprNode{
+                .op = static_cast<StaticExprOp>(tag & 0x3Fu),
+                .pad = pad,
+                .a = a,
+                .b = b,
+                .c = c,
+                .imm = imm};
+        }
+    }
+
     StaticContractSummary decode_contract_summary(
         uint8_t const *const data, size_t const sz, size_t off)
     {
@@ -6573,15 +6684,18 @@ namespace
             s.is_infinite = (sflags & 1u) != 0;
             s.reads_all_self_storage = (sflags & 2u) != 0;
             s.writes_all_self_storage = (sflags & 4u) != 0;
+            bool const empty_vecs = (sflags & 8u) != 0;
             s.self_multicall_arg_idx = read_pod_buf<int8_t>(data, sz, off);
             s.spec_count = read_pod_buf<uint16_t>(data, sz, off);
             s.spec_start = read_pod_buf<uint32_t>(data, sz, off);
-            read_vec_pod(data, sz, off, s.exprs);
-            read_vec_pod(data, sz, off, s.keccak_slices);
-            read_vec_pod(data, sz, off, s.acct_effects);
-            read_vec_pod(data, sz, off, s.slot_effects);
-            read_vec_pod(data, sz, off, s.subcalls);
-            read_vec_pod(data, sz, off, s.subcall_arg_words);
+            if (!empty_vecs) {
+                read_exprs_compact(data, sz, off, s.exprs);
+                read_vec_pod(data, sz, off, s.keccak_slices);
+                read_vec_pod(data, sz, off, s.acct_effects);
+                read_vec_pod(data, sz, off, s.slot_effects);
+                read_vec_pod(data, sz, off, s.subcalls);
+                read_vec_pod(data, sz, off, s.subcall_arg_words);
+            }
         }
         return cs;
     }
@@ -7418,6 +7532,18 @@ StaticContractSummary analyze_contract_bytecode(
     discovered.erase(
         std::unique(discovered.begin(), discovered.end()), discovered.end());
 
+    auto const intern_summary = [&](StaticSelectorSummary &&cand) -> uint32_t {
+        for (uint32_t j = 0; j < static_cast<uint32_t>(res.summaries.size());
+             ++j) {
+            if (res.summaries[j] == cand) {
+                return j;
+            }
+        }
+        uint32_t const idx = static_cast<uint32_t>(res.summaries.size());
+        res.summaries.push_back(std::move(cand));
+        return idx;
+    };
+
     // 2. Empty calldata summary (e.g. receive() external payable)
     {
         Stage1Builder b_empty{
@@ -7433,8 +7559,7 @@ StaticContractSummary analyze_contract_bytecode(
             pure_rev_ptr};
         b_empty.run();
         (void)compact_selector_summary(b_empty.sum);
-        res.empty_calldata_idx = static_cast<uint32_t>(res.summaries.size());
-        res.summaries.push_back(std::move(b_empty.sum));
+        res.empty_calldata_idx = intern_summary(std::move(b_empty.sum));
     }
 
     // 3. Unmatched selector summary (e.g. EIP-1967 Proxy fallback())
@@ -7452,8 +7577,7 @@ StaticContractSummary analyze_contract_bytecode(
             pure_rev_ptr};
         b_unmatched.run();
         (void)compact_selector_summary(b_unmatched.sum);
-        res.unmatched_selector_idx = static_cast<uint32_t>(res.summaries.size());
-        res.summaries.push_back(std::move(b_unmatched.sum));
+        res.unmatched_selector_idx = intern_summary(std::move(b_unmatched.sum));
     }
 
     // 4. Per-selector summaries (+ Phase-1 calldata-shape & multicall specs)
@@ -7588,15 +7712,12 @@ StaticContractSummary analyze_contract_bytecode(
             b_sel.sum.spec_count = static_cast<uint16_t>(new_specs.size());
         }
         (void)compact_selector_summary(b_sel.sum);
-        uint32_t const idx = static_cast<uint32_t>(res.summaries.size());
-        res.summaries.push_back(std::move(b_sel.sum));
+        uint32_t const idx = intern_summary(std::move(b_sel.sum));
         res.selectors.push_back(
             StaticSelectorMapEntry{.selector = sel, .summary_idx = idx});
 
         for (size_t k = 0; k < new_specs.size(); ++k) {
-            new_specs[k].summary_idx =
-                static_cast<uint32_t>(res.summaries.size());
-            res.summaries.push_back(std::move(spec_sums[k]));
+            new_specs[k].summary_idx = intern_summary(std::move(spec_sums[k]));
             res.calldata_specs.push_back(new_specs[k]);
         }
     }
@@ -7820,15 +7941,54 @@ void StaticSummaryStore::save_to_file(std::filesystem::path const &path) const
         }
     };
 
+    auto const pwrite_fd = [&](uint8_t const *ptr, size_t rem, off_t file_off) {
+        while (rem > 0) {
+            ssize_t const w = ::pwrite(fd, ptr, rem, file_off);
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ::close(fd);
+                throw std::system_error(errno, std::generic_category());
+            }
+            ptr += static_cast<size_t>(w);
+            rem -= static_cast<size_t>(w);
+            file_off += static_cast<off_t>(w);
+        }
+    };
+
+    uint64_t const count = preloaded_summaries_.size();
+    constexpr size_t HDR_BYTES = 17u;
+    size_t const index_bytes = count * sizeof(SummaryIndexEntry);
+
+    std::vector<SummaryIndexEntry> index_entries(count);
     std::vector<uint8_t> buf{};
     buf.reserve(4 * 1024 * 1024);
     buf.insert(buf.end(), SUMMARY_FILE_MAGIC, SUMMARY_FILE_MAGIC + 8);
     uint8_t const m_byte = static_cast<uint8_t>(mode_);
     write_pod(buf, m_byte);
-    uint64_t const count = preloaded_summaries_.size();
     write_pod(buf, count);
+    write_fd(buf.data(), buf.size());
+    buf.clear();
 
-    for (auto const &cs : preloaded_summaries_) {
+    if (index_bytes > 0) {
+        std::vector<uint8_t> const zero_chunk(
+            std::min<size_t>(index_bytes, 4 * 1024 * 1024), 0u);
+        size_t rem_idx = index_bytes;
+        while (rem_idx > 0) {
+            size_t const step = std::min(rem_idx, zero_chunk.size());
+            write_fd(zero_chunk.data(), step);
+            rem_idx -= step;
+        }
+    }
+
+    uint64_t flushed_file_off = HDR_BYTES + index_bytes;
+    for (size_t idx = 0; idx < count; ++idx) {
+        auto const &cs = preloaded_summaries_[idx];
+        index_entries[idx] = SummaryIndexEntry{
+            .code_hash = cs.code_hash,
+            .offset = flushed_file_off + buf.size()};
+
         write_pod(buf, cs.code_hash);
         write_pod(buf, cs.code_size);
         uint8_t const cflags =
@@ -7846,30 +8006,45 @@ void StaticSummaryStore::save_to_file(std::filesystem::path const &path) const
         uint32_t const n_sums = static_cast<uint32_t>(cs.summaries.size());
         write_pod(buf, n_sums);
         for (auto const &s : cs.summaries) {
+            bool const empty_vecs =
+                s.exprs.empty() && s.keccak_slices.empty() &&
+                s.acct_effects.empty() && s.slot_effects.empty() &&
+                s.subcalls.empty() && s.subcall_arg_words.empty();
             uint8_t const sflags =
                 (s.is_infinite ? 1u : 0u) |
                 (s.reads_all_self_storage ? 2u : 0u) |
-                (s.writes_all_self_storage ? 4u : 0u);
+                (s.writes_all_self_storage ? 4u : 0u) |
+                (empty_vecs ? 8u : 0u);
             write_pod(buf, sflags);
             write_pod(buf, s.self_multicall_arg_idx);
             write_pod(buf, s.spec_count);
             write_pod(buf, s.spec_start);
-            write_vec_pod(buf, s.exprs);
-            write_vec_pod(buf, s.keccak_slices);
-            write_vec_pod(buf, s.acct_effects);
-            write_vec_pod(buf, s.slot_effects);
-            write_vec_pod(buf, s.subcalls);
-            write_vec_pod(buf, s.subcall_arg_words);
+            if (!empty_vecs) {
+                write_exprs_compact(buf, s.exprs);
+                write_vec_pod(buf, s.keccak_slices);
+                write_vec_pod(buf, s.acct_effects);
+                write_vec_pod(buf, s.slot_effects);
+                write_vec_pod(buf, s.subcalls);
+                write_vec_pod(buf, s.subcall_arg_words);
+            }
         }
 
         if (buf.size() >= 4 * 1024 * 1024) {
             write_fd(buf.data(), buf.size());
+            flushed_file_off += buf.size();
             buf.clear();
         }
     }
 
     if (!buf.empty()) {
         write_fd(buf.data(), buf.size());
+        flushed_file_off += buf.size();
+    }
+    if (index_bytes > 0) {
+        pwrite_fd(
+            reinterpret_cast<uint8_t const *>(index_entries.data()),
+            index_bytes,
+            static_cast<off_t>(HDR_BYTES));
     }
     ::close(fd);
 }
@@ -7931,36 +8106,20 @@ void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
     mode_ = (m_byte == 0u) ? StaticAnalysisMode::Phase1Base
                            : StaticAnalysisMode::Phase1Routers;
     uint64_t const count = read_pod_buf<uint64_t>(base, file_sz, off);
+    size_t const index_end = off + count * sizeof(SummaryIndexEntry);
+    MONAD_ASSERT_THROW(index_end <= file_sz, "truncated summary index table");
     mmap_offsets_.reserve(count);
 
     for (uint64_t i = 0; i < count; ++i) {
-        size_t const entry_off = off;
-        bytes32_t const ch = read_pod_buf<bytes32_t>(base, file_sz, off);
-        constexpr size_t FIXED_META_BYTES =
-            sizeof(uint32_t) + sizeof(uint8_t) + sizeof(uint32_t) +
-            sizeof(uint32_t);
-        MONAD_ASSERT_THROW(
-            off + FIXED_META_BYTES <= file_sz, "truncated summary metadata");
-        off += FIXED_META_BYTES;
-        skip_vec_pod<StaticSelectorMapEntry>(base, file_sz, off);
-        skip_vec_pod<StaticCalldataSpec>(base, file_sz, off);
+        auto const ie = read_pod_buf<SummaryIndexEntry>(base, file_sz, off);
+        MONAD_ASSERT_THROW(ie.offset < file_sz, "summary index offset out of range");
+        mmap_offsets_.try_emplace(ie.code_hash, static_cast<size_t>(ie.offset));
+    }
 
-        uint32_t const n_sums = read_pod_buf<uint32_t>(base, file_sz, off);
-        constexpr size_t SUM_HDR_BYTES =
-            sizeof(uint8_t) + sizeof(int8_t) + sizeof(uint16_t) +
-            sizeof(uint32_t);
-        for (uint32_t k = 0; k < n_sums; ++k) {
-            MONAD_ASSERT_THROW(
-                off + SUM_HDR_BYTES <= file_sz, "truncated summary header");
-            off += SUM_HDR_BYTES;
-            skip_vec_pod<StaticExprNode>(base, file_sz, off);
-            skip_vec_pod<StaticKeccakSlice>(base, file_sz, off);
-            skip_vec_pod<StaticAcctEffect>(base, file_sz, off);
-            skip_vec_pod<StaticSlotEffect>(base, file_sz, off);
-            skip_vec_pod<StaticSubCallEffect>(base, file_sz, off);
-            skip_vec_pod<uint16_t>(base, file_sz, off);
-        }
-        mmap_offsets_.try_emplace(ch, entry_off);
+    size_t const page_sz = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    size_t const release_len = (index_end / page_sz) * page_sz;
+    if (release_len > 0) {
+        (void)::madvise(const_cast<uint8_t *>(base), release_len, MADV_DONTNEED);
     }
 
     start_async_workers(1u);
@@ -8130,7 +8289,6 @@ void instantiate_block_static_footprints(
 {
     auto const t0 = std::chrono::steady_clock::now();
     size_t const n = transactions.size();
-    out_footprints.resize(n);
     if (out_guards != nullptr) {
         out_guards->clear();
     }
@@ -8138,6 +8296,32 @@ void instantiate_block_static_footprints(
     thread_local BlockDirtyTracker block_dirty{};
     thread_local InstantiatorScratch inst_scratch{};
     block_dirty.clear();
+
+    auto const recycle_vec = [&](std::vector<uint64_t> &v) {
+        if (v.capacity() > 0 && inst_scratch.recycled_u64_vecs.size() < 4096) {
+            v.clear();
+            inst_scratch.recycled_u64_vecs.push_back(std::move(v));
+        }
+    };
+    auto const acquire_vec = [&](std::vector<uint64_t> &v, size_t min_cap) {
+        v.clear();
+        if (v.capacity() == 0 && !inst_scratch.recycled_u64_vecs.empty()) {
+            v = std::move(inst_scratch.recycled_u64_vecs.back());
+            inst_scratch.recycled_u64_vecs.pop_back();
+            v.clear();
+        }
+        if (v.capacity() < min_cap) {
+            v.reserve(min_cap);
+        }
+    };
+    while (out_footprints.size() > n) {
+        recycle_vec(out_footprints.back().reads);
+        recycle_vec(out_footprints.back().writes);
+        out_footprints.pop_back();
+    }
+    if (out_footprints.size() < n) {
+        out_footprints.resize(n);
+    }
 
     if (env.eip_7702_active) {
         for (auto const &tx_auths : authorities) {
@@ -8160,15 +8344,24 @@ void instantiate_block_static_footprints(
     for (size_t i = 0; i < n; ++i) {
         auto const &tx = transactions[i];
         Address const &sender = senders[i];
+        TxFootprint &slot_fp = out_footprints[i];
+        slot_fp.touches_fee_recipient = false;
+        slot_fp.has_wildcard_storage = false;
 
         // Monad system tx, top-level contract creation, or EIP-7702 auth tx:
         if ((env.is_monad_chain && sender == SYSTEM_SENDER) ||
             !tx.to.has_value() || !tx.authorization_list.empty()) {
-            out_footprints[i] = TxFootprint{.infinite = true};
+            slot_fp.infinite = true;
+            slot_fp.reads.clear();
+            slot_fp.writes.clear();
             block_dirty.has_prior_inf = true;
             ++cnt_ainf;
             continue;
         }
+
+        slot_fp.infinite = false;
+        acquire_vec(slot_fp.reads, 12);
+        acquire_vec(slot_fp.writes, 8);
 
         inst_scratch.clear_tx();
         Instantiator inst{
@@ -8178,12 +8371,9 @@ void instantiate_block_static_footprints(
             .env = env,
             .block_dirty = block_dirty,
             .scratch = inst_scratch,
+            .fp = slot_fp,
             .tx_index = static_cast<uint32_t>(i),
             .allow_prestate_guards = (out_guards != nullptr)};
-        inst.fp.infinite = false;
-        inst.fp.touches_fee_recipient = false;
-        inst.fp.reads.reserve(12);
-        inst.fp.writes.reserve(8);
 
         // 1. Sender always mutates nonce + balance -> ACCT_META + ACCT_BAL_EXACT
         if (sender == env.fee_recipient) {
@@ -8290,11 +8480,14 @@ void instantiate_block_static_footprints(
             }
         }
 
-        if (inst.fp.infinite) {
+        if (slot_fp.infinite) {
             if (inst.sload_cache_missed) {
                 inst.hit_cache_miss = true;
             }
-            out_footprints[i] = TxFootprint{.infinite = true};
+            slot_fp.touches_fee_recipient = false;
+            slot_fp.has_wildcard_storage = false;
+            slot_fp.reads.clear();
+            slot_fp.writes.clear();
             block_dirty.has_prior_inf = true;
             if (inst.hit_cache_miss) {
                 ++cnt_cmiss;
@@ -8320,14 +8513,14 @@ void instantiate_block_static_footprints(
                     }
                 }
             }
-            if (inst.fp.touches_fee_recipient) {
+            if (slot_fp.touches_fee_recipient) {
                 // Flushing deferred block fees at commit mutates fee_recipient's
                 // balance (and existence/meta if fee_recipient was previously dead).
-                inst.fp.writes.push_back(hash_account_key(env.fee_recipient));
-                inst.fp.writes.push_back(
+                slot_fp.writes.push_back(hash_account_key(env.fee_recipient));
+                slot_fp.writes.push_back(
                     hash_acct_bal_exact_key(env.fee_recipient));
                 std::optional<Account> fee_acct;
-                if (!block_state.try_read_account_cached(
+                if (!inst.lookup_preblock_account(
                         env.fee_recipient, fee_acct) ||
                     is_dead(fee_acct)) {
                     inst.pending_dirty.meta_dirty_accts.push_back(
@@ -8349,7 +8542,6 @@ void instantiate_block_static_footprints(
             if (inst.used_wildcard_storage) {
                 ++cnt_wcard;
             }
-            out_footprints[i] = std::move(inst.fp);
             ++cnt_pred;
             if (is_plain_eoa) {
                 ++cnt_eoa;

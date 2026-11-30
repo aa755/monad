@@ -264,6 +264,8 @@ class ParallelCommitSystem final
     std::atomic<bool> serial_fallback_{false};
     std::atomic<uint32_t> serial_cursor_{UINT32_MAX};
     FiberWaitSlot serial_waiter_{};
+    std::atomic<uint32_t> dag_ready_state_{0u};
+    FiberWaitSlot dag_ready_waiter_{};
     std::span<TxFootprintView const> live_verify_views_{};
     StaticFootprintStats *live_verify_stats_{nullptr};
 
@@ -286,6 +288,14 @@ class ParallelCommitSystem final
         bool enable_dynamic_promotion);
 
 public:
+    struct DeferDagInitTag
+    {
+    };
+
+    ParallelCommitSystem(
+        uint32_t txn_count, DeferDagInitTag,
+        bool fee_recipient_immortal_eoa = true);
+
     ParallelCommitSystem(
         uint32_t txn_count, std::span<TxFootprintView const> footprints,
         Address const &fee_recipient = Address{},
@@ -308,6 +318,26 @@ public:
 
     ParallelCommitSystem(ParallelCommitSystem const &) = delete;
     ParallelCommitSystem &operator=(ParallelCommitSystem const &) = delete;
+
+    [[nodiscard]] bool is_dag_ready() const noexcept
+    {
+        return (dag_ready_state_.load(std::memory_order_acquire) & COUNT_MASK) ==
+               0u;
+    }
+
+    void wait_for_dag_ready() noexcept;
+
+    void finish_deferred_init(
+        std::span<TxFootprintView const> footprints,
+        Address const &fee_recipient,
+        bool fee_recipient_initially_dead,
+        bool fee_recipient_immortal_eoa,
+        std::span<PrestateGuard const> prestate_guards,
+        bool enable_dynamic_promotion,
+        std::span<TxFootprintView const> live_verify_views = {},
+        StaticFootprintStats *live_verify_stats = nullptr);
+
+    void abort_deferred_init() noexcept;
 
     [[nodiscard]] bool dynamic_mode() const noexcept
     {

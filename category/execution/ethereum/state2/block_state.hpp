@@ -106,6 +106,11 @@ public:
     vm::SharedIntercode
     try_find_intercode_cached(bytes32_t const &code_hash) const;
 
+    [[nodiscard]] bool can_read_cached_concurrently() const noexcept
+    {
+        return db_.can_read_cached_concurrently();
+    }
+
     [[nodiscard]] bool check_prestate_guards(
         uint32_t committed_tx, std::span<PrestateGuard const> guards) const;
 

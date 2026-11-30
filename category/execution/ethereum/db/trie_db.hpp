@@ -89,6 +89,10 @@ public:
     virtual bool try_read_storage_cached(
         Address const &, Incarnation, bytes32_t const &key,
         bytes32_t &out) override;
+    virtual bool can_read_cached_concurrently() const noexcept override
+    {
+        return cache_ != nullptr;
+    }
     void traverse_all_code(
         std::function<void(bytes32_t const &, byte_string_view)> const &fn);
     virtual void set_block_and_prefix(

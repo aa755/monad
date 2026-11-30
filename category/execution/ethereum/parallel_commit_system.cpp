@@ -384,6 +384,97 @@ TxFootprint extract_tx_footprint(
 }
 
 ParallelCommitSystem::ParallelCommitSystem(
+    uint32_t const txn_count, DeferDagInitTag,
+    bool const fee_recipient_immortal_eoa)
+    : txn_count_{txn_count}
+    , enable_exec_gate_{false}
+    , fee_recipient_immortal_eoa_{fee_recipient_immortal_eoa}
+    , pending_deps_{std::make_unique<std::atomic<uint32_t>[]>(txn_count)}
+    , commit_waiters_{std::make_unique<FiberWaitSlot[]>(txn_count)}
+    , dependents_offset_{std::make_unique_for_overwrite<uint32_t[]>(
+          static_cast<size_t>(txn_count) + 1u)}
+    , must_sync_fee_recipient_{
+          std::make_unique_for_overwrite<uint8_t[]>(txn_count)}
+    , is_infinite_tx_{std::make_unique_for_overwrite<uint8_t[]>(txn_count)}
+    , dag_ready_state_{1u}
+{
+    MONAD_ASSERT(txn_count < WAIT_BIT);
+}
+
+void ParallelCommitSystem::wait_for_dag_ready() noexcept
+{
+    if (MONAD_LIKELY(is_dag_ready())) {
+        return;
+    }
+    std::unique_lock<boost::fibers::mutex> lk{dag_ready_waiter_.mtx};
+    uint32_t const prev =
+        dag_ready_state_.fetch_or(WAIT_BIT, std::memory_order_acq_rel);
+    if ((prev & COUNT_MASK) != 0u) {
+        dag_ready_waiter_.cv.wait(lk, [this] { return is_dag_ready(); });
+    }
+}
+
+void ParallelCommitSystem::finish_deferred_init(
+    std::span<TxFootprintView const> const footprints,
+    Address const &fee_recipient,
+    bool const fee_recipient_initially_dead,
+    bool const fee_recipient_immortal_eoa,
+    std::span<PrestateGuard const> const prestate_guards,
+    bool const enable_dynamic_promotion,
+    std::span<TxFootprintView const> const live_verify_views,
+    StaticFootprintStats *const live_verify_stats)
+{
+    MONAD_ASSERT(!is_dag_ready());
+    fee_recipient_immortal_eoa_ = fee_recipient_immortal_eoa;
+    prestate_guards_.assign(prestate_guards.begin(), prestate_guards.end());
+    live_verify_views_ = live_verify_views;
+    live_verify_stats_ = live_verify_stats;
+    init_from_views(
+        footprints,
+        fee_recipient,
+        /*strict_account_exec_gate=*/false,
+        fee_recipient_initially_dead,
+        fee_recipient_immortal_eoa,
+        enable_dynamic_promotion);
+
+    uint32_t const prev =
+        dag_ready_state_.fetch_sub(1u, std::memory_order_acq_rel);
+    if (MONAD_UNLIKELY(prev == (WAIT_BIT | 1u))) {
+        {
+            std::lock_guard<boost::fibers::mutex> const lk{
+                dag_ready_waiter_.mtx};
+        }
+        dag_ready_waiter_.cv.notify_all();
+    }
+}
+
+void ParallelCommitSystem::abort_deferred_init() noexcept
+{
+    if (is_dag_ready()) {
+        return;
+    }
+    for (uint32_t i = 0; i < txn_count_; ++i) {
+        pending_deps_[i].store(0u, std::memory_order_relaxed);
+        dependents_offset_[i] = 0u;
+        must_sync_fee_recipient_[i] = 1u;
+        is_infinite_tx_[i] = 1u;
+    }
+    dependents_offset_[txn_count_] = 0u;
+    serial_cursor_.store(0u, std::memory_order_release);
+    serial_fallback_.store(true, std::memory_order_release);
+
+    uint32_t const prev =
+        dag_ready_state_.fetch_sub(1u, std::memory_order_acq_rel);
+    if ((prev & WAIT_BIT) != 0u) {
+        {
+            std::lock_guard<boost::fibers::mutex> const lk{
+                dag_ready_waiter_.mtx};
+        }
+        dag_ready_waiter_.cv.notify_all();
+    }
+}
+
+ParallelCommitSystem::ParallelCommitSystem(
     uint32_t const txn_count,
     std::span<TxFootprintView const> const footprints,
     Address const &fee_recipient, bool const enable_exec_gate,
@@ -1474,6 +1565,7 @@ void ParallelCommitSystem::verify_committed_tx_state(
 
 void ParallelCommitSystem::wait_for_commit_ready(uint32_t const i) noexcept
 {
+    wait_for_dag_ready();
     if (dynamic_mode_) {
         std::unique_lock<boost::fibers::mutex> lk{dyn_mtx_};
         if (is_infinite_tx_[i] != 0u) {

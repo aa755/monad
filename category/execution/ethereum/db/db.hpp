@@ -68,6 +68,11 @@ struct Db
         return false;
     }
 
+    virtual bool can_read_cached_concurrently() const noexcept
+    {
+        return false;
+    }
+
     virtual BlockHeader read_eth_header() = 0;
     virtual bytes32_t state_root() = 0;
     virtual bytes32_t receipts_root() = 0;

@@ -519,7 +519,7 @@ Result<Receipt> ExecuteTransaction<traits>::operator()()
         TRACE_TXN_EVENT(StartExecution);
 
         if (auto const *const pcs = block_state_.parallel_commit_system();
-            pcs != nullptr &&
+            pcs != nullptr && pcs->is_dag_ready() &&
             pcs->must_sync_fee_recipient(static_cast<uint32_t>(i_)) &&
             pcs->is_ready(static_cast<uint32_t>(i_))) {
             block_state_.flush_fee_entries_up_to(i_);
@@ -538,6 +538,7 @@ Result<Receipt> ExecuteTransaction<traits>::operator()()
             TRACE_TXN_EVENT(StartStall);
             if (auto *const pcs = block_state_.parallel_commit_system();
                 pcs != nullptr) {
+                pcs->wait_for_dag_ready();
                 if (pcs->dynamic_mode() &&
                     pcs->is_infinite_tx(static_cast<uint32_t>(i_))) {
                     Address const fee_sink =

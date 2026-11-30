@@ -58,7 +58,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <unistd.h>
 #include <variant>
 #include <vector>
@@ -69,6 +71,132 @@ using namespace monad::test;
 namespace
 {
     using monad::literals::operator""_bytes;
+
+    struct ConcurrentCachedDbProxy final : Db
+    {
+        TrieDb &inner;
+        mutable std::mutex mtx{};
+
+        explicit ConcurrentCachedDbProxy(TrieDb &db) noexcept
+            : inner{db}
+        {
+        }
+
+        bool is_page_encoded() const override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.is_page_encoded();
+        }
+        std::optional<Account> read_account(Address const &a) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.read_account(a);
+        }
+        bytes32_t read_storage(
+            Address const &a, Incarnation inc, bytes32_t const &k) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.read_storage(a, inc, k);
+        }
+        storage_page_t read_storage_page(
+            Address const &a, Incarnation inc, bytes32_t const &pk) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.read_storage_page(a, inc, pk);
+        }
+        vm::SharedIntercode read_code(bytes32_t const &ch) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.read_code(ch);
+        }
+        vm::SharedIntercode try_read_code_cached(bytes32_t const &ch) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.try_read_code_cached(ch);
+        }
+        bool try_read_account_cached(
+            Address const &a, std::optional<Account> &out) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.try_read_account_cached(a, out);
+        }
+        bool try_read_storage_cached(
+            Address const &a, Incarnation inc, bytes32_t const &k,
+            bytes32_t &out) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.try_read_storage_cached(a, inc, k, out);
+        }
+        bool can_read_cached_concurrently() const noexcept override
+        {
+            return true;
+        }
+        BlockHeader read_eth_header() override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.read_eth_header();
+        }
+        bytes32_t state_root() override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.state_root();
+        }
+        bytes32_t receipts_root() override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.receipts_root();
+        }
+        bytes32_t transactions_root() override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.transactions_root();
+        }
+        std::optional<bytes32_t> withdrawals_root() override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.withdrawals_root();
+        }
+        void set_block_and_prefix(
+            uint64_t bn, bytes32_t const &bid = bytes32_t{}) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            inner.set_block_and_prefix(bn, bid);
+        }
+        void finalize(uint64_t bn, bytes32_t const &bid) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            inner.finalize(bn, bid);
+        }
+        void update_verified_block(uint64_t bn) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            inner.update_verified_block(bn);
+        }
+        void update_voted_metadata(uint64_t bn, bytes32_t const &bid) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            inner.update_voted_metadata(bn, bid);
+        }
+        void
+        update_proposed_metadata(uint64_t bn, bytes32_t const &bid) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            inner.update_proposed_metadata(bn, bid);
+        }
+        uint64_t get_block_number() const override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            return inner.get_block_number();
+        }
+        void commit(
+            bytes32_t const &bid, CommitBuilder &b, BlockHeader const &h,
+            StateDeltas const &sd,
+            std::function<void(BlockHeader &)> fn) override
+        {
+            std::lock_guard<std::mutex> const lk{mtx};
+            inner.commit(bid, b, h, sd, std::move(fn));
+        }
+    };
 
     // SLOAD(0) -> MSTORE(0) -> RETURN(0, 32)
     auto const ORACLE_CODE = 0x60005460005260206000f3_bytes;
@@ -5683,12 +5811,15 @@ TYPED_TEST(
         block.transactions[10] = std::move(tx10);
     }
 
-    auto const run_block = [&](TrieDb &tdb) {
+    auto const run_block = [&](TrieDb &tdb, bool const pipelined = false) {
         BlockHashBufferFinalized block_hash_buffer;
         block_hash_buffer.set(
             block.header.number - 1, block.header.parent_hash);
         vm::VM vm;
-        BlockState bs{tdb, vm};
+        ConcurrentCachedDbProxy proxy_db{tdb};
+        Db &active_db = pipelined ? static_cast<Db &>(proxy_db)
+                                  : static_cast<Db &>(tdb);
+        BlockState bs{active_db, vm};
         BlockMetrics metrics;
         fiber::PriorityPool pool{4, 16};
         std::vector<std::vector<CallFrame>> call_frames(NUM_TXS);
@@ -5828,6 +5959,131 @@ TYPED_TEST(
     EXPECT_EQ(stats.predicted_txs.load(), 10u);
     EXPECT_EQ(stats.analysis_inf_txs.load(), 1u);
 
+    mpt::Db raw_pipe{std::make_unique<InMemoryMachine>()};
+    TrieDb tdb_pipe{raw_pipe};
+    init_db(tdb_pipe);
+    StaticFootprintStats pipe_stats{};
+    parallel_commit_runtime_config().reset_stats();
+    {
+        ScopedParallelCommitConfig const guard{
+            true,
+            nullptr,
+            nullptr,
+            {},
+            false,
+            &store,
+            &ideal,
+            &pipe_stats,
+            /*verify_live_state=*/true,
+            /*dynamic_promotion=*/false};
+        auto const pipe_receipts = run_block(tdb_pipe, /*pipelined=*/true);
+        ASSERT_EQ(pipe_receipts.size(), seq_receipts.size());
+        for (size_t i = 0; i < NUM_TXS; ++i) {
+            EXPECT_EQ(pipe_receipts[i].status, seq_receipts[i].status);
+            EXPECT_EQ(pipe_receipts[i].gas_used, seq_receipts[i].gas_used);
+        }
+    }
+    EXPECT_EQ(tdb_pipe.state_root(), tdb_seq.state_root());
+    EXPECT_EQ(pipe_stats.soundness_violations.load(), 0u);
+    EXPECT_EQ(pipe_stats.predicted_txs.load(), 10u);
+    EXPECT_EQ(pipe_stats.analysis_inf_txs.load(), 1u);
+
     std::filesystem::remove(sum_path);
     std::filesystem::remove(fp_path);
+}
+
+TEST(ParallelCommitSystem, DeferredDagInitConcurrentFibersAndAbortFallback)
+{
+    constexpr uint32_t N = 48;
+    fiber::PriorityPool pool{4, 32};
+
+    {
+        ParallelCommitSystem pcs{
+            N, ParallelCommitSystem::DeferDagInitTag{}, true};
+        EXPECT_FALSE(pcs.is_dag_ready());
+
+        std::array<std::atomic<uint32_t>, 4> chain_last{};
+        for (auto &a : chain_last) {
+            a.store(0u, std::memory_order_relaxed);
+        }
+        std::atomic<uint32_t> order_violations{0};
+        std::atomic<uint32_t> done_count{0};
+        boost::fibers::promise<void> all_done;
+        auto all_done_fut = all_done.get_future();
+
+        for (uint32_t i = 0; i < N; ++i) {
+            pool.fiber_group().submit(
+                i, [&, i]() {
+                    pcs.wait_for_commit_ready(i);
+                    uint32_t const c = i % 4u;
+                    uint32_t const prev =
+                        chain_last[c].exchange(i + 1u, std::memory_order_acq_rel);
+                    if (i >= 4u && prev != (i - 4u + 1u)) {
+                        order_violations.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    pcs.on_tx_committed(i);
+                    if (done_count.fetch_add(1u, std::memory_order_acq_rel) +
+                            1u ==
+                        N) {
+                        all_done.set_value();
+                    }
+                });
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        std::vector<TxFootprint> fps(N);
+        std::vector<TxFootprintView> views(N);
+        for (uint32_t i = 0; i < N; ++i) {
+            Address a{};
+            a.bytes[19] = static_cast<uint8_t>(10u + (i % 4u));
+            fps[i].infinite = false;
+            fps[i].writes.push_back(hash_account_key(a));
+            views[i] = TxFootprintView{
+                .infinite = false,
+                .touches_fee_recipient = false,
+                .reads = fps[i].reads,
+                .writes = fps[i].writes};
+        }
+
+        pcs.finish_deferred_init(views, Address{}, false, true, {}, false);
+        EXPECT_TRUE(pcs.is_dag_ready());
+        all_done_fut.wait();
+        EXPECT_EQ(order_violations.load(), 0u);
+    }
+
+    {
+        constexpr uint32_t M = 24;
+        ParallelCommitSystem pcs{
+            M, ParallelCommitSystem::DeferDagInitTag{}, true};
+        std::atomic<uint32_t> next_expected{0};
+        std::atomic<uint32_t> bad_serial{0};
+        std::atomic<uint32_t> done_count{0};
+        boost::fibers::promise<void> all_done;
+        auto all_done_fut = all_done.get_future();
+
+        for (uint32_t i = 0; i < M; ++i) {
+            pool.fiber_group().submit(
+                i, [&, i]() {
+                    pcs.wait_for_commit_ready(i);
+                    uint32_t const exp = next_expected.fetch_add(
+                        1u, std::memory_order_acq_rel);
+                    if (exp != i) {
+                        bad_serial.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    pcs.on_tx_committed(i);
+                    if (done_count.fetch_add(1u, std::memory_order_acq_rel) +
+                            1u ==
+                        M) {
+                        all_done.set_value();
+                    }
+                });
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        pcs.abort_deferred_init();
+        all_done_fut.wait();
+        EXPECT_TRUE(pcs.serial_fallback_active());
+        EXPECT_EQ(bad_serial.load(), 0u);
+    }
 }

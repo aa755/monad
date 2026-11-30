@@ -109,6 +109,8 @@ struct StaticExprNode
     uint16_t b{STATIC_EXPR_INVALID};
     uint16_t c{STATIC_EXPR_INVALID};
     uint256_t imm{0};
+
+    bool operator==(StaticExprNode const &) const = default;
 };
 
 struct StaticKeccakSlice
@@ -116,6 +118,8 @@ struct StaticKeccakSlice
     uint16_t expr{STATIC_EXPR_INVALID};
     uint8_t byte_off{0};
     uint8_t byte_len{0};
+
+    bool operator==(StaticKeccakSlice const &) const = default;
 };
 
 enum class StaticAcctEffectKind : uint8_t
@@ -130,6 +134,8 @@ struct StaticAcctEffect
     uint16_t addr_expr{STATIC_EXPR_INVALID};
     uint16_t extra_expr{STATIC_EXPR_INVALID};
     StaticAcctEffectKind kind{StaticAcctEffectKind::MetaRead};
+
+    bool operator==(StaticAcctEffect const &) const = default;
 };
 
 struct StaticSlotEffect
@@ -137,6 +143,8 @@ struct StaticSlotEffect
     uint16_t slot_expr{STATIC_EXPR_INVALID};
     bool is_read{false};
     bool is_write{false};
+
+    bool operator==(StaticSlotEffect const &) const = default;
 };
 static_assert(sizeof(StaticSlotEffect) == 4);
 
@@ -164,6 +172,8 @@ struct StaticSubCallEffect
     uint16_t arg_words_count{0};
     uint32_t sub_selector{0};
     uint32_t known_input_size{0};
+
+    bool operator==(StaticSubCallEffect const &) const = default;
 };
 static_assert(sizeof(StaticSubCallEffect) == 28);
 
@@ -192,6 +202,8 @@ struct StaticSelectorSummary
     std::vector<StaticSlotEffect> slot_effects{};
     std::vector<StaticSubCallEffect> subcalls{};
     std::vector<uint16_t> subcall_arg_words{};
+
+    bool operator==(StaticSelectorSummary const &) const = default;
 };
 
 struct StaticSelectorMapEntry
