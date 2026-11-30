@@ -267,6 +267,208 @@ Result<void> process_ethereum_block(
     return outcome_e::success();
 }
 
+template <Traits traits>
+Result<void> process_ethereum_superblock(
+    Chain const &chain, Db &db, vm::VM &vm,
+    BlockHashBufferFinalized &block_hash_buffer,
+    fiber::PriorityPool &priority_pool, std::span<Block> const blocks,
+    BlockHeader const &parent_header, bytes32_t const &block_id,
+    bytes32_t const &parent_block_id, bool const enable_tracing,
+    ExecutionEventRecorder *const exec_recorder)
+{
+    static_assert(traits::evm_rev() >= MONAD_ETH_CONSTANTINOPLE);
+    MONAD_ASSERT(!blocks.empty());
+
+    [[maybe_unused]] auto const superblock_start =
+        std::chrono::system_clock::now();
+    auto const superblock_begin = std::chrono::steady_clock::now();
+
+    size_t const bundle = blocks.size();
+    for (size_t j = 0; j < bundle; ++j) {
+        BOOST_OUTCOME_TRY(static_validate_block_with_parent<traits>(
+            chain, blocks[j], j == 0 ? parent_header : blocks[j - 1].header));
+    }
+
+    // Preload all sub-block hashes so EVM BLOCKHASH inside later sub-blocks
+    // can resolve earlier sub-blocks in this superblock.
+    for (size_t j = 0; j < bundle; ++j) {
+        auto const eth_block_hash = to_bytes(
+            keccak256(rlp::encode_block_header(blocks[j].header)));
+        block_hash_buffer.set(blocks[j].header.number, eth_block_hash);
+    }
+
+    auto const sender_recovery_begin = std::chrono::steady_clock::now();
+    std::vector<std::vector<Address>> all_senders(bundle);
+    std::vector<std::vector<std::vector<std::optional<Address>>>>
+        all_authorities(bundle);
+    size_t total_txs = 0;
+    uint64_t total_gas_used = 0;
+    for (size_t j = 0; j < bundle; ++j) {
+        auto const recovered_senders =
+            recover_senders(blocks[j].transactions, priority_pool);
+        all_authorities[j] =
+            recover_authorities(blocks[j].transactions, priority_pool);
+        all_senders[j].resize(blocks[j].transactions.size());
+        for (size_t i = 0; i < recovered_senders.size(); ++i) {
+            if (recovered_senders[i].has_value()) {
+                all_senders[j][i] = recovered_senders[i].value();
+            }
+            else {
+                return TransactionError::MissingSender;
+            }
+        }
+        total_txs += blocks[j].transactions.size();
+        total_gas_used += blocks[j].header.gas_used;
+    }
+    [[maybe_unused]] auto const sender_recovery_time =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - sender_recovery_begin);
+
+    std::vector<std::vector<std::vector<CallFrame>>> all_call_frames(bundle);
+    std::vector<std::vector<std::unique_ptr<CallTracerBase>>> all_call_tracers(
+        bundle);
+    std::vector<std::vector<std::unique_ptr<trace::StateTracer>>>
+        all_state_tracers(bundle);
+    trace::StateTracer system_call_state_tracer{std::monostate{}};
+    for (size_t j = 0; j < bundle; ++j) {
+        size_t const n = blocks[j].transactions.size();
+        all_call_frames[j].resize(n);
+        all_call_tracers[j].resize(n);
+        all_state_tracers[j].resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            all_call_tracers[j][i] =
+                enable_tracing
+                    ? std::unique_ptr<CallTracerBase>{std::make_unique<
+                          CallTracer>(
+                          blocks[j].transactions[i], all_call_frames[j][i])}
+                    : std::unique_ptr<CallTracerBase>{
+                          std::make_unique<NoopCallTracer>()};
+            all_state_tracers[j][i] =
+                std::make_unique<trace::StateTracer>(std::monostate{});
+        }
+    }
+
+    db.set_block_and_prefix(blocks[0].header.number - 1, parent_block_id);
+    BlockMetrics block_metrics;
+    BlockState block_state(db, vm);
+
+    ChainContext<traits> const chain_ctx{};
+    BOOST_OUTCOME_TRY(
+        auto const receipts,
+        execute_superblock<traits>(
+            chain,
+            blocks,
+            all_senders,
+            all_authorities,
+            block_state,
+            block_hash_buffer,
+            priority_pool.fiber_group(),
+            block_metrics,
+            all_call_tracers,
+            all_state_tracers,
+            system_call_state_tracer,
+            chain_ctx,
+            exec_recorder));
+
+    Block const &last_block = blocks.back();
+    std::vector<Transaction> flat_txs;
+    std::vector<Address> flat_senders;
+    std::vector<std::vector<CallFrame>> flat_call_frames;
+    std::vector<Withdrawal> flat_withdrawals;
+    flat_txs.reserve(total_txs);
+    flat_senders.reserve(total_txs);
+    flat_call_frames.reserve(total_txs);
+    for (size_t j = 0; j < bundle; ++j) {
+        flat_txs.insert(
+            flat_txs.end(),
+            blocks[j].transactions.begin(),
+            blocks[j].transactions.end());
+        flat_senders.insert(
+            flat_senders.end(), all_senders[j].begin(), all_senders[j].end());
+        for (auto &cf : all_call_frames[j]) {
+            flat_call_frames.push_back(std::move(cf));
+        }
+        if (blocks[j].withdrawals.has_value()) {
+            flat_withdrawals.insert(
+                flat_withdrawals.end(),
+                blocks[j].withdrawals->begin(),
+                blocks[j].withdrawals->end());
+        }
+    }
+
+    auto const commit_begin = std::chrono::steady_clock::now();
+    auto [state, code, _] = std::move(block_state).release();
+
+    CommitBuilder builder(last_block.header.number);
+    builder.add_state_deltas(*state)
+        .add_code(code)
+        .add_receipts(receipts)
+        .add_transactions(flat_txs, flat_senders)
+        .add_call_frames(flat_call_frames)
+        .add_ommers(last_block.ommers);
+    if (!flat_withdrawals.empty()) {
+        builder.add_withdrawals(flat_withdrawals);
+    }
+    db.commit(block_id, builder, last_block.header, *state, [&](BlockHeader &h) {
+        [[maybe_unused]] auto const rr = db.receipts_root();
+        [[maybe_unused]] auto const wr = db.withdrawals_root();
+        [[maybe_unused]] auto const tr = db.transactions_root();
+        [[maybe_unused]] auto const lb = compute_bloom(receipts);
+        h.state_root = db.state_root();
+    });
+    [[maybe_unused]] auto const commit_time =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - commit_begin);
+
+    BlockExecOutput exec_output;
+    exec_output.eth_header = db.read_eth_header();
+    MONAD_ASSERT_PRINTF(
+        exec_output.eth_header.state_root == last_block.header.state_root,
+        "Superblock state_root mismatch at block %lu: expected %s, got %s",
+        last_block.header.number,
+        fmt::format("{}", last_block.header.state_root).c_str(),
+        fmt::format("{}", exec_output.eth_header.state_root).c_str());
+    BOOST_OUTCOME_TRY(
+        validate_output_header(last_block.header, exec_output.eth_header));
+
+    db.finalize(last_block.header.number, block_id);
+    db.update_verified_block(last_block.header.number);
+
+    [[maybe_unused]] auto const block_time =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - superblock_begin);
+    LOG_INFO(
+        "__exec_block,bl={:8},ts={}"
+        ",tx={:5},rt={:4},rtp={:5.2f}%"
+        ",sr={:>7},txe={:>8},cmt={:>8},tot={:>8},tpse={:5},tps={:5}"
+        ",gas={:9},gpse={:4},gps={:3}{}{}{}",
+        last_block.header.number,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            superblock_start.time_since_epoch())
+            .count(),
+        total_txs,
+        block_metrics.num_retries,
+        100.0 * (double)block_metrics.num_retries /
+            std::max(1.0, (double)total_txs),
+        sender_recovery_time,
+        block_metrics.tx_exec_time,
+        commit_time,
+        block_time,
+        total_txs * 1'000'000 /
+            (uint64_t)std::max(1L, block_metrics.tx_exec_time.count()),
+        total_txs * 1'000'000 /
+            (uint64_t)std::max(1L, block_time.count()),
+        total_gas_used,
+        total_gas_used /
+            (uint64_t)std::max(1L, block_metrics.tx_exec_time.count()),
+        total_gas_used / (uint64_t)std::max(1L, block_time.count()),
+        db.print_stats(),
+        vm.print_and_reset_block_counts(),
+        vm.print_compiler_stats());
+
+    return outcome_e::success();
+}
+
 MONAD_ANONYMOUS_NAMESPACE_END
 
 MONAD_NAMESPACE_BEGIN
@@ -277,7 +479,7 @@ Result<std::pair<uint64_t, uint64_t>> runloop_ethereum(
     fiber::PriorityPool &priority_pool, uint64_t &block_num,
     uint64_t const end_block_num, sig_atomic_t const volatile &stop,
     bool const enable_tracing, ExecutionEventRecorder *const exec_recorder,
-    std::filesystem::path const &rlp_path)
+    std::filesystem::path const &rlp_path, uint64_t const superblock_bundle)
 {
     uint64_t const batch_size =
         end_block_num == std::numeric_limits<uint64_t>::max() ? 1 : 1000;
@@ -295,6 +497,99 @@ Result<std::pair<uint64_t, uint64_t>> runloop_ethereum(
     }();
     BlockDb &block_db = *block_db_base;
     bytes32_t parent_block_id{};
+
+    if (superblock_bundle > 1) {
+        LOG_INFO(
+            "Running in superblock mode with superblock_bundle = {}",
+            superblock_bundle);
+        while (block_num <= end_block_num && stop == 0) {
+            uint64_t const want_bundle =
+                std::min(superblock_bundle, end_block_num - block_num + 1);
+            std::vector<Block> blocks;
+            blocks.reserve(want_bundle);
+            monad_eth_revision rev = MONAD_ETH_FRONTIER;
+            for (uint64_t j = 0; j < want_bundle; ++j) {
+                Block blk;
+                MONAD_ASSERT_PRINTF(
+                    block_db.get(block_num + j, blk),
+                    "Could not query %lu from blockdb",
+                    block_num + j);
+                monad_eth_revision const blk_rev = chain.get_revision(
+                    blk.header.number, blk.header.timestamp);
+                if (j == 0) {
+                    rev = blk_rev;
+                }
+                else if (blk_rev != rev) {
+                    break;
+                }
+                blocks.push_back(std::move(blk));
+            }
+            uint64_t const actual_bundle = blocks.size();
+            BlockHeader const parent_header = db.read_eth_header();
+            MONAD_ASSERT_PRINTF(
+                parent_header.number + 1 == blocks[0].header.number,
+                "parent header number %lu does not precede block %lu",
+                parent_header.number,
+                blocks[0].header.number);
+
+            Block const &last_block = blocks.back();
+            bytes32_t const block_id = bytes32_t{last_block.header.number};
+
+            BOOST_OUTCOME_TRY([&] {
+                SWITCH_EVM_TRAITS(
+                    process_ethereum_superblock,
+                    chain,
+                    db,
+                    vm,
+                    block_hash_buffer,
+                    priority_pool,
+                    std::span<Block>{blocks},
+                    parent_header,
+                    block_id,
+                    parent_block_id,
+                    enable_tracing,
+                    exec_recorder);
+                MONAD_ABORT_PRINTF("unhandled rev switch case: %d", rev);
+            }());
+
+            uint64_t sb_txs = 0;
+            uint64_t sb_gas = 0;
+            for (auto const &b : blocks) {
+                sb_txs += b.transactions.size();
+                sb_gas += b.header.gas_used;
+            }
+            ntxs += sb_txs;
+            batch_num_txs += sb_txs;
+            total_gas += sb_gas;
+            batch_gas += sb_gas;
+            batch_num_blocks += actual_bundle;
+
+            parent_block_id = block_id;
+            block_num += actual_bundle;
+
+            if (batch_num_blocks >= batch_size) {
+                log_tps(
+                    last_block.header.number,
+                    batch_num_blocks,
+                    batch_num_txs,
+                    batch_gas,
+                    batch_begin);
+                batch_num_blocks = 0;
+                batch_num_txs = 0;
+                batch_gas = 0;
+                batch_begin = std::chrono::steady_clock::now();
+            }
+        }
+        if (batch_num_blocks > 0) {
+            log_tps(
+                block_num - 1,
+                batch_num_blocks,
+                batch_num_txs,
+                batch_gas,
+                batch_begin);
+        }
+        return {ntxs, total_gas};
+    }
 
     while (block_num <= end_block_num && stop == 0) {
         Block block;

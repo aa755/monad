@@ -41,6 +41,7 @@ Result<std::pair<uint64_t, uint64_t>> runloop_ethereum(
     Chain const &, std::filesystem::path const &, Db &, vm::VM &,
     BlockHashBufferFinalized &, fiber::PriorityPool &, uint64_t &, uint64_t,
     sig_atomic_t const volatile &, bool enable_tracing,
-    ExecutionEventRecorder *, std::filesystem::path const &rlp_path = {});
+    ExecutionEventRecorder *, std::filesystem::path const &rlp_path = {},
+    uint64_t superblock_bundle = 1);
 
 MONAD_NAMESPACE_END

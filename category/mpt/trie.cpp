@@ -802,9 +802,10 @@ void create_new_trie_from_requests_(
     timeline_id const tid)
 {
     // version will be updated bottom up
-    uint16_t const mask = requests.mask;
-    std::vector<ChildData> children(size_t(std::popcount(mask)));
-    for (auto const [index, branch] : NodeChildrenRange(mask)) {
+    uint16_t const orig_mask = requests.mask;
+    uint16_t actual_mask = orig_mask;
+    std::vector<ChildData> children(size_t(std::popcount(orig_mask)));
+    for (auto const [index, branch] : NodeChildrenRange(orig_mask)) {
         children[index].branch = branch;
         sm.down(branch);
         create_new_trie_(
@@ -816,17 +817,33 @@ void create_new_trie_from_requests_(
             tid,
             prefix_index + 1);
         sm.up(1);
+        if (!children[index].ptr) {
+            children[index].erase();
+            actual_mask &= static_cast<uint16_t>(~(1u << branch));
+        }
     }
-    // can have empty children
+    // can have empty children (e.g. deletions in superblock mode)
     auto node = create_node_from_children_if_any(
-        aux, sm, mask, mask, children, path, opt_leaf_data, version, tid);
-    MONAD_ASSERT(node);
-    parent_version = std::max(parent_version, node->version);
-    entry.finalize(std::move(node), sm.get_compute(), sm.cache());
-    if (sm.auto_expire()) {
-        MONAD_ASSERT(
-            entry.subtrie_min_version >=
-            aux.tl(tid).curr_upsert_auto_expire_version);
+        aux,
+        sm,
+        orig_mask,
+        actual_mask,
+        children,
+        path,
+        opt_leaf_data,
+        version,
+        tid);
+    if (node) {
+        parent_version = std::max(parent_version, node->version);
+        entry.finalize(std::move(node), sm.get_compute(), sm.cache());
+        if (sm.auto_expire()) {
+            MONAD_ASSERT(
+                entry.subtrie_min_version >=
+                aux.tl(tid).curr_upsert_auto_expire_version);
+        }
+    }
+    else {
+        entry.erase();
     }
 }
 
@@ -1768,7 +1785,7 @@ chunk_offset_t write_new_root_node(
             std::min(version, prev_lower_bound));
     }
     else {
-        MONAD_ASSERT(version == max_version_in_db + 1);
+        MONAD_ASSERT(version >= max_version_in_db + 1);
         // Erase the earliest valid version if it is going to be outdated after
         // writing a new version, must happen before appending new root offset
         if (version - aux.metadata_ctx().db_history_min_valid_version(tid) >=
@@ -1779,6 +1796,9 @@ chunk_offset_t write_new_root_node(
             MONAD_ASSERT(
                 version - aux.metadata_ctx().db_history_min_valid_version(tid) <
                 aux.metadata_ctx().version_history_length());
+        }
+        if (version > max_version_in_db + 1) {
+            aux.metadata_ctx().fast_forward_next_version(version, tid);
         }
         aux.metadata_ctx().append_root_offset(offset_written_to, tid);
     }

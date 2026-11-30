@@ -91,6 +91,7 @@ namespace
         int32_t last_writer{-1};
         int32_t readers_head{-1};
         int32_t last_reader{-1};
+        uint32_t epoch{0};
     };
 
     struct ReaderNode
@@ -422,7 +423,8 @@ void ParallelCommitSystem::finish_deferred_init(
     std::span<PrestateGuard const> const prestate_guards,
     bool const enable_dynamic_promotion,
     std::span<TxFootprintView const> const live_verify_views,
-    StaticFootprintStats *const live_verify_stats)
+    StaticFootprintStats *const live_verify_stats,
+    std::span<Address const> const extra_fee_recipients)
 {
     MONAD_ASSERT(!is_dag_ready());
     fee_recipient_immortal_eoa_ = fee_recipient_immortal_eoa;
@@ -435,7 +437,8 @@ void ParallelCommitSystem::finish_deferred_init(
         /*strict_account_exec_gate=*/false,
         fee_recipient_initially_dead,
         fee_recipient_immortal_eoa,
-        enable_dynamic_promotion);
+        enable_dynamic_promotion,
+        extra_fee_recipients);
 
     uint32_t const prev =
         dag_ready_state_.fetch_sub(1u, std::memory_order_acq_rel);
@@ -482,7 +485,8 @@ ParallelCommitSystem::ParallelCommitSystem(
     bool const fee_recipient_initially_dead,
     bool const fee_recipient_immortal_eoa,
     std::span<PrestateGuard const> const prestate_guards,
-    bool const enable_dynamic_promotion)
+    bool const enable_dynamic_promotion,
+    std::span<Address const> const extra_fee_recipients)
     : txn_count_{txn_count}
     , enable_exec_gate_{enable_exec_gate}
     , fee_recipient_immortal_eoa_{fee_recipient_immortal_eoa}
@@ -501,7 +505,8 @@ ParallelCommitSystem::ParallelCommitSystem(
         strict_account_exec_gate,
         fee_recipient_initially_dead,
         fee_recipient_immortal_eoa,
-        enable_dynamic_promotion);
+        enable_dynamic_promotion,
+        extra_fee_recipients);
 }
 
 ParallelCommitSystem::ParallelCommitSystem(
@@ -511,7 +516,8 @@ ParallelCommitSystem::ParallelCommitSystem(
     bool const fee_recipient_initially_dead,
     bool const fee_recipient_immortal_eoa,
     std::span<PrestateGuard const> const prestate_guards,
-    bool const enable_dynamic_promotion)
+    bool const enable_dynamic_promotion,
+    std::span<Address const> const extra_fee_recipients)
     : txn_count_{txn_count}
     , enable_exec_gate_{enable_exec_gate}
     , fee_recipient_immortal_eoa_{fee_recipient_immortal_eoa}
@@ -539,7 +545,8 @@ ParallelCommitSystem::ParallelCommitSystem(
         strict_account_exec_gate,
         fee_recipient_initially_dead,
         fee_recipient_immortal_eoa,
-        enable_dynamic_promotion);
+        enable_dynamic_promotion,
+        extra_fee_recipients);
 }
 
 void ParallelCommitSystem::init_from_views(
@@ -547,7 +554,8 @@ void ParallelCommitSystem::init_from_views(
     Address const &fee_recipient, bool const strict_account_exec_gate,
     bool const fee_recipient_initially_dead,
     bool const fee_recipient_immortal_eoa,
-    bool const enable_dynamic_promotion)
+    bool const enable_dynamic_promotion,
+    std::span<Address const> const extra_fee_recipients)
 {
     uint32_t const txn_count = txn_count_;
     MONAD_ASSERT(footprints.size() == txn_count);
@@ -558,10 +566,21 @@ void ParallelCommitSystem::init_from_views(
         std::memset(is_infinite_tx_.get(), 0, txn_count);
     }
 
-    uint64_t const fee_meta_key_init =
-        canonical_commit_key(hash_account_key(fee_recipient));
-    uint64_t const fee_bal_key_init =
-        canonical_commit_key(hash_acct_bal_exact_key(fee_recipient));
+    std::vector<uint64_t> all_fee_keys{};
+    auto const push_fee_keys = [&](Address const &r) {
+        uint64_t const mk = canonical_commit_key(hash_account_key(r));
+        uint64_t const bk =
+            canonical_commit_key(hash_acct_bal_exact_key(r));
+        if (std::find(all_fee_keys.begin(), all_fee_keys.end(), mk) ==
+            all_fee_keys.end()) {
+            all_fee_keys.push_back(mk);
+            all_fee_keys.push_back(bk);
+        }
+    };
+    push_fee_keys(fee_recipient);
+    for (Address const &r : extra_fee_recipients) {
+        push_fee_keys(r);
+    }
 
     bool has_any_inf = false;
     if (enable_dynamic_promotion && !enable_exec_gate_ &&
@@ -583,6 +602,15 @@ void ParallelCommitSystem::init_from_views(
         dyn_state_ = std::make_unique_for_overwrite<DynTxState[]>(txn_count);
         dyn_waiting_ = std::make_unique<uint8_t[]>(txn_count);
         dyn_promoted_ = std::make_unique<uint8_t[]>(txn_count);
+        dyn_demoted_ = std::make_unique<uint8_t[]>(txn_count);
+        guard_tripped_.assign(prestate_guards_.size(), 0u);
+        guard_by_addr_.clear();
+        if (!prestate_guards_.empty()) {
+            guard_by_addr_.reserve(prestate_guards_.size());
+            for (uint32_t gi = 0; gi < prestate_guards_.size(); ++gi) {
+                guard_by_addr_[prestate_guards_[gi].addr].push_back(gi);
+            }
+        }
         dyn_fps_.resize(txn_count);
         dyn_committed_prefix_.store(0u, std::memory_order_relaxed);
 
@@ -597,7 +625,8 @@ void ParallelCommitSystem::init_from_views(
             dyn_state_[i] = DynTxState::StaticFinite;
             auto &cfp = dyn_fps_[i];
             cfp.writes_sorted.reserve(
-                fp.writes.size() + (fp.touches_fee_recipient ? 2u : 0u));
+                fp.writes.size() +
+                (fp.touches_fee_recipient ? all_fee_keys.size() : 0u));
             for (uint64_t const raw_k : fp.writes) {
                 uint64_t const ck = canonical_commit_key(raw_k);
                 cfp.writes_sorted.push_back(ck);
@@ -606,10 +635,10 @@ void ParallelCommitSystem::init_from_views(
             if (fp.touches_fee_recipient) {
                 must_sync_fee_recipient_[i] = 1u;
                 ++sync_cnt;
-                cfp.writes_sorted.push_back(fee_meta_key_init);
-                cfp.writes_sorted.push_back(fee_bal_key_init);
-                bloom_add(cfp.w_bloom, fee_meta_key_init);
-                bloom_add(cfp.w_bloom, fee_bal_key_init);
+                for (uint64_t const fk : all_fee_keys) {
+                    cfp.writes_sorted.push_back(fk);
+                    bloom_add(cfp.w_bloom, fk);
+                }
             }
             std::sort(cfp.writes_sorted.begin(), cfp.writes_sorted.end());
             cfp.writes_sorted.erase(
@@ -660,11 +689,25 @@ void ParallelCommitSystem::init_from_views(
         sc.exec_edges_buf.clear();
     }
 
-    uint64_t const fee_meta_key = hash_account_key(fee_recipient);
-    uint64_t const fee_bal_key =
-        canonical_commit_key(hash_acct_bal_relaxed_key(fee_recipient));
+    auto const is_any_fee_key = [&](uint64_t const ck) noexcept -> bool {
+        for (uint64_t const fk : all_fee_keys) {
+            if (ck == fk) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    uint32_t key_epoch = 1u;
 
     auto const push_reader = [&](KeyAccessTrack &entry, uint32_t const tx) {
+        if (entry.epoch != key_epoch) {
+            entry = KeyAccessTrack{
+                .last_writer = -1,
+                .readers_head = -1,
+                .last_reader = -1,
+                .epoch = key_epoch};
+        }
         auto const tx_i32 = static_cast<int32_t>(tx);
         if (entry.last_writer != tx_i32 && entry.last_reader != tx_i32) {
             auto const node_idx = static_cast<int32_t>(sc.reader_nodes.size());
@@ -679,6 +722,7 @@ void ParallelCommitSystem::init_from_views(
         entry.last_writer = static_cast<int32_t>(tx);
         entry.readers_head = -1;
         entry.last_reader = -1;
+        entry.epoch = key_epoch;
     };
 
     int32_t last_inf = -1;
@@ -714,7 +758,7 @@ void ParallelCommitSystem::init_from_views(
         if (!touches_fee && !fp.infinite && fee_maybe_dead) {
             for (uint64_t const raw_k : fp.reads) {
                 uint64_t const ck = canonical_commit_key(raw_k);
-                if (ck == fee_meta_key || ck == fee_bal_key) {
+                if (is_any_fee_key(ck)) {
                     touches_fee = true;
                     break;
                 }
@@ -722,7 +766,7 @@ void ParallelCommitSystem::init_from_views(
             if (!touches_fee) {
                 for (uint64_t const raw_k : fp.writes) {
                     uint64_t const ck = canonical_commit_key(raw_k);
-                    if (ck == fee_meta_key || ck == fee_bal_key) {
+                    if (is_any_fee_key(ck)) {
                         touches_fee = true;
                         break;
                     }
@@ -752,7 +796,7 @@ void ParallelCommitSystem::init_from_views(
 
             if (fp.infinite) {
                 last_inf = static_cast<int32_t>(i);
-                sc.key_map.clear();
+                ++key_epoch;
                 sc.reader_nodes.clear();
             }
             else {
@@ -762,8 +806,9 @@ void ParallelCommitSystem::init_from_views(
                 for (uint64_t const raw_k : fp.writes) {
                     set_writer(sc.key_map[canonical_commit_key(raw_k)], i);
                 }
-                set_writer(sc.key_map[fee_meta_key], i);
-                set_writer(sc.key_map[fee_bal_key], i);
+                for (uint64_t const fk : all_fee_keys) {
+                    set_writer(sc.key_map[fk], i);
+                }
             }
         }
         else {
@@ -777,7 +822,8 @@ void ParallelCommitSystem::init_from_views(
             for (uint64_t const raw_k : fp.reads) {
                 uint64_t const ck = canonical_commit_key(raw_k);
                 if (auto const it = sc.key_map.find(ck);
-                    it != sc.key_map.end() && it->second.last_writer >= 0) {
+                    it != sc.key_map.end() && it->second.epoch == key_epoch &&
+                    it->second.last_writer >= 0) {
                     auto const lw = static_cast<uint32_t>(it->second.last_writer);
                     add_dep(lw);
                     if (enable_exec_gate_ &&
@@ -789,7 +835,8 @@ void ParallelCommitSystem::init_from_views(
 
             for (uint64_t const raw_k : fp.writes) {
                 uint64_t const ck = canonical_commit_key(raw_k);
-                if (auto const it = sc.key_map.find(ck); it != sc.key_map.end()) {
+                if (auto const it = sc.key_map.find(ck);
+                    it != sc.key_map.end() && it->second.epoch == key_epoch) {
                     for (int32_t cur = it->second.readers_head; cur >= 0;
                          cur = sc.reader_nodes[static_cast<size_t>(cur)].next) {
                         add_dep(sc.reader_nodes[static_cast<size_t>(cur)].tx);
@@ -912,14 +959,22 @@ void ParallelCommitSystem::activate_serial_fallback(
         wake_eligible_locked();
         return;
     }
+    uint32_t wake_idx = UINT32_MAX;
     {
         std::lock_guard<boost::fibers::mutex> const lk{serial_waiter_.mtx};
         if (!serial_fallback_.load(std::memory_order_relaxed)) {
             serial_cursor_.store(next_tx, std::memory_order_release);
             serial_fallback_.store(true, std::memory_order_release);
+            wake_idx = next_tx;
         }
     }
-    serial_waiter_.cv.notify_all();
+    if (wake_idx < txn_count_) {
+        auto &slot = commit_waiters_[wake_idx];
+        {
+            std::lock_guard<boost::fibers::mutex> const lk{slot.mtx};
+        }
+        slot.cv.notify_one();
+    }
 }
 
 bool ParallelCommitSystem::can_lock_or_commit_locked(
@@ -1018,6 +1073,63 @@ void ParallelCommitSystem::wake_eligible_locked() noexcept
     }
 }
 
+void ParallelCommitSystem::demote_guard_locked(
+    uint32_t const guard_idx, uint32_t const committed_tx) noexcept
+{
+    if (guard_idx >= guard_tripped_.size() || guard_tripped_[guard_idx] != 0u) {
+        return;
+    }
+    guard_tripped_[guard_idx] = 1u;
+    auto const &g = prestate_guards_[guard_idx];
+    if (g.dependent_txs.empty()) {
+        // Legacy manual PrestateGuard without dependent_txs list: conservative
+        // full serial fallback.
+        serial_fallback_.store(true, std::memory_order_release);
+        return;
+    }
+    for (uint32_t const k : g.dependent_txs) {
+        if (k > committed_tx && k < txn_count_ &&
+            dyn_state_[k] == DynTxState::StaticFinite) {
+            dyn_state_[k] = DynTxState::MustRetryFrontier;
+            std::atomic_ref<uint8_t>(must_sync_fee_recipient_[k])
+                .store(1u, std::memory_order_release);
+            std::atomic_ref<uint8_t>(dyn_demoted_[k])
+                .store(1u, std::memory_order_release);
+        }
+    }
+}
+
+void ParallelCommitSystem::demote_violated_guards_dynamic(
+    uint32_t const committed_tx, BlockState const &block_state) noexcept
+{
+    if (!dynamic_mode_ || prestate_guards_.empty() ||
+        serial_fallback_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<uint32_t> tripped{};
+    for (uint32_t gi = 0; gi < prestate_guards_.size(); ++gi) {
+        if (std::atomic_ref<uint8_t const>(guard_tripped_[gi])
+                .load(std::memory_order_relaxed) != 0u) {
+            continue;
+        }
+        auto const &g = prestate_guards_[gi];
+        if (g.max_tx_idx <= committed_tx) {
+            continue;
+        }
+        if (!block_state.check_prestate_guards(
+                committed_tx, std::span<PrestateGuard const>{&g, 1u})) {
+            tripped.push_back(gi);
+        }
+    }
+    if (tripped.empty()) {
+        return;
+    }
+    std::lock_guard<boost::fibers::mutex> const lk{dyn_mtx_};
+    for (uint32_t const gi : tripped) {
+        demote_guard_locked(gi, committed_tx);
+    }
+}
+
 bool ParallelCommitSystem::resolve_and_wait_infinite(
     uint32_t const i, BlockState const &block_state, State &state,
     Address const &sender, Address const &fee_sink, bool const exec_succeeded)
@@ -1025,6 +1137,7 @@ bool ParallelCommitSystem::resolve_and_wait_infinite(
     bool can_try_promote =
         exec_succeeded && !serial_fallback_.load(std::memory_order_acquire);
     CompactFootprint spec_cfp{};
+    std::vector<uint32_t> tripped_guards{};
 
     if (can_try_promote) {
         bool const had_fee_sink = state.original().contains(fee_sink);
@@ -1032,6 +1145,18 @@ bool ParallelCommitSystem::resolve_and_wait_infinite(
             state, fee_sink, had_fee_sink, /*fee_sink_initially_dead=*/false);
         if (!fee_info.can_defer) {
             can_try_promote = false;
+        }
+        if (can_try_promote && block_state.has_multi_fee_recipients()) {
+            for (Address const &r : block_state.multi_fee_recipients()) {
+                if (r != fee_sink && state.original().contains(r)) {
+                    auto const r_info = evaluate_fee_sink_before_reward(
+                        state, r, true, block_state.fee_recipient_initially_dead());
+                    if (!r_info.can_defer) {
+                        can_try_promote = false;
+                        break;
+                    }
+                }
+            }
         }
         if (can_try_promote) {
             auto const &orig = state.original();
@@ -1045,6 +1170,19 @@ bool ParallelCommitSystem::resolve_and_wait_infinite(
                     can_try_promote = false;
                     break;
                 }
+                if (block_state.has_multi_fee_recipients() &&
+                    is_dead(cs.account())) {
+                    for (Address const &r :
+                         block_state.multi_fee_recipients()) {
+                        if (addr == r) {
+                            can_try_promote = false;
+                            break;
+                        }
+                    }
+                    if (!can_try_promote) {
+                        break;
+                    }
+                }
                 if (auto const oit = orig.find(addr);
                     oit != orig.end() && oit->second.account().has_value() &&
                     is_dead(oit->second.account())) {
@@ -1053,43 +1191,55 @@ bool ParallelCommitSystem::resolve_and_wait_infinite(
                 }
             }
         }
-        if (can_try_promote && !prestate_guards_.empty()) {
+        if (can_try_promote && !guard_by_addr_.empty()) {
             auto const &curr = state.current();
-            for (auto const &g : prestate_guards_) {
-                if (g.max_tx_idx <= i) {
+            for (auto const &[addr, stack] : curr) {
+                auto const git = guard_by_addr_.find(addr);
+                if (git == guard_by_addr_.end()) {
                     continue;
                 }
-                auto const cit = curr.find(g.addr);
-                if (cit == curr.end()) {
-                    continue;
-                }
-                auto const &acct = cit->second.recent().account();
-                switch (g.kind) {
-                case PrestateGuardKind::AccountDead:
-                    if (!is_dead(acct)) {
-                        can_try_promote = false;
+                auto const &recent = stack.recent();
+                auto const &acct = recent.account();
+                for (uint32_t const gi : git->second) {
+                    if (std::atomic_ref<uint8_t const>(guard_tripped_[gi])
+                            .load(std::memory_order_relaxed) != 0u) {
+                        continue;
                     }
-                    break;
-                case PrestateGuardKind::AccountSameCodeAndIncarnation:
-                    if (is_dead(acct) ||
-                        acct->incarnation != g.expected_incarnation ||
-                        acct->code_hash != g.expected_hash_or_val) {
-                        can_try_promote = false;
+                    auto const &g = prestate_guards_[gi];
+                    if (g.max_tx_idx <= i) {
+                        continue;
                     }
-                    break;
-                case PrestateGuardKind::SlotUnchanged: {
-                    if (!acct.has_value() ||
-                        acct->incarnation != g.expected_incarnation) {
-                        can_try_promote = false;
+                    bool violated = false;
+                    switch (g.kind) {
+                    case PrestateGuardKind::AccountDead:
+                        violated = !is_dead(acct);
+                        break;
+                    case PrestateGuardKind::AccountSameCodeAndIncarnation:
+                        violated =
+                            is_dead(acct) ||
+                            acct->incarnation != g.expected_incarnation ||
+                            acct->code_hash != g.expected_hash_or_val;
+                        break;
+                    case PrestateGuardKind::SlotUnchanged: {
+                        if (!acct.has_value() ||
+                            acct->incarnation != g.expected_incarnation) {
+                            violated = true;
+                        }
+                        else if (
+                            auto const *const sv = recent.storage_.find(g.slot);
+                            sv != nullptr && *sv != g.expected_hash_or_val) {
+                            violated = true;
+                        }
+                        break;
                     }
-                    else if (
-                        auto const *const sv =
-                            cit->second.recent().storage_.find(g.slot);
-                        sv != nullptr && *sv != g.expected_hash_or_val) {
-                        can_try_promote = false;
                     }
-                    break;
-                }
+                    if (violated) {
+                        if (g.dependent_txs.empty()) {
+                            can_try_promote = false;
+                            break;
+                        }
+                        tripped_guards.push_back(gi);
+                    }
                 }
                 if (!can_try_promote) {
                     break;
@@ -1217,6 +1367,9 @@ bool ParallelCommitSystem::resolve_and_wait_infinite(
             bool const merge_ok = block_state.can_merge(state);
             lk.lock();
             if (merge_ok && !serial_fallback_.load(std::memory_order_relaxed)) {
+                for (uint32_t const gi : tripped_guards) {
+                    demote_guard_locked(gi, i);
+                }
                 dyn_state_[i] = DynTxState::CommittingPromoted;
                 std::atomic_ref<uint8_t>(dyn_promoted_[i])
                     .store(1u, std::memory_order_release);
@@ -1248,7 +1401,8 @@ void ParallelCommitSystem::verify_committed_tx_state(
     bool const had_fee_recipient_before_fee, bool const merged) const
 {
     if (!live_verify_enabled() || tx_index >= live_verify_views_.size() ||
-        serial_fallback_.load(std::memory_order_acquire)) {
+        serial_fallback_.load(std::memory_order_acquire) ||
+        was_demoted(tx_index)) {
         return;
     }
     auto const &sfp = live_verify_views_[tx_index];
@@ -1581,7 +1735,8 @@ void ParallelCommitSystem::wait_for_commit_ready(uint32_t const i) noexcept
             return;
         }
         for (;;) {
-            if (serial_fallback_.load(std::memory_order_relaxed)) {
+            if (serial_fallback_.load(std::memory_order_relaxed) ||
+                dyn_state_[i] == DynTxState::MustRetryFrontier) {
                 dyn_state_[i] = DynTxState::MustRetryFrontier;
                 std::atomic_ref<uint8_t>(must_sync_fee_recipient_[i])
                     .store(1u, std::memory_order_release);
@@ -1619,8 +1774,9 @@ void ParallelCommitSystem::wait_for_commit_ready(uint32_t const i) noexcept
     }
     if (MONAD_UNLIKELY(serial_fallback_.load(std::memory_order_acquire))) {
         if (serial_cursor_.load(std::memory_order_acquire) != i) {
-            std::unique_lock<boost::fibers::mutex> lk{serial_waiter_.mtx};
-            serial_waiter_.cv.wait(lk, [this, i] {
+            auto &slot = commit_waiters_[i];
+            std::unique_lock<boost::fibers::mutex> lk{slot.mtx};
+            slot.cv.wait(lk, [this, i] {
                 return serial_cursor_.load(std::memory_order_acquire) == i;
             });
         }
@@ -1687,16 +1843,20 @@ void ParallelCommitSystem::on_tx_committed(uint32_t const i) noexcept
         }
     }
     if (MONAD_UNLIKELY(serial_fallback_.load(std::memory_order_acquire))) {
-        bool advanced = false;
+        uint32_t next = UINT32_MAX;
         {
             std::lock_guard<boost::fibers::mutex> const lk{serial_waiter_.mtx};
             if (serial_cursor_.load(std::memory_order_relaxed) == i) {
-                serial_cursor_.store(i + 1u, std::memory_order_release);
-                advanced = true;
+                next = i + 1u;
+                serial_cursor_.store(next, std::memory_order_release);
             }
         }
-        if (advanced) {
-            serial_waiter_.cv.notify_all();
+        if (next < txn_count_) {
+            auto &slot = commit_waiters_[next];
+            {
+                std::lock_guard<boost::fibers::mutex> const lk{slot.mtx};
+            }
+            slot.cv.notify_one();
         }
     }
 }

@@ -50,6 +50,8 @@ class BlockState final
     struct DeferredFeeEntry
     {
         uint256_t value{0};
+        Address recipient{};
+        uint64_t block_number{0};
         bool active{false};
     };
 
@@ -71,9 +73,12 @@ class BlockState final
     std::mutex self_destruct_mutex_{};
 
     bool parallel_fee_enabled_{false};
+    bool multi_fee_recipients_mode_{false};
     bool fee_recipient_initially_dead_{false};
     bool fee_recipient_immortal_eoa_{false};
     Address fee_recipient_{};
+    std::vector<Address> multi_fee_recipients_{};
+    std::vector<uint8_t> multi_fee_initially_dead_{};
     uint64_t block_number_{0};
     uint64_t flushed_up_to_{0};
     std::vector<DeferredFeeEntry> fee_entries_{};
@@ -121,13 +126,41 @@ public:
     void init_parallel_fee_recipient(
         Address const &fee_recipient, uint64_t block_number, size_t txn_count);
 
+    void init_parallel_fee_recipients(
+        std::span<Address const> fee_recipients, size_t node_count);
+
     [[nodiscard]] bool parallel_fee_enabled() const noexcept
     {
         return parallel_fee_enabled_;
     }
 
+    [[nodiscard]] bool has_multi_fee_recipients() const noexcept
+    {
+        return multi_fee_recipients_mode_;
+    }
+
+    [[nodiscard]] std::span<Address const>
+    multi_fee_recipients() const noexcept
+    {
+        return multi_fee_recipients_;
+    }
+
     [[nodiscard]] bool fee_recipient_initially_dead() const noexcept
     {
+        return fee_recipient_initially_dead_;
+    }
+
+    [[nodiscard]] bool
+    is_fee_recipient_initially_dead(Address const &r) const noexcept
+    {
+        if (!multi_fee_recipients_mode_) {
+            return fee_recipient_initially_dead_;
+        }
+        for (size_t i = 0; i < multi_fee_recipients_.size(); ++i) {
+            if (multi_fee_recipients_[i] == r) {
+                return multi_fee_initially_dead_[i] != 0u;
+            }
+        }
         return fee_recipient_initially_dead_;
     }
 
@@ -142,6 +175,10 @@ public:
     }
 
     void record_deferred_fee(uint64_t tx_index, uint256_t const &reward) noexcept;
+
+    void record_deferred_fee(
+        uint64_t tx_index, uint256_t const &reward, Address const &recipient,
+        uint64_t block_number) noexcept;
 
     void flush_fee_entries_up_to(uint64_t limit);
 

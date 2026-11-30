@@ -170,6 +170,7 @@ try {
     fs::path verify_static_footprints_path;
     bool verify_live_footprints = false;
     bool dynamic_promotion = false;
+    uint64_t superblock_bundle = 1;
     StaticAnalysisMode static_mode = StaticAnalysisMode::Phase1Routers;
     auto log_level = quill::LogLevel::Info;
 
@@ -287,6 +288,11 @@ try {
         "--dynamic-promotion,--dynamic_promotion",
         dynamic_promotion,
         "enable dynamic speculative promotion of unpredicted txs");
+    cli.add_option(
+           "--superblock-bundle,--superblock_bundle",
+           superblock_bundle,
+           "bundle K consecutive Ethereum blocks into one superblock (1..256)")
+        ->check(CLI::Range(uint64_t{1}, uint64_t{256}));
     auto *const group =
         cli.add_option_group("load", "methods to initialize the db");
     group
@@ -630,7 +636,9 @@ try {
                 end_block_num,
                 stop,
                 trace_calls,
-                exec_recorder);
+                exec_recorder,
+                {},
+                superblock_bundle);
         case CHAIN_CONFIG_HIVE_NET:
             return runloop_ethereum(
                 *chain,
@@ -644,7 +652,8 @@ try {
                 stop,
                 trace_calls,
                 exec_recorder,
-                chain_rlp_path);
+                chain_rlp_path,
+                superblock_bundle);
         case CHAIN_CONFIG_MONAD_DEVNET:
         case CHAIN_CONFIG_MONAD_TESTNET:
         case CHAIN_CONFIG_MONAD_MAINNET: {

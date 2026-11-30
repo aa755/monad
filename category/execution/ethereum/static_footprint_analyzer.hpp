@@ -381,6 +381,33 @@ struct BlockStaticEnv
     bool eip_2935_active{false};
     bool (*is_pure_precompile)(Address const &){nullptr};
     Address fee_recipient{};
+    std::span<Address const> extra_fee_recipients{};
+
+    [[nodiscard]] bool is_fee_recipient(Address const &addr) const noexcept
+    {
+        if (addr == fee_recipient) {
+            return true;
+        }
+        for (Address const &r : extra_fee_recipients) {
+            if (addr == r) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+struct Withdrawal;
+
+struct SuperblockSubBlockInput
+{
+    BlockHeader const *header{nullptr};
+    BlockStaticEnv env{};
+    std::span<Transaction const> transactions{};
+    std::span<Address const> senders{};
+    std::span<std::vector<std::optional<Address>> const> authorities{};
+    std::span<Withdrawal const> withdrawals{};
+    bool epilogue_is_barrier{false};
 };
 
 void instantiate_block_static_footprints(
@@ -389,6 +416,14 @@ void instantiate_block_static_footprints(
     std::span<Transaction const> transactions,
     std::span<Address const> senders,
     std::span<std::vector<std::optional<Address>> const> authorities,
+    std::vector<TxFootprint> &out_footprints,
+    StaticFootprintStats *stats = nullptr,
+    std::vector<PrestateGuard> *out_guards = nullptr);
+
+void instantiate_superblock_static_footprints(
+    StaticSummaryStore const &store, BlockState const &block_state,
+    std::span<SuperblockSubBlockInput const> subblocks,
+    std::span<Address const> all_fee_recipients,
     std::vector<TxFootprint> &out_footprints,
     StaticFootprintStats *stats = nullptr,
     std::vector<PrestateGuard> *out_guards = nullptr);

@@ -406,10 +406,42 @@ void BlockState::init_parallel_fee_recipient(
         init_acct.has_value() && init_acct->code_hash == NULL_HASH &&
         init_acct->nonce > 0;
     parallel_fee_enabled_ = true;
+    multi_fee_recipients_mode_ = false;
+    multi_fee_recipients_.clear();
+    multi_fee_initially_dead_.clear();
     fee_recipient_ = fee_recipient;
     block_number_ = block_number;
     flushed_up_to_ = 0;
     fee_entries_.assign(txn_count, DeferredFeeEntry{});
+}
+
+void BlockState::init_parallel_fee_recipients(
+    std::span<Address const> const fee_recipients, size_t const node_count)
+{
+    MONAD_ASSERT(!fee_recipients.empty());
+    bool any_dead = false;
+    bool all_immortal_eoa = true;
+    multi_fee_recipients_.assign(fee_recipients.begin(), fee_recipients.end());
+    multi_fee_initially_dead_.resize(multi_fee_recipients_.size(), 0u);
+    for (size_t i = 0; i < multi_fee_recipients_.size(); ++i) {
+        auto const init_acct = read_account(multi_fee_recipients_[i]);
+        if (is_dead(init_acct)) {
+            any_dead = true;
+            multi_fee_initially_dead_[i] = 1u;
+        }
+        if (!(init_acct.has_value() && init_acct->code_hash == NULL_HASH &&
+              init_acct->nonce > 0)) {
+            all_immortal_eoa = false;
+        }
+    }
+    fee_recipient_initially_dead_ = any_dead;
+    fee_recipient_immortal_eoa_ = all_immortal_eoa;
+    parallel_fee_enabled_ = true;
+    multi_fee_recipients_mode_ = true;
+    fee_recipient_ = multi_fee_recipients_.front();
+    block_number_ = 0;
+    flushed_up_to_ = 0;
+    fee_entries_.assign(node_count, DeferredFeeEntry{});
 }
 
 void BlockState::set_footprint_writer(
@@ -425,7 +457,23 @@ void BlockState::record_deferred_fee(
     uint64_t const tx_index, uint256_t const &reward) noexcept
 {
     MONAD_ASSERT(tx_index < fee_entries_.size());
-    fee_entries_[tx_index] = DeferredFeeEntry{.value = reward, .active = true};
+    fee_entries_[tx_index] = DeferredFeeEntry{
+        .value = reward,
+        .recipient = fee_recipient_,
+        .block_number = block_number_,
+        .active = true};
+}
+
+void BlockState::record_deferred_fee(
+    uint64_t const tx_index, uint256_t const &reward,
+    Address const &recipient, uint64_t const block_number) noexcept
+{
+    MONAD_ASSERT(tx_index < fee_entries_.size());
+    fee_entries_[tx_index] = DeferredFeeEntry{
+        .value = reward,
+        .recipient = recipient,
+        .block_number = block_number,
+        .active = true};
 }
 
 void BlockState::flush_fee_entries_up_to(uint64_t const limit)
@@ -435,35 +483,30 @@ void BlockState::flush_fee_entries_up_to(uint64_t const limit)
     }
     MONAD_ASSERT(limit <= fee_entries_.size());
 
-    StateDeltas::accessor it{};
-    MONAD_ASSERT(state_->find(it, fee_recipient_));
-    std::optional<Account> acct = it->second.account.second;
-
-    for (uint64_t k = flushed_up_to_; k < limit; ++k) {
-        auto const &entry = fee_entries_[k];
-        if (!entry.active) {
-            continue;
-        }
+    auto const apply_one = [&](StateDeltas::accessor &it,
+                               Address const &recip,
+                               uint64_t const blk_num,
+                               uint64_t const k,
+                               uint256_t const &val,
+                               std::optional<Account> &acct) {
         if (!acct.has_value()) {
-            if (entry.value != 0) {
+            if (val != 0) {
                 acct = Account{
-                    .balance = entry.value,
-                    .incarnation = Incarnation{block_number_, k + 1}};
+                    .balance = val,
+                    .incarnation = Incarnation{blk_num, k + 1}};
             }
         }
         else {
             MONAD_ASSERT_THROW(
-                std::numeric_limits<uint256_t>::max() - entry.value >=
-                    acct->balance,
+                std::numeric_limits<uint256_t>::max() - val >= acct->balance,
                 "balance overflow");
-            acct->balance += entry.value;
+            acct->balance += val;
             if (is_dead(acct)) {
                 if (it->second.account.first.has_value()) {
                     std::lock_guard<std::mutex> const lock{
                         self_destruct_mutex_};
                     auto const [iter, inserted] =
-                        self_destruct_storage_reads_.try_emplace(
-                            fee_recipient_);
+                        self_destruct_storage_reads_.try_emplace(recip);
                     if (inserted) {
                         for (auto const &kv : it->second.storage) {
                             iter->second.insert(kv.first);
@@ -474,9 +517,49 @@ void BlockState::flush_fee_entries_up_to(uint64_t const limit)
                 acct.reset();
             }
         }
+    };
+
+    if (!multi_fee_recipients_mode_) {
+        StateDeltas::accessor it{};
+        MONAD_ASSERT(state_->find(it, fee_recipient_));
+        std::optional<Account> acct = it->second.account.second;
+        for (uint64_t k = flushed_up_to_; k < limit; ++k) {
+            auto const &entry = fee_entries_[k];
+            if (!entry.active) {
+                continue;
+            }
+            apply_one(it, fee_recipient_, block_number_, k, entry.value, acct);
+        }
+        it->second.account.second = acct;
+        flushed_up_to_ = limit;
+        return;
     }
 
-    it->second.account.second = acct;
+    bool have_open = false;
+    Address open_recip{};
+    StateDeltas::accessor it{};
+    std::optional<Account> acct{};
+    for (uint64_t k = flushed_up_to_; k < limit; ++k) {
+        auto const &entry = fee_entries_[k];
+        if (!entry.active) {
+            continue;
+        }
+        if (!have_open || entry.recipient != open_recip) {
+            if (have_open) {
+                it->second.account.second = acct;
+                it.release();
+            }
+            open_recip = entry.recipient;
+            MONAD_ASSERT(state_->find(it, open_recip));
+            acct = it->second.account.second;
+            have_open = true;
+        }
+        apply_one(
+            it, open_recip, entry.block_number, k, entry.value, acct);
+    }
+    if (have_open) {
+        it->second.account.second = acct;
+    }
     flushed_up_to_ = limit;
 }
 

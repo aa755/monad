@@ -32,6 +32,7 @@
 #include <category/execution/ethereum/core/block.hpp>
 #include <category/execution/ethereum/core/fmt/address_fmt.hpp>
 #include <category/execution/ethereum/core/transaction.hpp>
+#include <category/execution/ethereum/core/withdrawal.hpp>
 #include <category/execution/ethereum/db/trie_db.hpp>
 #include <category/execution/ethereum/state2/block_state.hpp>
 #include <category/execution/monad/staking/util/constants.hpp>
@@ -5180,7 +5181,7 @@ namespace
             if (is_dead(r.acct)) {
                 if (block_dirty.created_or_meta_dirty_accts.contains(addr) ||
                     is_pending_meta_dirty(addr) ||
-                    (addr == env.fee_recipient && tx_index > 0)) {
+                    (env.is_fee_recipient(addr) && tx_index > 0)) {
                     r.status = AcctStatus::UnknownMaybeCreatedOrDestroyed;
                 }
                 else if (block_dirty.has_prior_inf && !allow_prestate_guards) {
@@ -5263,7 +5264,7 @@ namespace
 
         void emit_meta_read(Address const &addr, ResolvedAccount const &ra)
         {
-            if (addr == env.fee_recipient) {
+            if (env.is_fee_recipient(addr)) {
                 if (!env.is_monad_chain &&
                     (ra.status == AcctStatus::KnownAliveImmutableMeta ||
                      ra.status == AcctStatus::KnownAliveMutableMeta)) {
@@ -5289,7 +5290,7 @@ namespace
 
         void emit_exact_balance_read(Address const &addr)
         {
-            if (addr == env.fee_recipient) {
+            if (env.is_fee_recipient(addr)) {
                 fp.touches_fee_recipient = true;
             }
             fp.reads.push_back(hash_account_key(addr));
@@ -5310,7 +5311,7 @@ namespace
         void emit_slot_key_only(
             Address const &addr, bytes32_t const &slot, bool const is_write)
         {
-            if (addr == env.fee_recipient) {
+            if (env.is_fee_recipient(addr)) {
                 fp.touches_fee_recipient = true;
             }
             uint8_t &fl = storage_flags_for(addr);
@@ -5333,7 +5334,7 @@ namespace
 
         void emit_all_storage_raw(Address const &addr, bool const is_write)
         {
-            if (addr == env.fee_recipient) {
+            if (env.is_fee_recipient(addr)) {
                 fp.touches_fee_recipient = true;
             }
             used_wildcard_storage = true;
@@ -5420,7 +5421,7 @@ namespace
                 return std::nullopt;
             }
             if (!acct.has_value() || is_dead(acct)) {
-                if (addr == env.fee_recipient && tx_index > 0) {
+                if (env.is_fee_recipient(addr) && tx_index > 0) {
                     sload_dirty_or_missed = true;
                     return std::nullopt;
                 }
@@ -6038,7 +6039,7 @@ namespace
             if (effective_zero_val) {
                 if (ra.status == AcctStatus::KnownDead) {
                     // Touching a dead/empty account with 0 value:
-                    if (target == env.fee_recipient) {
+                    if (env.is_fee_recipient(target)) {
                         fp.touches_fee_recipient = true;
                     }
                     fp.writes.push_back(hash_account_key(target));
@@ -6086,7 +6087,7 @@ namespace
             std::optional<uint256_t> const &val_opt)
         {
             // Debit `from`:
-            if (from == env.fee_recipient) {
+            if (env.is_fee_recipient(from)) {
                 fp.touches_fee_recipient = true;
             }
             fp.reads.push_back(hash_account_key(from));
@@ -6108,7 +6109,7 @@ namespace
             pending_dirty.debited_accts.push_back(from);
 
             // Credit `to`:
-            if (to == env.fee_recipient) {
+            if (env.is_fee_recipient(to)) {
                 if (!env.is_monad_chain &&
                     (to_ra.status == AcctStatus::KnownAliveImmutableMeta ||
                      to_ra.status == AcctStatus::KnownAliveMutableMeta)) {
@@ -8278,6 +8279,393 @@ size_t build_static_summary_file(
     return store.size();
 }
 
+namespace
+{
+    void instantiate_subblocks_impl(
+        StaticSummaryStore const &store, BlockState const &block_state,
+        std::span<SuperblockSubBlockInput const> const subblocks,
+        bool const emit_epilogue_nodes,
+        std::span<Address const> const all_fee_recipients,
+        std::vector<TxFootprint> &out_footprints,
+        StaticFootprintStats *const stats,
+        std::vector<PrestateGuard> *const out_guards)
+    {
+        auto const t0 = std::chrono::steady_clock::now();
+        size_t total_nodes = 0;
+        size_t total_txs = 0;
+        for (auto const &sb : subblocks) {
+            total_txs += sb.transactions.size();
+            total_nodes +=
+                sb.transactions.size() + (emit_epilogue_nodes ? 1u : 0u);
+        }
+        if (out_guards != nullptr) {
+            out_guards->clear();
+        }
+
+        thread_local BlockDirtyTracker block_dirty{};
+        thread_local InstantiatorScratch inst_scratch{};
+        block_dirty.clear();
+
+        auto const recycle_vec = [&](std::vector<uint64_t> &v) {
+            if (v.capacity() > 0 &&
+                inst_scratch.recycled_u64_vecs.size() < 16384) {
+                v.clear();
+                inst_scratch.recycled_u64_vecs.push_back(std::move(v));
+            }
+        };
+        auto const acquire_vec = [&](std::vector<uint64_t> &v, size_t min_cap) {
+            v.clear();
+            if (v.capacity() == 0 && !inst_scratch.recycled_u64_vecs.empty()) {
+                v = std::move(inst_scratch.recycled_u64_vecs.back());
+                inst_scratch.recycled_u64_vecs.pop_back();
+                v.clear();
+            }
+            if (v.capacity() < min_cap) {
+                v.reserve(min_cap);
+            }
+        };
+        while (out_footprints.size() > total_nodes) {
+            recycle_vec(out_footprints.back().reads);
+            recycle_vec(out_footprints.back().writes);
+            out_footprints.pop_back();
+        }
+        if (out_footprints.size() < total_nodes) {
+            out_footprints.resize(total_nodes);
+        }
+
+        for (auto const &sb : subblocks) {
+            if (sb.env.eip_7702_active) {
+                for (auto const &tx_auths : sb.authorities) {
+                    for (auto const &a : tx_auths) {
+                        if (a.has_value()) {
+                            block_dirty.created_or_meta_dirty_accts.insert(*a);
+                        }
+                    }
+                }
+            }
+        }
+
+        uint64_t cnt_pred = 0;
+        uint64_t cnt_eoa = 0;
+        uint64_t cnt_tmpl = 0;
+        uint64_t cnt_rspec = 0;
+        uint64_t cnt_wcard = 0;
+        uint64_t cnt_cmiss = 0;
+        uint64_t cnt_ainf = 0;
+
+        size_t node_idx = 0;
+        for (auto const &sb : subblocks) {
+            BlockHeader const &header = *sb.header;
+            BlockStaticEnv const &env = sb.env;
+            size_t const n = sb.transactions.size();
+
+            for (size_t i = 0; i < n; ++i, ++node_idx) {
+                auto const &tx = sb.transactions[i];
+                Address const &sender = sb.senders[i];
+                TxFootprint &slot_fp = out_footprints[node_idx];
+                slot_fp.touches_fee_recipient = false;
+                slot_fp.has_wildcard_storage = false;
+
+                // Monad system tx, top-level contract creation, or EIP-7702
+                // auth tx:
+                if ((env.is_monad_chain && sender == SYSTEM_SENDER) ||
+                    !tx.to.has_value() || !tx.authorization_list.empty()) {
+                    slot_fp.infinite = true;
+                    slot_fp.reads.clear();
+                    slot_fp.writes.clear();
+                    block_dirty.has_prior_inf = true;
+                    ++cnt_ainf;
+                    continue;
+                }
+
+                slot_fp.infinite = false;
+                acquire_vec(slot_fp.reads, 12);
+                acquire_vec(slot_fp.writes, 8);
+
+                inst_scratch.clear_tx();
+                Instantiator inst{
+                    .store = store,
+                    .block_state = block_state,
+                    .header = header,
+                    .env = env,
+                    .block_dirty = block_dirty,
+                    .scratch = inst_scratch,
+                    .fp = slot_fp,
+                    .tx_index = static_cast<uint32_t>(node_idx),
+                    .allow_prestate_guards = (out_guards != nullptr)};
+
+                // 1. Sender always mutates nonce + balance -> ACCT_META +
+                // ACCT_BAL_EXACT
+                if (env.is_fee_recipient(sender)) {
+                    inst.fp.touches_fee_recipient = true;
+                }
+                inst.fp.writes.push_back(hash_account_key(sender));
+                inst.fp.writes.push_back(hash_acct_bal_exact_key(sender));
+                inst.pending_dirty.debited_accts.push_back(sender);
+
+                // 2. EIP-2930 access_list
+                for (auto const &ae : tx.access_list) {
+                    if (inst.is_pure_precompile(ae.a) && ae.keys.empty()) {
+                        continue;
+                    }
+                    if (env.eip_3651_active && ae.a == header.beneficiary &&
+                        ae.keys.empty()) {
+                        continue;
+                    }
+                    auto const ra = inst.resolve_account(ae.a);
+                    inst.emit_meta_read(ae.a, ra);
+                }
+
+                // 3. Top-level recipient `*tx.to`
+                Address const &to = *tx.to;
+                bool is_plain_eoa = false;
+
+                if (to == staking::STAKING_CA && env.is_monad_chain) {
+                    inst.mark_inf();
+                }
+                else if (inst.is_pure_precompile(to)) {
+                    is_plain_eoa = true;
+                    auto const to_ra = inst.resolve_account(to);
+                    if (tx.value == 0) {
+                        inst.emit_meta_read(to, to_ra);
+                    }
+                    else if (to_ra.status == Instantiator::AcctStatus::CacheMiss) {
+                        inst.mark_inf(/*cache_miss=*/true);
+                    }
+                    else {
+                        inst.emit_value_transfer(sender, to, to_ra, tx.value);
+                    }
+                }
+                else {
+                    auto const to_ra = inst.resolve_account(to);
+                    if (to_ra.status == Instantiator::AcctStatus::CacheMiss) {
+                        inst.mark_inf(/*cache_miss=*/true);
+                    }
+                    else if (
+                        to_ra.status == Instantiator::AcctStatus::
+                                            UnknownMaybeCreatedOrDestroyed) {
+                        inst.mark_inf();
+                    }
+                    else {
+                        // Account touch / value transfer on `to`
+                        if (tx.value == 0) {
+                            if (to_ra.status ==
+                                Instantiator::AcctStatus::KnownDead) {
+                                if (env.is_fee_recipient(to)) {
+                                    inst.fp.touches_fee_recipient = true;
+                                }
+                                inst.fp.writes.push_back(hash_account_key(to));
+                                inst.fp.writes.push_back(
+                                    hash_acct_bal_exact_key(to));
+                            }
+                            else if (
+                                !(env.eip_3651_active &&
+                                  to == header.beneficiary &&
+                                  (!to_ra.acct.has_value() ||
+                                   to_ra.acct->code_hash == NULL_HASH))) {
+                                // Note: even on beneficiary EOA, pre_call's
+                                // transfer_balances(0) touches `to` -> enters
+                                // current_ and original_!
+                                inst.emit_meta_read(to, to_ra);
+                            }
+                            else {
+                                inst.emit_meta_read(to, to_ra);
+                            }
+                        }
+                        else {
+                            inst.emit_value_transfer(
+                                sender, to, to_ra, tx.value);
+                        }
+
+                        if (to_ra.status ==
+                                Instantiator::AcctStatus::KnownDead ||
+                            !to_ra.acct.has_value() ||
+                            to_ra.acct->code_hash == NULL_HASH) {
+                            is_plain_eoa = true;
+                        }
+                        else if (to_ra.contract == nullptr) {
+                            inst.mark_inf(/*cache_miss=*/true);
+                        }
+                        else {
+                            FrameCtx root_ctx{};
+                            root_ctx.self_addr = to;
+                            root_ctx.caller = sender;
+                            root_ctx.origin = sender;
+                            root_ctx.call_value = tx.value;
+                            root_ctx.calldata = SymCallDataView::from_raw(
+                                {tx.data.data(), tx.data.size()});
+                            root_ctx.depth = 0u;
+                            root_ctx.is_static = false;
+                            inst.execute_contract_frame(
+                                *to_ra.contract, root_ctx);
+                        }
+                    }
+                    if (inst.fp.infinite &&
+                        (inst.sload_cache_missed || inst.hit_cache_miss)) {
+                        inst.hit_cache_miss = true;
+                    }
+                }
+
+                if (slot_fp.infinite) {
+                    if (inst.sload_cache_missed) {
+                        inst.hit_cache_miss = true;
+                    }
+                    slot_fp.touches_fee_recipient = false;
+                    slot_fp.has_wildcard_storage = false;
+                    slot_fp.reads.clear();
+                    slot_fp.writes.clear();
+                    block_dirty.has_prior_inf = true;
+                    if (inst.hit_cache_miss) {
+                        ++cnt_cmiss;
+                    }
+                    else {
+                        ++cnt_ainf;
+                    }
+                }
+                else {
+                    if (out_guards != nullptr) {
+                        for (auto const &g : inst.pending_dirty.guards) {
+                            GuardDedupKey const gk{
+                                .addr = g.addr, .kind = g.kind, .slot = g.slot};
+                            auto const [git, inserted] =
+                                block_dirty.guard_index.emplace(
+                                    gk,
+                                    static_cast<uint32_t>(out_guards->size()));
+                            if (inserted) {
+                                out_guards->push_back(g);
+                                out_guards->back().dependent_txs.push_back(
+                                    static_cast<uint32_t>(node_idx));
+                            }
+                            else {
+                                auto &existing = (*out_guards)[git->second];
+                                existing.max_tx_idx = std::max(
+                                    existing.max_tx_idx, g.max_tx_idx);
+                                if (existing.dependent_txs.empty() ||
+                                    existing.dependent_txs.back() !=
+                                        static_cast<uint32_t>(node_idx)) {
+                                    existing.dependent_txs.push_back(
+                                        static_cast<uint32_t>(node_idx));
+                                }
+                            }
+                        }
+                    }
+                    if (slot_fp.touches_fee_recipient) {
+                        // Flushing deferred block fees at commit mutates every
+                        // fee recipient's balance (and meta if previously dead).
+                        auto const emit_fee_flush = [&](Address const &r) {
+                            slot_fp.writes.push_back(hash_account_key(r));
+                            slot_fp.writes.push_back(
+                                hash_acct_bal_exact_key(r));
+                            std::optional<Account> fee_acct;
+                            if (!inst.lookup_preblock_account(r, fee_acct) ||
+                                is_dead(fee_acct)) {
+                                inst.pending_dirty.meta_dirty_accts.push_back(
+                                    r);
+                            }
+                        };
+                        emit_fee_flush(env.fee_recipient);
+                        for (Address const &r : all_fee_recipients) {
+                            if (r != env.fee_recipient) {
+                                emit_fee_flush(r);
+                            }
+                        }
+                    }
+                    for (auto const &ws : inst.pending_dirty.written_slots) {
+                        block_dirty.dirty_slots.insert(ws);
+                    }
+                    for (auto const &wa :
+                         inst.pending_dirty.all_storage_written_accts) {
+                        block_dirty.all_storage_dirty_accts.insert(wa);
+                    }
+                    for (auto const &ma : inst.pending_dirty.meta_dirty_accts) {
+                        block_dirty.created_or_meta_dirty_accts.insert(ma);
+                    }
+                    for (auto const &da : inst.pending_dirty.debited_accts) {
+                        block_dirty.balance_debited_accts.insert(da);
+                    }
+                    if (inst.used_wildcard_storage) {
+                        ++cnt_wcard;
+                    }
+                    ++cnt_pred;
+                    if (is_plain_eoa) {
+                        ++cnt_eoa;
+                    }
+                    else if (inst.used_router_spec) {
+                        ++cnt_rspec;
+                    }
+                    else {
+                        ++cnt_tmpl;
+                    }
+                }
+            }
+
+            if (emit_epilogue_nodes) {
+                TxFootprint &wrap_fp = out_footprints[node_idx++];
+                wrap_fp.touches_fee_recipient = false;
+                wrap_fp.has_wildcard_storage = false;
+                if (sb.epilogue_is_barrier) {
+                    wrap_fp.infinite = true;
+                    wrap_fp.reads.clear();
+                    wrap_fp.writes.clear();
+                    block_dirty.has_prior_inf = true;
+                }
+                else {
+                    wrap_fp.infinite = false;
+                    acquire_vec(wrap_fp.reads, 0);
+                    acquire_vec(wrap_fp.writes, sb.withdrawals.size() * 2u);
+                    for (auto const &w : sb.withdrawals) {
+                        wrap_fp.writes.push_back(hash_account_key(w.recipient));
+                        wrap_fp.writes.push_back(
+                            hash_acct_bal_exact_key(w.recipient));
+                        if (env.is_fee_recipient(w.recipient)) {
+                            wrap_fp.touches_fee_recipient = true;
+                        }
+                        std::optional<Account> wa;
+                        if (!block_state.try_read_account_cached(
+                                w.recipient, wa) ||
+                            is_dead(wa)) {
+                            block_dirty.created_or_meta_dirty_accts.insert(
+                                w.recipient);
+                        }
+                    }
+                    if (wrap_fp.touches_fee_recipient) {
+                        for (Address const &r : all_fee_recipients) {
+                            wrap_fp.writes.push_back(hash_account_key(r));
+                            wrap_fp.writes.push_back(
+                                hash_acct_bal_exact_key(r));
+                            std::optional<Account> fa;
+                            if (!block_state.try_read_account_cached(r, fa) ||
+                                is_dead(fa)) {
+                                block_dirty.created_or_meta_dirty_accts.insert(
+                                    r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (stats != nullptr) {
+            auto const ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count());
+            stats->total_txs.fetch_add(total_txs, std::memory_order_relaxed);
+            stats->predicted_txs.fetch_add(cnt_pred, std::memory_order_relaxed);
+            stats->eoa_txs.fetch_add(cnt_eoa, std::memory_order_relaxed);
+            stats->template_txs.fetch_add(cnt_tmpl, std::memory_order_relaxed);
+            stats->router_spec_txs.fetch_add(
+                cnt_rspec, std::memory_order_relaxed);
+            stats->wildcard_txs.fetch_add(cnt_wcard, std::memory_order_relaxed);
+            stats->cache_miss_inf_txs.fetch_add(
+                cnt_cmiss, std::memory_order_relaxed);
+            stats->analysis_inf_txs.fetch_add(
+                cnt_ainf, std::memory_order_relaxed);
+            stats->analyze_ns.fetch_add(ns, std::memory_order_relaxed);
+        }
+    }
+} // namespace
+
 void instantiate_block_static_footprints(
     StaticSummaryStore const &store, BlockState const &block_state,
     BlockHeader const &header, BlockStaticEnv const &env,
@@ -8287,290 +8675,42 @@ void instantiate_block_static_footprints(
     std::vector<TxFootprint> &out_footprints, StaticFootprintStats *const stats,
     std::vector<PrestateGuard> *const out_guards)
 {
-    auto const t0 = std::chrono::steady_clock::now();
-    size_t const n = transactions.size();
-    if (out_guards != nullptr) {
-        out_guards->clear();
-    }
+    SuperblockSubBlockInput const single{
+        .header = &header,
+        .env = env,
+        .transactions = transactions,
+        .senders = senders,
+        .authorities = authorities,
+        .withdrawals = {},
+        .epilogue_is_barrier = false};
+    std::array<Address, 1> const single_fee{env.fee_recipient};
+    instantiate_subblocks_impl(
+        store,
+        block_state,
+        std::span<SuperblockSubBlockInput const>{&single, 1u},
+        /*emit_epilogue_nodes=*/false,
+        single_fee,
+        out_footprints,
+        stats,
+        out_guards);
+}
 
-    thread_local BlockDirtyTracker block_dirty{};
-    thread_local InstantiatorScratch inst_scratch{};
-    block_dirty.clear();
-
-    auto const recycle_vec = [&](std::vector<uint64_t> &v) {
-        if (v.capacity() > 0 && inst_scratch.recycled_u64_vecs.size() < 4096) {
-            v.clear();
-            inst_scratch.recycled_u64_vecs.push_back(std::move(v));
-        }
-    };
-    auto const acquire_vec = [&](std::vector<uint64_t> &v, size_t min_cap) {
-        v.clear();
-        if (v.capacity() == 0 && !inst_scratch.recycled_u64_vecs.empty()) {
-            v = std::move(inst_scratch.recycled_u64_vecs.back());
-            inst_scratch.recycled_u64_vecs.pop_back();
-            v.clear();
-        }
-        if (v.capacity() < min_cap) {
-            v.reserve(min_cap);
-        }
-    };
-    while (out_footprints.size() > n) {
-        recycle_vec(out_footprints.back().reads);
-        recycle_vec(out_footprints.back().writes);
-        out_footprints.pop_back();
-    }
-    if (out_footprints.size() < n) {
-        out_footprints.resize(n);
-    }
-
-    if (env.eip_7702_active) {
-        for (auto const &tx_auths : authorities) {
-            for (auto const &a : tx_auths) {
-                if (a.has_value()) {
-                    block_dirty.created_or_meta_dirty_accts.insert(*a);
-                }
-            }
-        }
-    }
-
-    uint64_t cnt_pred = 0;
-    uint64_t cnt_eoa = 0;
-    uint64_t cnt_tmpl = 0;
-    uint64_t cnt_rspec = 0;
-    uint64_t cnt_wcard = 0;
-    uint64_t cnt_cmiss = 0;
-    uint64_t cnt_ainf = 0;
-
-    for (size_t i = 0; i < n; ++i) {
-        auto const &tx = transactions[i];
-        Address const &sender = senders[i];
-        TxFootprint &slot_fp = out_footprints[i];
-        slot_fp.touches_fee_recipient = false;
-        slot_fp.has_wildcard_storage = false;
-
-        // Monad system tx, top-level contract creation, or EIP-7702 auth tx:
-        if ((env.is_monad_chain && sender == SYSTEM_SENDER) ||
-            !tx.to.has_value() || !tx.authorization_list.empty()) {
-            slot_fp.infinite = true;
-            slot_fp.reads.clear();
-            slot_fp.writes.clear();
-            block_dirty.has_prior_inf = true;
-            ++cnt_ainf;
-            continue;
-        }
-
-        slot_fp.infinite = false;
-        acquire_vec(slot_fp.reads, 12);
-        acquire_vec(slot_fp.writes, 8);
-
-        inst_scratch.clear_tx();
-        Instantiator inst{
-            .store = store,
-            .block_state = block_state,
-            .header = header,
-            .env = env,
-            .block_dirty = block_dirty,
-            .scratch = inst_scratch,
-            .fp = slot_fp,
-            .tx_index = static_cast<uint32_t>(i),
-            .allow_prestate_guards = (out_guards != nullptr)};
-
-        // 1. Sender always mutates nonce + balance -> ACCT_META + ACCT_BAL_EXACT
-        if (sender == env.fee_recipient) {
-            inst.fp.touches_fee_recipient = true;
-        }
-        inst.fp.writes.push_back(hash_account_key(sender));
-        inst.fp.writes.push_back(hash_acct_bal_exact_key(sender));
-        inst.pending_dirty.debited_accts.push_back(sender);
-
-        // 2. EIP-2930 access_list
-        for (auto const &ae : tx.access_list) {
-            if (inst.is_pure_precompile(ae.a) && ae.keys.empty()) {
-                continue;
-            }
-            if (env.eip_3651_active && ae.a == header.beneficiary &&
-                ae.keys.empty()) {
-                continue;
-            }
-            auto const ra = inst.resolve_account(ae.a);
-            inst.emit_meta_read(ae.a, ra);
-        }
-
-        // 3. Top-level recipient `*tx.to`
-        Address const &to = *tx.to;
-        bool is_plain_eoa = false;
-
-        if (to == staking::STAKING_CA && env.is_monad_chain) {
-            inst.mark_inf();
-        }
-        else if (inst.is_pure_precompile(to)) {
-            is_plain_eoa = true;
-            auto const to_ra = inst.resolve_account(to);
-            if (tx.value == 0) {
-                inst.emit_meta_read(to, to_ra);
-            }
-            else if (to_ra.status == Instantiator::AcctStatus::CacheMiss) {
-                inst.mark_inf(/*cache_miss=*/true);
-            }
-            else {
-                inst.emit_value_transfer(sender, to, to_ra, tx.value);
-            }
-        }
-        else {
-            auto const to_ra = inst.resolve_account(to);
-            if (to_ra.status == Instantiator::AcctStatus::CacheMiss) {
-                inst.mark_inf(/*cache_miss=*/true);
-            }
-            else if (
-                to_ra.status ==
-                Instantiator::AcctStatus::UnknownMaybeCreatedOrDestroyed) {
-                inst.mark_inf();
-            }
-            else {
-                // Account touch / value transfer on `to`
-                if (tx.value == 0) {
-                    if (to_ra.status == Instantiator::AcctStatus::KnownDead) {
-                        if (to == env.fee_recipient) {
-                            inst.fp.touches_fee_recipient = true;
-                        }
-                        inst.fp.writes.push_back(hash_account_key(to));
-                        inst.fp.writes.push_back(hash_acct_bal_exact_key(to));
-                    }
-                    else if (
-                        !(env.eip_3651_active && to == header.beneficiary &&
-                          (!to_ra.acct.has_value() ||
-                           to_ra.acct->code_hash == NULL_HASH))) {
-                        // Note: even on beneficiary EOA, pre_call's
-                        // transfer_balances(0) touches `to` -> enters current_
-                        // and original_!
-                        inst.emit_meta_read(to, to_ra);
-                    }
-                    else {
-                        inst.emit_meta_read(to, to_ra);
-                    }
-                }
-                else {
-                    inst.emit_value_transfer(sender, to, to_ra, tx.value);
-                }
-
-                if (to_ra.status == Instantiator::AcctStatus::KnownDead ||
-                    !to_ra.acct.has_value() ||
-                    to_ra.acct->code_hash == NULL_HASH) {
-                    is_plain_eoa = true;
-                }
-                else if (to_ra.contract == nullptr) {
-                    inst.mark_inf(/*cache_miss=*/true);
-                }
-                else {
-                    FrameCtx root_ctx{};
-                    root_ctx.self_addr = to;
-                    root_ctx.caller = sender;
-                    root_ctx.origin = sender;
-                    root_ctx.call_value = tx.value;
-                    root_ctx.calldata = SymCallDataView::from_raw(
-                        {tx.data.data(), tx.data.size()});
-                    root_ctx.depth = 0u;
-                    root_ctx.is_static = false;
-                    inst.execute_contract_frame(*to_ra.contract, root_ctx);
-                }
-            }
-            if (inst.fp.infinite &&
-                (inst.sload_cache_missed || inst.hit_cache_miss)) {
-                inst.hit_cache_miss = true;
-            }
-        }
-
-        if (slot_fp.infinite) {
-            if (inst.sload_cache_missed) {
-                inst.hit_cache_miss = true;
-            }
-            slot_fp.touches_fee_recipient = false;
-            slot_fp.has_wildcard_storage = false;
-            slot_fp.reads.clear();
-            slot_fp.writes.clear();
-            block_dirty.has_prior_inf = true;
-            if (inst.hit_cache_miss) {
-                ++cnt_cmiss;
-            }
-            else {
-                ++cnt_ainf;
-            }
-        }
-        else {
-            if (out_guards != nullptr) {
-                for (auto const &g : inst.pending_dirty.guards) {
-                    GuardDedupKey const gk{
-                        .addr = g.addr, .kind = g.kind, .slot = g.slot};
-                    auto const [git, inserted] = block_dirty.guard_index.emplace(
-                        gk, static_cast<uint32_t>(out_guards->size()));
-                    if (inserted) {
-                        out_guards->push_back(g);
-                    }
-                    else {
-                        auto &existing = (*out_guards)[git->second];
-                        existing.max_tx_idx =
-                            std::max(existing.max_tx_idx, g.max_tx_idx);
-                    }
-                }
-            }
-            if (slot_fp.touches_fee_recipient) {
-                // Flushing deferred block fees at commit mutates fee_recipient's
-                // balance (and existence/meta if fee_recipient was previously dead).
-                slot_fp.writes.push_back(hash_account_key(env.fee_recipient));
-                slot_fp.writes.push_back(
-                    hash_acct_bal_exact_key(env.fee_recipient));
-                std::optional<Account> fee_acct;
-                if (!inst.lookup_preblock_account(
-                        env.fee_recipient, fee_acct) ||
-                    is_dead(fee_acct)) {
-                    inst.pending_dirty.meta_dirty_accts.push_back(
-                        env.fee_recipient);
-                }
-            }
-            for (auto const &ws : inst.pending_dirty.written_slots) {
-                block_dirty.dirty_slots.insert(ws);
-            }
-            for (auto const &wa : inst.pending_dirty.all_storage_written_accts) {
-                block_dirty.all_storage_dirty_accts.insert(wa);
-            }
-            for (auto const &ma : inst.pending_dirty.meta_dirty_accts) {
-                block_dirty.created_or_meta_dirty_accts.insert(ma);
-            }
-            for (auto const &da : inst.pending_dirty.debited_accts) {
-                block_dirty.balance_debited_accts.insert(da);
-            }
-            if (inst.used_wildcard_storage) {
-                ++cnt_wcard;
-            }
-            ++cnt_pred;
-            if (is_plain_eoa) {
-                ++cnt_eoa;
-            }
-            else if (inst.used_router_spec) {
-                ++cnt_rspec;
-            }
-            else {
-                ++cnt_tmpl;
-            }
-        }
-    }
-
-    if (stats != nullptr) {
-        auto const ns = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - t0)
-                .count());
-        stats->total_txs.fetch_add(n, std::memory_order_relaxed);
-        stats->predicted_txs.fetch_add(cnt_pred, std::memory_order_relaxed);
-        stats->eoa_txs.fetch_add(cnt_eoa, std::memory_order_relaxed);
-        stats->template_txs.fetch_add(cnt_tmpl, std::memory_order_relaxed);
-        stats->router_spec_txs.fetch_add(cnt_rspec, std::memory_order_relaxed);
-        stats->wildcard_txs.fetch_add(cnt_wcard, std::memory_order_relaxed);
-        stats->cache_miss_inf_txs.fetch_add(
-            cnt_cmiss, std::memory_order_relaxed);
-        stats->analysis_inf_txs.fetch_add(cnt_ainf, std::memory_order_relaxed);
-        stats->analyze_ns.fetch_add(ns, std::memory_order_relaxed);
-    }
+void instantiate_superblock_static_footprints(
+    StaticSummaryStore const &store, BlockState const &block_state,
+    std::span<SuperblockSubBlockInput const> const subblocks,
+    std::span<Address const> const all_fee_recipients,
+    std::vector<TxFootprint> &out_footprints, StaticFootprintStats *const stats,
+    std::vector<PrestateGuard> *const out_guards)
+{
+    instantiate_subblocks_impl(
+        store,
+        block_state,
+        subblocks,
+        /*emit_epilogue_nodes=*/true,
+        all_fee_recipients,
+        out_footprints,
+        stats,
+        out_guards);
 }
 
 uint64_t verify_static_footprints_against_ideal(

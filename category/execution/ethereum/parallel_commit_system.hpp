@@ -20,6 +20,8 @@
 #include <category/core/config.hpp>
 #include <category/execution/ethereum/types/incarnation.hpp>
 
+#include <ankerl/unordered_dense.h>
+
 #include <boost/fiber/condition_variable.hpp>
 #include <boost/fiber/mutex.hpp>
 
@@ -187,6 +189,7 @@ struct PrestateGuard
     Incarnation expected_incarnation{0, 0};
     bytes32_t expected_hash_or_val{};
     bytes32_t slot{};
+    std::vector<uint32_t> dependent_txs{};
 };
 
 struct FeeSinkDeferralInfo
@@ -275,17 +278,23 @@ class ParallelCommitSystem final
     std::unique_ptr<DynTxState[]> dyn_state_{};
     std::unique_ptr<uint8_t[]> dyn_waiting_{};
     std::unique_ptr<uint8_t[]> dyn_promoted_{};
+    std::unique_ptr<uint8_t[]> dyn_demoted_{};
+    std::vector<uint8_t> guard_tripped_{};
+    ankerl::unordered_dense::map<Address, std::vector<uint32_t>>
+        guard_by_addr_{};
     std::vector<CompactFootprint> dyn_fps_{};
     std::atomic<uint32_t> dyn_committed_prefix_{0};
 
     [[nodiscard]] bool can_lock_or_commit_locked(uint32_t i) const noexcept;
     void wake_eligible_locked() noexcept;
+    void demote_guard_locked(uint32_t guard_idx, uint32_t committed_tx) noexcept;
 
     void init_from_views(
         std::span<TxFootprintView const> footprints,
         Address const &fee_recipient, bool strict_account_exec_gate,
         bool fee_recipient_initially_dead, bool fee_recipient_immortal_eoa,
-        bool enable_dynamic_promotion);
+        bool enable_dynamic_promotion,
+        std::span<Address const> extra_fee_recipients = {});
 
 public:
     struct DeferDagInitTag
@@ -304,7 +313,8 @@ public:
         bool fee_recipient_initially_dead = false,
         bool fee_recipient_immortal_eoa = true,
         std::span<PrestateGuard const> prestate_guards = {},
-        bool enable_dynamic_promotion = false);
+        bool enable_dynamic_promotion = false,
+        std::span<Address const> extra_fee_recipients = {});
 
     ParallelCommitSystem(
         uint32_t txn_count, std::span<TxFootprint const> footprints,
@@ -314,7 +324,8 @@ public:
         bool fee_recipient_initially_dead = false,
         bool fee_recipient_immortal_eoa = true,
         std::span<PrestateGuard const> prestate_guards = {},
-        bool enable_dynamic_promotion = false);
+        bool enable_dynamic_promotion = false,
+        std::span<Address const> extra_fee_recipients = {});
 
     ParallelCommitSystem(ParallelCommitSystem const &) = delete;
     ParallelCommitSystem &operator=(ParallelCommitSystem const &) = delete;
@@ -335,7 +346,8 @@ public:
         std::span<PrestateGuard const> prestate_guards,
         bool enable_dynamic_promotion,
         std::span<TxFootprintView const> live_verify_views = {},
-        StaticFootprintStats *live_verify_stats = nullptr);
+        StaticFootprintStats *live_verify_stats = nullptr,
+        std::span<Address const> extra_fee_recipients = {});
 
     void abort_deferred_init() noexcept;
 
@@ -350,6 +362,16 @@ public:
                std::atomic_ref<uint8_t const>(dyn_promoted_[i])
                        .load(std::memory_order_acquire) != 0u;
     }
+
+    [[nodiscard]] bool was_demoted(uint32_t const i) const noexcept
+    {
+        return dyn_demoted_ != nullptr &&
+               std::atomic_ref<uint8_t const>(dyn_demoted_[i])
+                       .load(std::memory_order_acquire) != 0u;
+    }
+
+    void demote_violated_guards_dynamic(
+        uint32_t committed_tx, BlockState const &block_state) noexcept;
 
     [[nodiscard]] bool resolve_and_wait_infinite(
         uint32_t i, BlockState const &block_state, State &state,

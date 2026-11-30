@@ -27,7 +27,7 @@ MONAD_NAMESPACE_BEGIN
 class BlockHashBuffer
 {
 public:
-    static constexpr unsigned N = 256;
+    static constexpr unsigned N = 512;
 
     virtual uint64_t n() const = 0;
     virtual bytes32_t const &get(uint64_t) const = 0;

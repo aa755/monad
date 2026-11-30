@@ -407,15 +407,31 @@ Receipt ExecuteTransaction<traits>::execute_final(
     auto const *const pcs = block_state_.parallel_commit_system();
     bool const live_verify = pcs != nullptr && pcs->live_verify_enabled();
     bool const had_fee_sink = state.original().contains(fee_sink);
-    FeeSinkDeferralInfo const fee_info =
+    FeeSinkDeferralInfo fee_info =
         (block_state_.footprint_writer() != nullptr || live_verify)
             ? evaluate_fee_sink_before_reward(
                   state,
                   fee_sink,
                   had_fee_sink,
-                  live_verify ? block_state_.fee_recipient_initially_dead()
-                              : block_state_.footprint_fee_initially_dead())
+                  live_verify
+                      ? block_state_.is_fee_recipient_initially_dead(fee_sink)
+                      : block_state_.footprint_fee_initially_dead())
             : FeeSinkDeferralInfo{};
+    if (MONAD_UNLIKELY(
+            live_verify && block_state_.has_multi_fee_recipients())) {
+        for (Address const &r : block_state_.multi_fee_recipients()) {
+            if (r != fee_sink && state.original().contains(r)) {
+                auto const r_info = evaluate_fee_sink_before_reward(
+                    state,
+                    r,
+                    true,
+                    block_state_.is_fee_recipient_initially_dead(r));
+                if (!r_info.can_defer) {
+                    fee_info.can_defer = false;
+                }
+            }
+        }
+    }
 
     bool const defer_fee_now =
         block_state_.parallel_fee_enabled() &&
@@ -425,7 +441,7 @@ Receipt ExecuteTransaction<traits>::execute_final(
     uint256_t const reward = calculate_txn_award<traits>(
         tx_, header_.base_fee_per_gas.value_or(0), gas_used);
     if (defer_fee_now) {
-        block_state_.record_deferred_fee(i_, reward);
+        block_state_.record_deferred_fee(i_, reward, fee_sink, header_.number);
     }
     else {
         if (block_state_.parallel_fee_enabled()) {
@@ -589,18 +605,30 @@ Result<Receipt> ExecuteTransaction<traits>::operator()()
                 if (auto const *const pcs =
                         block_state_.parallel_commit_system();
                     MONAD_UNLIKELY(pcs != nullptr && pcs->live_verify_enabled())) {
-                    bool const had_fee =
-                        state.original().contains(block_state_.fee_recipient());
+                    Address const fee_sink =
+                        traits::mip_11_active()
+                            ? staking::PRIORITY_FEE_DIST_ADDRESS
+                            : header_.beneficiary;
+                    bool had_fee = state.original().contains(fee_sink);
+                    if (!had_fee && block_state_.has_multi_fee_recipients()) {
+                        for (Address const &r :
+                             block_state_.multi_fee_recipients()) {
+                            if (state.original().contains(r)) {
+                                had_fee = true;
+                                break;
+                            }
+                        }
+                    }
                     pcs->verify_committed_tx_state(
                         header_.number,
                         static_cast<uint32_t>(i_),
                         tx_,
                         state,
-                        block_state_.fee_recipient(),
+                        fee_sink,
                         FeeSinkDeferralInfo{
                             .can_defer = !had_fee,
                             .modified_before_fee = had_fee},
-                        had_fee,
+                        state.original().contains(fee_sink),
                         /*merged=*/false);
                 }
                 return std::move(result.error());
@@ -654,18 +682,30 @@ Result<Receipt> ExecuteTransaction<traits>::operator()()
             }
             if (auto const *const pcs = block_state_.parallel_commit_system();
                 MONAD_UNLIKELY(pcs != nullptr && pcs->live_verify_enabled())) {
-                bool const had_fee =
-                    state.original().contains(block_state_.fee_recipient());
+                Address const fee_sink =
+                    traits::mip_11_active()
+                        ? staking::PRIORITY_FEE_DIST_ADDRESS
+                        : header_.beneficiary;
+                bool had_fee = state.original().contains(fee_sink);
+                if (!had_fee && block_state_.has_multi_fee_recipients()) {
+                    for (Address const &r :
+                         block_state_.multi_fee_recipients()) {
+                        if (state.original().contains(r)) {
+                            had_fee = true;
+                            break;
+                        }
+                    }
+                }
                 pcs->verify_committed_tx_state(
                     header_.number,
                     static_cast<uint32_t>(i_),
                     tx_,
                     state,
-                    block_state_.fee_recipient(),
+                    fee_sink,
                     FeeSinkDeferralInfo{
                         .can_defer = !had_fee,
                         .modified_before_fee = had_fee},
-                    had_fee,
+                    state.original().contains(fee_sink),
                     /*merged=*/false);
             }
             return std::move(result.error());

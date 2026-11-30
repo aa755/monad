@@ -67,6 +67,20 @@ Result<std::vector<Receipt>> execute_block(
     ChainContext<traits> const &chain_ctx, ExecutionEventRecorder *,
     bool trace_transfers = false);
 
+template <Traits traits>
+Result<std::vector<Receipt>> execute_superblock(
+    Chain const &, std::span<Block const> blocks,
+    std::span<std::vector<Address> const> all_senders,
+    std::span<std::vector<std::vector<std::optional<Address>>> const>
+        all_authorities,
+    BlockState &, BlockHashBuffer const &, fiber::FiberGroup &, BlockMetrics &,
+    std::span<std::vector<std::unique_ptr<CallTracerBase>>> all_call_tracers,
+    std::span<std::vector<std::unique_ptr<trace::StateTracer>>>
+        all_state_tracers,
+    trace::StateTracer &system_call_state_tracer,
+    ChainContext<traits> const &chain_ctx, ExecutionEventRecorder *,
+    bool trace_transfers = false);
+
 std::vector<std::optional<Address>>
 recover_senders(std::span<Transaction const>, fiber::PriorityPool &);
 
