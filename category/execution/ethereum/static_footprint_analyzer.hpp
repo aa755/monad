@@ -48,7 +48,10 @@ enum class StaticAnalysisMode : uint8_t
 {
     Phase1Base = 0,
     Phase1Routers = 1,
+    V7 = 2,
 };
+
+struct PeCodeArtifact;
 
 inline constexpr uint16_t STATIC_EXPR_INVALID = 0xFFFFu;
 
@@ -274,6 +277,11 @@ class StaticSummaryStore final
         bytes32_t, std::shared_ptr<StaticContractSummary const>, Bytes32Hash>
         dynamic_cache_{};
 
+    mutable std::shared_mutex pe_ir_mutex_{};
+    mutable ankerl::unordered_dense::map<
+        bytes32_t, std::shared_ptr<PeCodeArtifact const>, Bytes32Hash>
+        pe_ir_cache_{};
+
     mutable std::mutex async_mutex_{};
     mutable std::condition_variable async_cv_{};
     mutable std::vector<std::pair<bytes32_t, std::vector<uint8_t>>>
@@ -301,6 +309,28 @@ public:
     {
         return mode_;
     }
+
+    void set_mode(StaticAnalysisMode const mode) noexcept
+    {
+        mode_ = mode;
+    }
+
+    [[nodiscard]] bool abstract_pe_enabled() const noexcept
+    {
+        return mode_ == StaticAnalysisMode::V7;
+    }
+
+    [[nodiscard]] uint64_t store_id() const noexcept
+    {
+        return store_id_;
+    }
+
+    [[nodiscard]] std::shared_ptr<PeCodeArtifact const>
+    find_pe_artifact(bytes32_t const &code_hash) const;
+
+    [[nodiscard]] std::shared_ptr<PeCodeArtifact const>
+    find_or_build_pe_artifact(
+        bytes32_t const &code_hash, std::span<uint8_t const> bytecode) const;
 
     [[nodiscard]] bool has_async_workers() const noexcept
     {
@@ -343,6 +373,7 @@ struct StaticFootprintStats
     std::atomic<uint64_t> eoa_txs{0};
     std::atomic<uint64_t> template_txs{0};
     std::atomic<uint64_t> router_spec_txs{0};
+    std::atomic<uint64_t> pe_txs{0};
     std::atomic<uint64_t> wildcard_txs{0};
     std::atomic<uint64_t> cache_miss_inf_txs{0};
     std::atomic<uint64_t> analysis_inf_txs{0};
@@ -358,6 +389,7 @@ struct StaticFootprintStats
         eoa_txs.store(0, std::memory_order_relaxed);
         template_txs.store(0, std::memory_order_relaxed);
         router_spec_txs.store(0, std::memory_order_relaxed);
+        pe_txs.store(0, std::memory_order_relaxed);
         wildcard_txs.store(0, std::memory_order_relaxed);
         cache_miss_inf_txs.store(0, std::memory_order_relaxed);
         analysis_inf_txs.store(0, std::memory_order_relaxed);

@@ -635,6 +635,11 @@ Result<Receipt> ExecuteTransaction<traits>::operator()()
             }
             auto const receipt = execute_final(state, result.value());
             block_state_.merge(state);
+            if (auto *const pcs = block_state_.parallel_commit_system();
+                pcs != nullptr) {
+                pcs->check_and_demote_guards_after_merge(
+                    static_cast<uint32_t>(i_), state, block_state_);
+            }
             if (block_state_.parallel_fee_enabled()) {
                 auto const *const pcs = block_state_.parallel_commit_system();
                 bool const synced =
@@ -712,6 +717,11 @@ Result<Receipt> ExecuteTransaction<traits>::operator()()
         }
         auto const receipt = execute_final(state, result.value());
         block_state_.merge(state);
+        if (auto *const pcs = block_state_.parallel_commit_system();
+            pcs != nullptr) {
+            pcs->check_and_demote_guards_after_merge(
+                static_cast<uint32_t>(i_), state, block_state_);
+        }
         if (block_state_.parallel_fee_enabled()) {
             auto const *const pcs = block_state_.parallel_commit_system();
             bool const synced =

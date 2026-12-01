@@ -290,13 +290,32 @@ Result<std::vector<Receipt>> execute_block_transactions(
                         need = true;
                     }
                 }
-                else if (
-                    !pcfg.static_summaries->has_async_workers() &&
-                    tmp.has_value() && tmp->code_hash != NULL_HASH &&
-                    pcfg.static_summaries->find(tmp->code_hash) == nullptr &&
-                    block_state.try_find_intercode_cached(tmp->code_hash) ==
-                        nullptr) {
-                    need = true;
+                else if (tmp.has_value() && tmp->code_hash != NULL_HASH) {
+                    auto const *const cs =
+                        pcfg.static_summaries->find(tmp->code_hash);
+                    if (cs == nullptr) {
+                        if (!pcfg.static_summaries->has_async_workers() &&
+                            block_state.try_find_intercode_cached(
+                                tmp->code_hash) == nullptr) {
+                            need = true;
+                        }
+                    }
+                    else if (
+                        pcfg.static_summaries->abstract_pe_enabled() &&
+                        pcfg.static_summaries->find_pe_artifact(
+                            tmp->code_hash) == nullptr &&
+                        block_state.try_find_intercode_cached(tmp->code_hash) ==
+                            nullptr) {
+                        auto const &td = transactions[i].data;
+                        bool const sel_inf =
+                            (td.size() >= 1u && td.size() < 4u) ||
+                            cs->summaries[cs->lookup_calldata_idx(
+                                              {td.data(), td.size()})]
+                                .is_infinite;
+                        if (sel_inf) {
+                            need = true;
+                        }
+                    }
                 }
                 if (need) {
                     bool dup = false;
@@ -440,11 +459,21 @@ Result<std::vector<Receipt>> execute_block_transactions(
                          summaries = pcfg.static_summaries,
                          &prewarm_latch]() {
                             auto const acct = block_state.read_account(addr);
-                            if (!summaries->has_async_workers() &&
-                                acct.has_value() &&
-                                acct->code_hash != NULL_HASH &&
-                                summaries->find(acct->code_hash) == nullptr) {
-                                (void)block_state.read_code(acct->code_hash);
+                            if (acct.has_value() &&
+                                acct->code_hash != NULL_HASH) {
+                                bool const need_sum =
+                                    !summaries->has_async_workers() &&
+                                    summaries->find(acct->code_hash) == nullptr;
+                                bool const need_pe =
+                                    summaries->abstract_pe_enabled() &&
+                                    summaries->find_pe_artifact(
+                                        acct->code_hash) == nullptr;
+                                if ((need_sum || need_pe) &&
+                                    block_state.try_find_intercode_cached(
+                                        acct->code_hash) == nullptr) {
+                                    (void)block_state.read_code(
+                                        acct->code_hash);
+                                }
                             }
                             prewarm_latch.count_down();
                         });
@@ -524,11 +553,20 @@ Result<std::vector<Receipt>> execute_block_transactions(
                      summaries = pcfg.static_summaries,
                      &pipeline_prewarm_latch]() {
                         auto const acct = block_state.read_account(addr);
-                        if (!summaries->has_async_workers() &&
-                            acct.has_value() &&
-                            acct->code_hash != NULL_HASH &&
-                            summaries->find(acct->code_hash) == nullptr) {
-                            (void)block_state.read_code(acct->code_hash);
+                        if (acct.has_value() &&
+                            acct->code_hash != NULL_HASH) {
+                            bool const need_sum =
+                                !summaries->has_async_workers() &&
+                                summaries->find(acct->code_hash) == nullptr;
+                            bool const need_pe =
+                                summaries->abstract_pe_enabled() &&
+                                summaries->find_pe_artifact(acct->code_hash) ==
+                                    nullptr;
+                            if ((need_sum || need_pe) &&
+                                block_state.try_find_intercode_cached(
+                                    acct->code_hash) == nullptr) {
+                                (void)block_state.read_code(acct->code_hash);
+                            }
                         }
                         pipeline_prewarm_latch.count_down();
                     });
@@ -635,30 +673,13 @@ Result<std::vector<Receipt>> execute_block_transactions(
                     ctx->pcs->wait_for_commit_ready(i);
                     ctx->exceptions[i] = current_exception;
                 }
-                else if (!ctx->pcs->serial_fallback_active()) {
-                    if (ctx->pcs->dynamic_mode()) {
-                        if ((ctx->pcs->is_infinite_tx(i) &&
-                             !ctx->pcs->was_promoted(i)) ||
-                            ctx->pcs->was_demoted(i)) {
-                            ctx->pcs->demote_violated_guards_dynamic(
-                                i, ctx->block_state);
-                        }
-                        if (!ctx->block_state.fee_recipient_immortal_eoa() &&
-                            ctx->pcs->must_sync_fee_recipient(i) &&
-                            MONAD_UNLIKELY(
-                                is_dead(ctx->block_state.read_account(
-                                    ctx->block_state.fee_recipient())))) {
-                            ctx->pcs->activate_serial_fallback(i + 1u);
-                        }
-                    }
-                    else if (
-                        ctx->pcs->is_infinite_tx(i) &&
-                        !ctx->pcs->was_promoted(i) &&
-                        !ctx->pcs->prestate_guards().empty() &&
-                        MONAD_UNLIKELY(!ctx->block_state.check_prestate_guards(
-                            i, ctx->pcs->prestate_guards()))) {
-                        ctx->pcs->activate_serial_fallback(i + 1u);
-                    }
+                else if (
+                    !ctx->pcs->serial_fallback_active() &&
+                    !ctx->block_state.fee_recipient_immortal_eoa() &&
+                    ctx->pcs->must_sync_fee_recipient(i) &&
+                    MONAD_UNLIKELY(is_dead(ctx->block_state.read_account(
+                        ctx->block_state.fee_recipient())))) {
+                    ctx->pcs->activate_serial_fallback(i + 1u);
                 }
                 ctx->pcs->on_tx_committed(i);
                 ctx->latch->count_down();
@@ -764,6 +785,8 @@ Result<std::vector<Receipt>> execute_block_transactions(
             pcs.fee_sync_txs(), std::memory_order_relaxed);
         pcfg.promoted_inf_txs.fetch_add(
             pcs.promoted_inf_txs(), std::memory_order_relaxed);
+        pcfg.demoted_txs.fetch_add(
+            pcs.demoted_txs(), std::memory_order_relaxed);
         pcfg.dag_build_ns.fetch_add(dag_ns, std::memory_order_relaxed);
         if (pcs.serial_fallback_active()) {
             pcfg.serial_fallback_blocks.fetch_add(
@@ -1187,13 +1210,31 @@ Result<std::vector<Receipt>> execute_superblock(
                         need = true;
                     }
                 }
-                else if (
-                    !pcfg.static_summaries->has_async_workers() &&
-                    tmp.has_value() && tmp->code_hash != NULL_HASH &&
-                    pcfg.static_summaries->find(tmp->code_hash) == nullptr &&
-                    block_state.try_find_intercode_cached(tmp->code_hash) ==
-                        nullptr) {
-                    need = true;
+                else if (tmp.has_value() && tmp->code_hash != NULL_HASH) {
+                    auto const *const cs =
+                        pcfg.static_summaries->find(tmp->code_hash);
+                    if (cs == nullptr) {
+                        if (!pcfg.static_summaries->has_async_workers() &&
+                            block_state.try_find_intercode_cached(
+                                tmp->code_hash) == nullptr) {
+                            need = true;
+                        }
+                    }
+                    else if (
+                        pcfg.static_summaries->abstract_pe_enabled() &&
+                        pcfg.static_summaries->find_pe_artifact(
+                            tmp->code_hash) == nullptr &&
+                        block_state.try_find_intercode_cached(tmp->code_hash) ==
+                            nullptr) {
+                        bool const sel_inf =
+                            (tx.data.size() >= 1u && tx.data.size() < 4u) ||
+                            cs->summaries[cs->lookup_calldata_idx(
+                                              {tx.data.data(), tx.data.size()})]
+                                .is_infinite;
+                        if (sel_inf) {
+                            need = true;
+                        }
+                    }
                 }
                 if (need) {
                     cold_seen.insert(to);
@@ -1404,11 +1445,21 @@ Result<std::vector<Receipt>> execute_superblock(
                          summaries = pcfg.static_summaries,
                          &prewarm_latch]() {
                             auto const acct = block_state.read_account(addr);
-                            if (!summaries->has_async_workers() &&
-                                acct.has_value() &&
-                                acct->code_hash != NULL_HASH &&
-                                summaries->find(acct->code_hash) == nullptr) {
-                                (void)block_state.read_code(acct->code_hash);
+                            if (acct.has_value() &&
+                                acct->code_hash != NULL_HASH) {
+                                bool const need_sum =
+                                    !summaries->has_async_workers() &&
+                                    summaries->find(acct->code_hash) == nullptr;
+                                bool const need_pe =
+                                    summaries->abstract_pe_enabled() &&
+                                    summaries->find_pe_artifact(
+                                        acct->code_hash) == nullptr;
+                                if ((need_sum || need_pe) &&
+                                    block_state.try_find_intercode_cached(
+                                        acct->code_hash) == nullptr) {
+                                    (void)block_state.read_code(
+                                        acct->code_hash);
+                                }
                             }
                             prewarm_latch.count_down();
                         });
@@ -1482,11 +1533,20 @@ Result<std::vector<Receipt>> execute_superblock(
                      summaries = pcfg.static_summaries,
                      &pipeline_prewarm_latch]() {
                         auto const acct = block_state.read_account(addr);
-                        if (!summaries->has_async_workers() &&
-                            acct.has_value() &&
-                            acct->code_hash != NULL_HASH &&
-                            summaries->find(acct->code_hash) == nullptr) {
-                            (void)block_state.read_code(acct->code_hash);
+                        if (acct.has_value() &&
+                            acct->code_hash != NULL_HASH) {
+                            bool const need_sum =
+                                !summaries->has_async_workers() &&
+                                summaries->find(acct->code_hash) == nullptr;
+                            bool const need_pe =
+                                summaries->abstract_pe_enabled() &&
+                                summaries->find_pe_artifact(acct->code_hash) ==
+                                    nullptr;
+                            if ((need_sum || need_pe) &&
+                                block_state.try_find_intercode_cached(
+                                    acct->code_hash) == nullptr) {
+                                (void)block_state.read_code(acct->code_hash);
+                            }
                         }
                         pipeline_prewarm_latch.count_down();
                     });
@@ -1562,6 +1622,8 @@ Result<std::vector<Receipt>> execute_superblock(
                             ctx->block_state.can_merge(state),
                             "superblock epilogue block state cannot be merged");
                         ctx->block_state.merge(state);
+                        ctx->pcs->check_and_demote_guards_after_merge(
+                            g, state, ctx->block_state);
                         if (ctx->pcs->must_sync_fee_recipient(g)) {
                             ctx->block_state.mark_fee_flushed_through(g + 1u);
                         }
@@ -1616,33 +1678,17 @@ Result<std::vector<Receipt>> execute_superblock(
                     ctx->pcs->wait_for_commit_ready(g);
                     ctx->exceptions[g] = current_exception;
                 }
-                else if (!ctx->pcs->serial_fallback_active()) {
-                    if (ctx->pcs->dynamic_mode()) {
-                        if ((ctx->pcs->is_infinite_tx(g) &&
-                             !ctx->pcs->was_promoted(g)) ||
-                            ctx->pcs->was_demoted(g)) {
-                            ctx->pcs->demote_violated_guards_dynamic(
-                                g, ctx->block_state);
+                else if (
+                    !ctx->pcs->serial_fallback_active() &&
+                    !ctx->block_state.fee_recipient_immortal_eoa() &&
+                    ctx->pcs->must_sync_fee_recipient(g)) {
+                    for (Address const &r :
+                         ctx->block_state.multi_fee_recipients()) {
+                        if (MONAD_UNLIKELY(
+                                is_dead(ctx->block_state.read_account(r)))) {
+                            ctx->pcs->activate_serial_fallback(g + 1u);
+                            break;
                         }
-                        if (!ctx->block_state.fee_recipient_immortal_eoa() &&
-                            ctx->pcs->must_sync_fee_recipient(g)) {
-                            for (Address const &r :
-                                 ctx->block_state.multi_fee_recipients()) {
-                                if (MONAD_UNLIKELY(is_dead(
-                                        ctx->block_state.read_account(r)))) {
-                                    ctx->pcs->activate_serial_fallback(g + 1u);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    else if (
-                        ctx->pcs->is_infinite_tx(g) &&
-                        !ctx->pcs->was_promoted(g) &&
-                        !ctx->pcs->prestate_guards().empty() &&
-                        MONAD_UNLIKELY(!ctx->block_state.check_prestate_guards(
-                            g, ctx->pcs->prestate_guards()))) {
-                        ctx->pcs->activate_serial_fallback(g + 1u);
                     }
                 }
                 ctx->pcs->on_tx_committed(g);
@@ -1746,6 +1792,8 @@ Result<std::vector<Receipt>> execute_superblock(
             pcs.fee_sync_txs(), std::memory_order_relaxed);
         pcfg.promoted_inf_txs.fetch_add(
             pcs.promoted_inf_txs(), std::memory_order_relaxed);
+        pcfg.demoted_txs.fetch_add(
+            pcs.demoted_txs(), std::memory_order_relaxed);
         pcfg.dag_build_ns.fetch_add(dag_ns, std::memory_order_relaxed);
         if (pcs.serial_fallback_active()) {
             pcfg.serial_fallback_blocks.fetch_add(

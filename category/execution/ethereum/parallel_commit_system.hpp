@@ -272,7 +272,14 @@ class ParallelCommitSystem final
     std::span<TxFootprintView const> live_verify_views_{};
     StaticFootprintStats *live_verify_stats_{nullptr};
 
-    // Dynamic speculative promotion state (active when dynamic_mode_ == true):
+    // Dynamic speculative promotion & per-tx PrestateGuard demotion state:
+    struct BarrierWaitNode
+    {
+        uint32_t tx{0};
+        bool woken{false};
+        boost::fibers::condition_variable cv{};
+    };
+
     mutable boost::fibers::mutex dyn_mtx_{};
     std::unique_ptr<boost::fibers::condition_variable[]> dyn_cvs_{};
     std::unique_ptr<DynTxState[]> dyn_state_{};
@@ -285,9 +292,21 @@ class ParallelCommitSystem final
     std::vector<CompactFootprint> dyn_fps_{};
     std::atomic<uint32_t> dyn_committed_prefix_{0};
 
+    // Static-DAG per-tx PrestateGuard demotion (lock-free fast path when
+    // next_demoted_barrier_ == UINT32_MAX):
+    std::atomic<bool> has_any_demoted_{false};
+    std::atomic<uint32_t> next_demoted_barrier_{UINT32_MAX};
+    std::atomic<uint32_t> demoted_txs_{0};
+    mutable boost::fibers::mutex demote_mtx_{};
+    uint32_t static_committed_prefix_{0};
+    std::vector<uint8_t> static_committed_{};
+    std::vector<uint32_t> demoted_barriers_{};
+    std::vector<BarrierWaitNode *> barrier_waiters_{};
+
     [[nodiscard]] bool can_lock_or_commit_locked(uint32_t i) const noexcept;
     void wake_eligible_locked() noexcept;
     void demote_guard_locked(uint32_t guard_idx, uint32_t committed_tx) noexcept;
+    void wait_for_demoted_barrier(uint32_t i) noexcept;
 
     void init_from_views(
         std::span<TxFootprintView const> footprints,
@@ -373,6 +392,10 @@ public:
     void demote_violated_guards_dynamic(
         uint32_t committed_tx, BlockState const &block_state) noexcept;
 
+    void check_and_demote_guards_after_merge(
+        uint32_t committed_tx, State const &state,
+        BlockState const &block_state) noexcept;
+
     [[nodiscard]] bool resolve_and_wait_infinite(
         uint32_t i, BlockState const &block_state, State &state,
         Address const &sender, Address const &fee_sink, bool exec_succeeded);
@@ -381,6 +404,10 @@ public:
     {
         if (dynamic_mode_) {
             return dyn_committed_prefix_.load(std::memory_order_acquire) == i;
+        }
+        if (MONAD_UNLIKELY(
+                next_demoted_barrier_.load(std::memory_order_acquire) <= i)) {
+            return false;
         }
         if (serial_fallback_.load(std::memory_order_acquire)) {
             uint32_t const cur = serial_cursor_.load(std::memory_order_acquire);
@@ -485,6 +512,11 @@ public:
         return promoted_inf_txs_.load(std::memory_order_relaxed);
     }
 
+    [[nodiscard]] uint32_t demoted_txs() const noexcept
+    {
+        return demoted_txs_.load(std::memory_order_relaxed);
+    }
+
     [[nodiscard]] uint64_t total_edges() const noexcept
     {
         return total_edges_;
@@ -582,6 +614,7 @@ struct ParallelCommitRuntimeConfig
     std::atomic<uint64_t> total_exec_dag_edges{0};
     std::atomic<uint64_t> fee_sync_txs{0};
     std::atomic<uint64_t> promoted_inf_txs{0};
+    std::atomic<uint64_t> demoted_txs{0};
     std::atomic<uint64_t> dag_build_ns{0};
     std::atomic<uint64_t> serial_fallback_blocks{0};
 
@@ -595,6 +628,7 @@ struct ParallelCommitRuntimeConfig
         total_exec_dag_edges.store(0, std::memory_order_relaxed);
         fee_sync_txs.store(0, std::memory_order_relaxed);
         promoted_inf_txs.store(0, std::memory_order_relaxed);
+        demoted_txs.store(0, std::memory_order_relaxed);
         dag_build_ns.store(0, std::memory_order_relaxed);
         serial_fallback_blocks.store(0, std::memory_order_relaxed);
     }

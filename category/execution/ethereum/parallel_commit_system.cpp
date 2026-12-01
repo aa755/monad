@@ -673,6 +673,16 @@ void ParallelCommitSystem::init_from_views(
             std::make_unique_for_overwrite<uint64_t[]>(txn_count);
     }
 
+    if (!prestate_guards_.empty()) {
+        dyn_demoted_ = std::make_unique<uint8_t[]>(txn_count);
+        guard_tripped_.assign(prestate_guards_.size(), 0u);
+        guard_by_addr_.clear();
+        guard_by_addr_.reserve(prestate_guards_.size());
+        for (uint32_t gi = 0; gi < prestate_guards_.size(); ++gi) {
+            guard_by_addr_[prestate_guards_[gi].addr].push_back(gi);
+        }
+    }
+
     thread_local DagScratch sc{};
     sc.key_map.clear();
     if (sc.key_map.bucket_count() < static_cast<size_t>(txn_count) * 8u) {
@@ -975,6 +985,14 @@ void ParallelCommitSystem::activate_serial_fallback(
         }
         slot.cv.notify_one();
     }
+    if (has_any_demoted_.load(std::memory_order_acquire)) {
+        std::lock_guard<boost::fibers::mutex> const lk{demote_mtx_};
+        for (BarrierWaitNode *const w : barrier_waiters_) {
+            w->woken = true;
+            w->cv.notify_one();
+        }
+        barrier_waiters_.clear();
+    }
 }
 
 bool ParallelCommitSystem::can_lock_or_commit_locked(
@@ -1095,6 +1113,7 @@ void ParallelCommitSystem::demote_guard_locked(
                 .store(1u, std::memory_order_release);
             std::atomic_ref<uint8_t>(dyn_demoted_[k])
                 .store(1u, std::memory_order_release);
+            demoted_txs_.fetch_add(1u, std::memory_order_relaxed);
         }
     }
 }
@@ -1127,6 +1146,131 @@ void ParallelCommitSystem::demote_violated_guards_dynamic(
     std::lock_guard<boost::fibers::mutex> const lk{dyn_mtx_};
     for (uint32_t const gi : tripped) {
         demote_guard_locked(gi, committed_tx);
+    }
+}
+
+void ParallelCommitSystem::check_and_demote_guards_after_merge(
+    uint32_t const committed_tx, State const &state,
+    BlockState const &block_state) noexcept
+{
+    if (guard_by_addr_.empty() ||
+        serial_fallback_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!((is_infinite_tx(committed_tx) && !was_promoted(committed_tx)) ||
+          was_demoted(committed_tx))) {
+        return;
+    }
+
+    std::vector<uint32_t> tripped{};
+    auto const check_addr = [&](Address const &addr) {
+        auto const git = guard_by_addr_.find(addr);
+        if (git == guard_by_addr_.end()) {
+            return;
+        }
+        for (uint32_t const gi : git->second) {
+            if (std::atomic_ref<uint8_t const>(guard_tripped_[gi])
+                    .load(std::memory_order_relaxed) != 0u) {
+                continue;
+            }
+            auto const &g = prestate_guards_[gi];
+            if (g.max_tx_idx <= committed_tx) {
+                continue;
+            }
+            if (!block_state.check_prestate_guards(
+                    committed_tx, std::span<PrestateGuard const>{&g, 1u})) {
+                tripped.push_back(gi);
+            }
+        }
+    };
+
+    for (auto const &[addr, _] : state.current()) {
+        check_addr(addr);
+    }
+    if (must_sync_fee_recipient(committed_tx)) {
+        if (block_state.has_multi_fee_recipients()) {
+            for (Address const &r : block_state.multi_fee_recipients()) {
+                check_addr(r);
+            }
+        }
+        else if (block_state.parallel_fee_enabled()) {
+            check_addr(block_state.fee_recipient());
+        }
+    }
+
+    if (tripped.empty()) {
+        return;
+    }
+    if (tripped.size() > 1u) {
+        std::sort(tripped.begin(), tripped.end());
+        tripped.erase(std::unique(tripped.begin(), tripped.end()), tripped.end());
+    }
+
+    if (dynamic_mode_) {
+        std::lock_guard<boost::fibers::mutex> const lk{dyn_mtx_};
+        for (uint32_t const gi : tripped) {
+            demote_guard_locked(gi, committed_tx);
+        }
+        return;
+    }
+
+    for (uint32_t const gi : tripped) {
+        if (prestate_guards_[gi].dependent_txs.empty()) {
+            activate_serial_fallback(committed_tx + 1u);
+            return;
+        }
+    }
+
+    std::lock_guard<boost::fibers::mutex> const lk{demote_mtx_};
+    if (serial_fallback_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (!has_any_demoted_.load(std::memory_order_relaxed)) {
+        static_committed_.assign(txn_count_, 0u);
+        static_committed_prefix_ = committed_tx;
+        has_any_demoted_.store(true, std::memory_order_release);
+    }
+    bool added_any = false;
+    for (uint32_t const gi : tripped) {
+        if (guard_tripped_[gi] != 0u) {
+            continue;
+        }
+        guard_tripped_[gi] = 1u;
+        for (uint32_t const k : prestate_guards_[gi].dependent_txs) {
+            if (k > committed_tx && k < txn_count_ &&
+                is_infinite_tx_[k] == 0u && dyn_demoted_[k] == 0u) {
+                std::atomic_ref<uint8_t>(dyn_demoted_[k])
+                    .store(1u, std::memory_order_release);
+                std::atomic_ref<uint8_t>(must_sync_fee_recipient_[k])
+                    .store(1u, std::memory_order_release);
+                demoted_barriers_.push_back(k);
+                demoted_txs_.fetch_add(1u, std::memory_order_relaxed);
+                added_any = true;
+            }
+        }
+    }
+    if (added_any) {
+        std::sort(demoted_barriers_.begin(), demoted_barriers_.end());
+        next_demoted_barrier_.store(
+            demoted_barriers_.front(), std::memory_order_release);
+    }
+}
+
+void ParallelCommitSystem::wait_for_demoted_barrier(uint32_t const i) noexcept
+{
+    std::unique_lock<boost::fibers::mutex> lk{demote_mtx_};
+    for (;;) {
+        if (serial_fallback_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        uint32_t const nb =
+            next_demoted_barrier_.load(std::memory_order_relaxed);
+        if (i < nb || (i == nb && static_committed_prefix_ == i)) {
+            return;
+        }
+        BarrierWaitNode node{.tx = i};
+        barrier_waiters_.push_back(&node);
+        node.cv.wait(lk, [&] { return node.woken; });
     }
 }
 
@@ -1772,6 +1916,10 @@ void ParallelCommitSystem::wait_for_commit_ready(uint32_t const i) noexcept
             });
         }
     }
+    if (MONAD_UNLIKELY(
+            next_demoted_barrier_.load(std::memory_order_acquire) <= i)) {
+        wait_for_demoted_barrier(i);
+    }
     if (MONAD_UNLIKELY(serial_fallback_.load(std::memory_order_acquire))) {
         if (serial_cursor_.load(std::memory_order_acquire) != i) {
             auto &slot = commit_waiters_[i];
@@ -1811,6 +1959,36 @@ void ParallelCommitSystem::on_tx_committed(uint32_t const i) noexcept
         dyn_state_[i] = DynTxState::Committed;
         wake_eligible_locked();
         return;
+    }
+    if (MONAD_UNLIKELY(has_any_demoted_.load(std::memory_order_acquire))) {
+        std::lock_guard<boost::fibers::mutex> const lk{demote_mtx_};
+        static_committed_[i] = 1u;
+        while (static_committed_prefix_ < txn_count_ &&
+               static_committed_[static_committed_prefix_] != 0u) {
+            ++static_committed_prefix_;
+        }
+        if (!demoted_barriers_.empty() && demoted_barriers_.front() == i) {
+            demoted_barriers_.erase(demoted_barriers_.begin());
+            uint32_t const new_nb = demoted_barriers_.empty()
+                                        ? UINT32_MAX
+                                        : demoted_barriers_.front();
+            next_demoted_barrier_.store(new_nb, std::memory_order_release);
+        }
+        uint32_t const nb =
+            next_demoted_barrier_.load(std::memory_order_relaxed);
+        size_t out = 0;
+        for (size_t k = 0; k < barrier_waiters_.size(); ++k) {
+            BarrierWaitNode *const w = barrier_waiters_[k];
+            if (w->tx < nb ||
+                (w->tx == nb && static_committed_prefix_ == w->tx)) {
+                w->woken = true;
+                w->cv.notify_one();
+            }
+            else {
+                barrier_waiters_[out++] = w;
+            }
+        }
+        barrier_waiters_.resize(out);
     }
     uint32_t const beg = dependents_offset_[i];
     uint32_t const end = dependents_offset_[i + 1u];
@@ -2106,6 +2284,7 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
         total_exec_dag_edges.load(std::memory_order_relaxed);
     uint64_t const fee_sync = fee_sync_txs.load(std::memory_order_relaxed);
     uint64_t const promoted = promoted_inf_txs.load(std::memory_order_relaxed);
+    uint64_t const demoted = demoted_txs.load(std::memory_order_relaxed);
     uint64_t const build_us =
         dag_build_ns.load(std::memory_order_relaxed) / 1'000u;
     uint64_t const fallbacks =
@@ -2121,7 +2300,7 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
     return std::format(
         ", par_commit={{blks={}, txs={}, imm_unblocked={} ({:.2f}%), "
         "exec_imm={} ({:.2f}%), edges={}, exec_edges={}, "
-        "fee_sync={}, promoted={}, fallbacks={}, dag_build={}us}}{}",
+        "fee_sync={}, promoted={}, demoted={}, fallbacks={}, dag_build={}us}}{}",
         blks,
         txs,
         unblocked,
@@ -2132,6 +2311,7 @@ std::string ParallelCommitRuntimeConfig::format_stats() const
         exec_edges,
         fee_sync,
         promoted,
+        demoted,
         fallbacks,
         build_us,
         static_stats != nullptr ? static_stats->format() : std::string{});

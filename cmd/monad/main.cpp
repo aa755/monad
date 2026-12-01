@@ -268,12 +268,14 @@ try {
     std::unordered_map<std::string, StaticAnalysisMode> const STATIC_MODE_MAP =
         {{"phase1", StaticAnalysisMode::Phase1Base},
          {"phase1-routers", StaticAnalysisMode::Phase1Routers},
-         {"phase1_routers", StaticAnalysisMode::Phase1Routers}};
+         {"phase1_routers", StaticAnalysisMode::Phase1Routers},
+         {"v7", StaticAnalysisMode::V7},
+         {"pe", StaticAnalysisMode::V7}};
     cli.add_option(
            "--static-mode,--static_mode",
            static_mode,
-           "Phase-1 static analysis mode: phase1 (Variant A) or phase1-routers "
-           "(Variant B)")
+           "Static analysis mode: phase1, phase1-routers, or v7 (bounded-callee "
+           "ALL_SLOTS + concrete-calldata abstract PE)")
         ->transform(CLI::CheckedTransformer(STATIC_MODE_MAP, CLI::ignore_case));
     cli.add_option(
         "--verify-static-footprints,--verify_static_footprints",
@@ -545,6 +547,9 @@ try {
             static_summaries_path);
         static_summary_store =
             std::make_unique<StaticSummaryStore>(static_summaries_path);
+        if (static_mode == StaticAnalysisMode::V7) {
+            static_summary_store->set_mode(StaticAnalysisMode::V7);
+        }
         LOG_INFO(
             "Loaded {} static contract summaries",
             static_summary_store->size());

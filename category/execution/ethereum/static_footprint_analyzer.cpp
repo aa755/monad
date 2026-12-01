@@ -34,6 +34,7 @@
 #include <category/execution/ethereum/core/transaction.hpp>
 #include <category/execution/ethereum/core/withdrawal.hpp>
 #include <category/execution/ethereum/db/trie_db.hpp>
+#include <category/execution/ethereum/precompiles.hpp>
 #include <category/execution/ethereum/state2/block_state.hpp>
 #include <category/execution/monad/staking/util/constants.hpp>
 #include <category/execution/monad/system_sender.hpp>
@@ -50,6 +51,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
@@ -106,8 +108,8 @@ namespace
     constexpr size_t MAX_STAGE1_BASE_STEPS = 800;
     constexpr size_t MAX_STAGE1_ROUTER_STEPS = 2200;
     constexpr size_t MAX_STAGE1_EXPRS = 4096;
-    constexpr uint32_t MAX_SUBCALL_DEPTH = 7;
-    constexpr uint32_t MAX_SUBCALLS_PER_TX = 36;
+    constexpr uint32_t MAX_SUBCALL_DEPTH = 10;
+    constexpr uint32_t MAX_SUBCALLS_PER_TX = 64;
     constexpr size_t MAX_KECCAK_LEN = 192;
 
     [[nodiscard]] constexpr Address u256_to_address(uint256_t const &v) noexcept
@@ -495,7 +497,42 @@ namespace
         }
         return pure_rev;
     }
+} // namespace
 
+struct PeCodeArtifact
+{
+    std::vector<uint8_t> bytecode;
+    vm::compiler::basic_blocks::BasicBlocksIR ir;
+    std::vector<uint32_t> rpo_ranks;
+    std::vector<uint8_t> pure_revert_blks;
+    std::vector<uint32_t> pc_to_bid;
+    static constexpr uint32_t INVALID_BID = UINT32_MAX;
+
+    explicit PeCodeArtifact(std::span<uint8_t const> const bc)
+        : bytecode(bc.begin(), bc.end())
+        , ir(vm::compiler::basic_blocks::BasicBlocksIR::unsafe_from<
+             EvmTraits<MONAD_ETH_PRAGUE>>(bytecode))
+        , rpo_ranks(compute_rpo_ranks(ir, bytecode.size()))
+        , pure_revert_blks(compute_pure_revert_blocks(ir, bytecode.size()))
+        , pc_to_bid(bytecode.size() + 1u, INVALID_BID)
+    {
+        for (auto const &[pc, bid] : ir.jump_dests()) {
+            size_t const off = static_cast<size_t>(pc);
+            if (off < pc_to_bid.size()) {
+                pc_to_bid[off] = static_cast<uint32_t>(bid);
+            }
+        }
+    }
+
+    [[nodiscard]] uint32_t lookup_jumpdest(uint64_t const pc) const noexcept
+    {
+        return (pc < pc_to_bid.size()) ? pc_to_bid[static_cast<size_t>(pc)]
+                                       : INVALID_BID;
+    }
+};
+
+namespace
+{
     struct SymRelArena
     {
         uint16_t base_expr{STATIC_EXPR_INVALID};
@@ -3116,6 +3153,7 @@ namespace
                 return k;
             };
 
+            uint32_t active_cur_bid = UINT32_MAX;
             auto const enqueue = [&](uint32_t const bid,
                                      Stage1State const &st) -> bool {
                 if (bid >= ir.blocks().size()) {
@@ -3177,7 +3215,18 @@ namespace
                     }
                 }
 
-                if (cnt < max_gen) {
+                bool const is_back_edge =
+                    use_rpo_pq && active_cur_bid < ir.blocks().size() &&
+                    (*rpo_ranks)[bid] <= (*rpo_ranks)[active_cur_bid];
+                uint8_t const eff_max_gen =
+                    (is_back_edge && (cd_spec == nullptr || !cd_spec->active))
+                        ? std::min<uint8_t>(max_gen, 2u)
+                        : ((states.size() >= (max_states * 3u) / 4u &&
+                            (cd_spec == nullptr || !cd_spec->active))
+                               ? std::min<uint8_t>(max_gen, 1u)
+                               : max_gen);
+
+                if (cnt < eff_max_gen) {
                     if (states.size() >= max_states) {
                         sum.is_infinite = true;
                         return false;
@@ -3188,7 +3237,7 @@ namespace
                     return true;
                 }
 
-                StateKey const wk{bid, rsig, static_cast<uint8_t>(max_gen - 1u)};
+                StateKey const wk{bid, rsig, static_cast<uint8_t>(cnt - 1u)};
                 auto &wdst = states.at(wk);
                 if (dst_mismatch_stack(wdst, st)) {
                     sum.is_infinite = true;
@@ -3215,6 +3264,7 @@ namespace
 
                 StateKey const cur_key = pop_queue();
                 uint32_t const cur_bid = cur_key.block_id;
+                active_cur_bid = cur_bid;
                 st = states.at(cur_key);
                 auto const &blk = ir.blocks()[cur_bid];
                 bool aborted_block = false;
@@ -4215,6 +4265,63 @@ namespace
                                     break;
                                 }
                                 else if (existing_sc != nullptr) {
+                                    uint64_t l_off = 0, l_len = 0;
+                                    bool cur_has_sel = false;
+                                    uint32_t cur_sel = 0u;
+                                    if (is_const_u64(in_len_e, l_len) &&
+                                        l_len >= 4u) {
+                                        SymByte const *l_cells = nullptr;
+                                        size_t l_cap = 0;
+                                        uint64_t l_coff = 0;
+                                        uint16_t l_sb = STATIC_EXPR_INVALID;
+                                        uint64_t l_sr = 0;
+                                        if (is_const_u64(in_off_e, l_off)) {
+                                            l_cells = st.mem.data();
+                                            l_cap = mem_bytes;
+                                            l_coff = l_off;
+                                        }
+                                        else if (decompose_sym_ptr(
+                                                     in_off_e, l_sb, l_sr)) {
+                                            if (SymRelArena const *ar =
+                                                    find_sym_arena(st, l_sb);
+                                                ar != nullptr) {
+                                                l_cells = ar->cells.data();
+                                                l_cap = ar->cells.size();
+                                                l_coff = l_sr;
+                                            }
+                                        }
+                                        if (l_cells != nullptr &&
+                                            l_coff + 4u <= l_cap) {
+                                            bool sel_ok = true;
+                                            uint8_t sbuf[4]{};
+                                            for (uint8_t b = 0; b < 4u; ++b) {
+                                                auto const c =
+                                                    l_cells[l_coff + b];
+                                                if (!try_eval_known_byte(
+                                                        c.expr,
+                                                        c.byte_idx,
+                                                        sbuf[b])) {
+                                                    sel_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            if (sel_ok) {
+                                                cur_has_sel = true;
+                                                cur_sel =
+                                                    (static_cast<uint32_t>(
+                                                         sbuf[0])
+                                                     << 24) |
+                                                    (static_cast<uint32_t>(
+                                                         sbuf[1])
+                                                     << 16) |
+                                                    (static_cast<uint32_t>(
+                                                         sbuf[2])
+                                                     << 8) |
+                                                    static_cast<uint32_t>(
+                                                        sbuf[3]);
+                                            }
+                                        }
+                                    }
                                     existing_sc->repeated_in_loop = true;
                                     existing_sc->forwards_parent_calldata =
                                         false;
@@ -4222,7 +4329,12 @@ namespace
                                         STATIC_EXPR_INVALID;
                                     existing_sc->guard_expr =
                                         STATIC_EXPR_INVALID;
-                                    existing_sc->has_known_selector = false;
+                                    if (!(existing_sc->has_known_selector &&
+                                          cur_has_sel &&
+                                          existing_sc->sub_selector ==
+                                              cur_sel)) {
+                                        existing_sc->has_known_selector = false;
+                                    }
                                     existing_sc->has_known_input_size = false;
                                     existing_sc->arg_words_count = 0;
                                     if (existing_sc->value_expr != val_e) {
@@ -4860,6 +4972,8 @@ namespace
         ankerl::unordered_dense::set<Address, AddressHash>
             all_storage_dirty_accts{};
         ankerl::unordered_dense::set<Address, AddressHash>
+            all_keccak_dirty_accts{};
+        ankerl::unordered_dense::set<Address, AddressHash>
             created_or_meta_dirty_accts{};
         ankerl::unordered_dense::set<Address, AddressHash>
             balance_debited_accts{};
@@ -4871,17 +4985,66 @@ namespace
         mutable ankerl::unordered_dense::map<
             DirtySlotKey, bytes32_t, DirtySlotKeyHash>
             preblock_slots{};
+        struct PeSelHealth
+        {
+            uint16_t ok{0};
+            uint16_t fail{0};
+        };
+        mutable ankerl::unordered_dense::map<uint64_t, PeSelHealth>
+            pe_sel_health{};
 
         void clear()
         {
             has_prior_inf = false;
             dirty_slots.clear();
             all_storage_dirty_accts.clear();
+            all_keccak_dirty_accts.clear();
             created_or_meta_dirty_accts.clear();
             balance_debited_accts.clear();
             guard_index.clear();
             preblock_accts.clear();
             preblock_slots.clear();
+            pe_sel_health.clear();
+        }
+
+        [[nodiscard]] static bool is_small_flat_slot(bytes32_t const &slot) noexcept
+        {
+            bool flat = true;
+            for (size_t i = 0; i < 30u; ++i) {
+                if (slot.bytes[i] != 0u) {
+                    flat = false;
+                    break;
+                }
+            }
+            if (flat) {
+                return true;
+            }
+            // EIP-1967 implementation / beacon / admin slots and EIP-1822
+            // proxiable slot are defined as `keccak256(...) - 1` so no
+            // keccak256 mapping key can collide with them.
+            using namespace monad::literals;
+            static constexpr bytes32_t EIP1967_IMPL =
+                0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc_bytes32;
+            static constexpr bytes32_t EIP1967_BEACON =
+                0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50_bytes32;
+            static constexpr bytes32_t EIP1967_ADMIN =
+                0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103_bytes32;
+            static constexpr bytes32_t EIP1822_IMPL =
+                0xc5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7_bytes32;
+            static bytes32_t const ZOS_IMPL = [] {
+                constexpr std::string_view k =
+                    "org.zeppelinos.proxy.implementation";
+                return to_bytes(keccak256(
+                    {reinterpret_cast<uint8_t const *>(k.data()), k.size()}));
+            }();
+            static bytes32_t const ZOS_ADMIN = [] {
+                constexpr std::string_view k = "org.zeppelinos.proxy.admin";
+                return to_bytes(keccak256(
+                    {reinterpret_cast<uint8_t const *>(k.data()), k.size()}));
+            }();
+            return slot == EIP1967_IMPL || slot == EIP1967_BEACON ||
+                   slot == EIP1967_ADMIN || slot == EIP1822_IMPL ||
+                   slot == ZOS_IMPL || slot == ZOS_ADMIN;
         }
 
         [[nodiscard]] bool
@@ -4889,6 +5052,10 @@ namespace
         {
             if (created_or_meta_dirty_accts.contains(addr) ||
                 all_storage_dirty_accts.contains(addr)) {
+                return true;
+            }
+            if (!is_small_flat_slot(slot) &&
+                all_keccak_dirty_accts.contains(addr)) {
                 return true;
             }
             return dirty_slots.contains(DirtySlotKey{addr, slot});
@@ -4901,10 +5068,209 @@ namespace
     {
         std::vector<DirtySlotKey> written_slots{};
         std::vector<Address> all_storage_written_accts{};
+        std::vector<Address> all_keccak_written_accts{};
         std::vector<Address> meta_dirty_accts{};
         std::vector<Address> debited_accts{};
         std::vector<PrestateGuard> guards{};
     };
+
+    // 3-valued bit-vector abstract value for Stage-2 concrete-calldata partial
+    // evaluation (AbstractPE): bit k of `mask` is 1 iff bit k of `val` is exact.
+    struct AbsVal
+    {
+        uint256_t val{0};
+        uint256_t mask{0};
+        bool is_keccak_top{false};
+
+        static constexpr uint256_t ALL_ONES = ~uint256_t{0};
+        static constexpr uint256_t ADDR_MASK = (uint256_t{1} << 160) - 1u;
+
+        [[nodiscard]] constexpr bool is_exact() const noexcept
+        {
+            return mask == ALL_ONES;
+        }
+        [[nodiscard]] constexpr bool is_top() const noexcept
+        {
+            return mask == 0;
+        }
+        [[nodiscard]] constexpr bool has_exact_address() const noexcept
+        {
+            return (mask & ADDR_MASK) == ADDR_MASK;
+        }
+        [[nodiscard]] bool is_exact_u64(uint64_t &out) const noexcept
+        {
+            if (is_exact() && val <= std::numeric_limits<uint64_t>::max()) {
+                out = static_cast<uint64_t>(val);
+                return true;
+            }
+            return false;
+        }
+        [[nodiscard]] static constexpr AbsVal exact(uint256_t const &v) noexcept
+        {
+            return AbsVal{.val = v, .mask = ALL_ONES, .is_keccak_top = false};
+        }
+        [[nodiscard]] static constexpr AbsVal top() noexcept
+        {
+            return AbsVal{};
+        }
+        [[nodiscard]] static constexpr AbsVal top_keccak() noexcept
+        {
+            return AbsVal{.val = 0, .mask = 0, .is_keccak_top = true};
+        }
+        [[nodiscard]] constexpr bool is_non_flat_slot() const noexcept
+        {
+            return is_keccak_top || (((val & mask) >> 16) != 0u);
+        }
+        [[nodiscard]] static constexpr AbsVal
+        join(AbsVal const &a, AbsVal const &b) noexcept
+        {
+            uint256_t const m = a.mask & b.mask & ~(a.val ^ b.val);
+            bool const kt = a.is_non_flat_slot() && b.is_non_flat_slot();
+            return AbsVal{.val = a.val & m, .mask = m, .is_keccak_top = kt};
+        }
+        constexpr bool operator==(AbsVal const &) const noexcept = default;
+    };
+
+    [[nodiscard]] AbsVal
+    abs_and(AbsVal const &a, AbsVal const &b) noexcept
+    {
+        uint256_t const a_k0 = a.mask & ~a.val;
+        uint256_t const b_k0 = b.mask & ~b.val;
+        uint256_t const a_k1 = a.mask & a.val;
+        uint256_t const b_k1 = b.mask & b.val;
+        uint256_t const r_k0 = a_k0 | b_k0;
+        uint256_t const r_k1 = a_k1 & b_k1;
+        return AbsVal{.val = r_k1, .mask = r_k0 | r_k1};
+    }
+
+    [[nodiscard]] AbsVal
+    abs_or(AbsVal const &a, AbsVal const &b) noexcept
+    {
+        uint256_t const a_k1 = a.mask & a.val;
+        uint256_t const b_k1 = b.mask & b.val;
+        uint256_t const a_k0 = a.mask & ~a.val;
+        uint256_t const b_k0 = b.mask & ~b.val;
+        uint256_t const r_k1 = a_k1 | b_k1;
+        uint256_t const r_k0 = a_k0 & b_k0;
+        return AbsVal{.val = r_k1, .mask = r_k0 | r_k1};
+    }
+
+    [[nodiscard]] AbsVal
+    abs_xor(AbsVal const &a, AbsVal const &b) noexcept
+    {
+        uint256_t const m = a.mask & b.mask;
+        return AbsVal{.val = (a.val ^ b.val) & m, .mask = m};
+    }
+
+    [[nodiscard]] AbsVal abs_not(AbsVal const &a) noexcept
+    {
+        return AbsVal{.val = (~a.val) & a.mask, .mask = a.mask};
+    }
+
+    [[nodiscard]] AbsVal
+    abs_shl(AbsVal const &shift, AbsVal const &x) noexcept
+    {
+        if (!shift.is_exact()) {
+            return AbsVal::top();
+        }
+        if (shift.val >= 256u) {
+            return AbsVal::exact(0);
+        }
+        unsigned const s = static_cast<unsigned>(shift.val);
+        if (s == 0u) {
+            return x;
+        }
+        uint256_t const low_z = AbsVal::ALL_ONES >> (256u - s);
+        uint256_t const m = (x.mask << s) | low_z;
+        return AbsVal{.val = (x.val << s) & m, .mask = m};
+    }
+
+    [[nodiscard]] AbsVal
+    abs_shr(AbsVal const &shift, AbsVal const &x) noexcept
+    {
+        if (!shift.is_exact()) {
+            return AbsVal::top();
+        }
+        if (shift.val >= 256u) {
+            return AbsVal::exact(0);
+        }
+        unsigned const s = static_cast<unsigned>(shift.val);
+        if (s == 0u) {
+            return x;
+        }
+        uint256_t const hi_z = AbsVal::ALL_ONES << (256u - s);
+        uint256_t const m = (x.mask >> s) | hi_z;
+        return AbsVal{.val = (x.val >> s) & m, .mask = m};
+    }
+
+    [[nodiscard]] AbsVal
+    abs_sar(AbsVal const &shift, AbsVal const &x) noexcept
+    {
+        if (!shift.is_exact()) {
+            return AbsVal::top();
+        }
+        if (x.is_exact()) {
+            return AbsVal::exact(sar(shift.val, x.val));
+        }
+        bool const sign_known = ((x.mask >> 255u) & 1u) != 0u;
+        bool const sign_neg = sign_known && (((x.val >> 255u) & 1u) != 0u);
+        if (shift.val >= 256u) {
+            return sign_known
+                       ? AbsVal::exact(sign_neg ? AbsVal::ALL_ONES : uint256_t{0})
+                       : AbsVal::top();
+        }
+        unsigned const s = static_cast<unsigned>(shift.val);
+        if (s == 0u) {
+            return x;
+        }
+        uint256_t const hi_bits = AbsVal::ALL_ONES << (256u - s);
+        if (sign_known) {
+            uint256_t const m = (x.mask >> s) | hi_bits;
+            uint256_t const v = (x.val >> s) | (sign_neg ? hi_bits : uint256_t{0});
+            return AbsVal{.val = v & m, .mask = m};
+        }
+        uint256_t const m = x.mask >> s;
+        return AbsVal{.val = (x.val >> s) & m, .mask = m};
+    }
+
+    [[nodiscard]] AbsVal
+    abs_byte(AbsVal const &idx, AbsVal const &x) noexcept
+    {
+        if (!idx.is_exact()) {
+            return AbsVal::top();
+        }
+        if (idx.val >= 32u) {
+            return AbsVal::exact(0);
+        }
+        unsigned const sh = 8u * (31u - static_cast<unsigned>(idx.val));
+        uint256_t const bv = (x.val >> sh) & 0xffu;
+        uint256_t const bm = (x.mask >> sh) & 0xffu;
+        uint256_t const m = (~uint256_t{0xffu}) | bm;
+        return AbsVal{.val = bv & m, .mask = m};
+    }
+
+    [[nodiscard]] AbsVal
+    abs_eq(AbsVal const &a, AbsVal const &b) noexcept
+    {
+        if (a.is_exact() && b.is_exact()) {
+            return AbsVal::exact(a.val == b.val ? 1u : 0u);
+        }
+        if (((a.mask & b.mask) & (a.val ^ b.val)) != 0u) {
+            return AbsVal::exact(0u);
+        }
+        return AbsVal::top();
+    }
+
+    [[nodiscard]] AbsVal abs_iszero(AbsVal const &a) noexcept
+    {
+        if (a.is_exact()) {
+            return AbsVal::exact(a.val == 0u ? 1u : 0u);
+        }
+        if ((a.mask & a.val) != 0u) {
+            return AbsVal::exact(0u);
+        }
+        return AbsVal::top();
+    }
 
     // Symbolic calldata passed to subcalls when some words are Known and others
     // are Unknown (e.g. Pair.swap(Unknown, Unknown, Known(recipient), "")).
@@ -4912,6 +5278,7 @@ namespace
     {
         bool exact_bytes{true};
         std::span<uint8_t const> raw{};
+        uint8_t const *raw_known{nullptr};
         bool has_known_size{true};
         uint32_t size{0};
         bool has_known_selector{false};
@@ -4925,9 +5292,43 @@ namespace
             SymCallDataView v{};
             v.exact_bytes = true;
             v.raw = bytes;
+            v.raw_known = nullptr;
             v.has_known_size = true;
             v.size = static_cast<uint32_t>(bytes.size());
             if (bytes.size() >= 4) {
+                v.has_known_selector = true;
+                v.selector = (static_cast<uint32_t>(bytes[0]) << 24) |
+                             (static_cast<uint32_t>(bytes[1]) << 16) |
+                             (static_cast<uint32_t>(bytes[2]) << 8) |
+                             static_cast<uint32_t>(bytes[3]);
+            }
+            return v;
+        }
+
+        static SymCallDataView from_masked(
+            std::span<uint8_t const> const bytes, uint8_t const *const known)
+        {
+            if (known == nullptr || bytes.empty()) {
+                return from_raw(bytes);
+            }
+            bool all_known = true;
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                if (known[i] == 0u) {
+                    all_known = false;
+                    break;
+                }
+            }
+            if (all_known) {
+                return from_raw(bytes);
+            }
+            SymCallDataView v{};
+            v.exact_bytes = false;
+            v.raw = bytes;
+            v.raw_known = known;
+            v.has_known_size = true;
+            v.size = static_cast<uint32_t>(bytes.size());
+            if (bytes.size() >= 4u && known[0] && known[1] && known[2] &&
+                known[3]) {
                 v.has_known_selector = true;
                 v.selector = (static_cast<uint32_t>(bytes[0]) << 24) |
                              (static_cast<uint32_t>(bytes[1]) << 16) |
@@ -4942,6 +5343,25 @@ namespace
         {
             if (exact_bytes) {
                 return load_calldata_word(raw, off);
+            }
+            if (raw_known != nullptr) {
+                if (off >= size) {
+                    return uint256_t{0};
+                }
+                uint8_t buf[32]{};
+                for (uint64_t b = 0; b < 32u; ++b) {
+                    uint64_t const idx = off + b;
+                    if (idx >= size) {
+                        buf[b] = 0u;
+                    }
+                    else if (raw_known[idx] == 0u) {
+                        return std::nullopt;
+                    }
+                    else {
+                        buf[b] = raw[idx];
+                    }
+                }
+                return load_be<uint256_t>(buf);
             }
             if (has_known_size && off >= size) {
                 return uint256_t{0};
@@ -4981,6 +5401,51 @@ namespace
                 }
             }
             return std::nullopt;
+        }
+
+        [[nodiscard]] AbsVal load_abs_word(uint64_t const off) const noexcept
+        {
+            if (exact_bytes) {
+                return AbsVal::exact(load_calldata_word(raw, off));
+            }
+            if (raw_known != nullptr) {
+                if (off >= size) {
+                    return AbsVal::exact(0);
+                }
+                uint8_t vbuf[32]{};
+                uint8_t mbuf[32]{};
+                for (uint64_t b = 0; b < 32u; ++b) {
+                    uint64_t const idx = off + b;
+                    if (idx >= size) {
+                        vbuf[b] = 0u;
+                        mbuf[b] = 0xffu;
+                    }
+                    else if (raw_known[idx] != 0u) {
+                        vbuf[b] = raw[idx];
+                        mbuf[b] = 0xffu;
+                    }
+                    else {
+                        vbuf[b] = 0u;
+                        mbuf[b] = 0x00u;
+                    }
+                }
+                return AbsVal{
+                    .val = load_be<uint256_t>(vbuf),
+                    .mask = load_be<uint256_t>(mbuf)};
+            }
+            if (auto const w = load_word(off); w.has_value()) {
+                return AbsVal::exact(*w);
+            }
+            if (off == 0u && has_known_selector) {
+                uint256_t v = uint256_t{selector} << 224u;
+                uint256_t m = uint256_t{0xffffffffULL} << 224u;
+                if (has_known_size && size < 32u) {
+                    uint32_t const pad_bytes = 32u - size;
+                    m |= (AbsVal::ALL_ONES >> (256u - 8u * pad_bytes));
+                }
+                return AbsVal{.val = v & m, .mask = m};
+            }
+            return AbsVal::top();
         }
     };
 
@@ -5037,6 +5502,8 @@ namespace
         std::vector<uint8_t> memo_vis{};
         std::vector<DirtySlotKey> written_slots{};
         std::vector<PreEvalSubCall> pre_subcalls{};
+        std::vector<std::pair<Address, uint8_t>> addr_flags_snap{};
+        std::vector<std::pair<Address, uint8_t>> ret_addr_flags_snap{};
     };
 
     struct InstantiatorScratch
@@ -5050,12 +5517,378 @@ namespace
         {
             pending_dirty.written_slots.clear();
             pending_dirty.all_storage_written_accts.clear();
+            pending_dirty.all_keccak_written_accts.clear();
             pending_dirty.meta_dirty_accts.clear();
             pending_dirty.debited_accts.clear();
             pending_dirty.guards.clear();
             addr_storage_flags.clear();
         }
     };
+
+    struct InfDiagKey
+    {
+        Address top_to{};
+        uint32_t top_sel{0};
+        Address fail_addr{};
+        uint32_t fail_sel{0};
+        uint8_t reason{0};
+        uint8_t pad[3]{};
+
+        bool operator==(InfDiagKey const &) const noexcept = default;
+    };
+
+    struct InfDiagKeyHash
+    {
+        using is_avalanching = void;
+        size_t operator()(InfDiagKey const &k) const noexcept
+        {
+            uint64_t h = hash_account_key(k.top_to) ^
+                         fp_mix64(hash_account_key(k.fail_addr) +
+                                  (static_cast<uint64_t>(k.top_sel) << 32) +
+                                  static_cast<uint64_t>(k.fail_sel) +
+                                  (static_cast<uint64_t>(k.reason) << 56));
+            return static_cast<size_t>(fp_mix64(h));
+        }
+    };
+
+    enum class InfReason : uint8_t
+    {
+        None = 0,
+        NoToOrAuth = 1,
+        TopMetaDirty = 2,
+        SelSumInf = 3,
+        SelSumNull = 4,
+        AcctEffUnk = 5,
+        SubTargetUnk = 6,
+        SubTargetPoison = 7,
+        SubMetaDirty = 8,
+        SubDepthOrCount = 9,
+        SubLoopNonSelf = 10,
+        SubLoopDelegate = 11,
+        PeStepLimit = 12,
+        PeStateLimit = 13,
+        PeDynJump = 14,
+        PeCreateOrDestruct = 15,
+        PeOpcode = 16,
+        CmTopAcct = 17,
+        CmSubAcct = 18,
+        CmPeCode = 19,
+        CmStage1Code = 20,
+        CmSloadFail = 21,
+        Other = 22,
+    };
+
+    [[nodiscard]] char const *inf_reason_name(InfReason const r) noexcept
+    {
+        switch (r) {
+        case InfReason::NoToOrAuth:
+            return "no_to_or_auth";
+        case InfReason::TopMetaDirty:
+            return "top_meta_dirty";
+        case InfReason::SelSumInf:
+            return "sel_sum_inf";
+        case InfReason::SelSumNull:
+            return "sel_sum_null";
+        case InfReason::AcctEffUnk:
+            return "acct_eff_unk";
+        case InfReason::SubTargetUnk:
+            return "sub_target_unk";
+        case InfReason::SubTargetPoison:
+            return "sub_poison";
+        case InfReason::SubMetaDirty:
+            return "sub_meta_dirty";
+        case InfReason::SubDepthOrCount:
+            return "sub_depth_or_cnt";
+        case InfReason::SubLoopNonSelf:
+            return "sub_loop_nonself";
+        case InfReason::SubLoopDelegate:
+            return "sub_loop_delegate";
+        case InfReason::PeStepLimit:
+            return "pe_step_limit";
+        case InfReason::PeStateLimit:
+            return "pe_state_limit";
+        case InfReason::PeDynJump:
+            return "pe_dyn_jump";
+        case InfReason::PeCreateOrDestruct:
+            return "pe_create_destr";
+        case InfReason::PeOpcode:
+            return "pe_opcode";
+        case InfReason::CmTopAcct:
+            return "cm_top_acct";
+        case InfReason::CmSubAcct:
+            return "cm_sub_acct";
+        case InfReason::CmPeCode:
+            return "cm_pe_code";
+        case InfReason::CmStage1Code:
+            return "cm_stage1_code";
+        case InfReason::CmSloadFail:
+            return "cm_sload_fail";
+        default:
+            return "other";
+        }
+    }
+
+    struct InfDiagCollector
+    {
+        int top_n{0};
+        std::mutex mtx{};
+        std::array<uint64_t, 24> reason_counts{};
+        std::array<uint64_t, 24> cm_reason_counts{};
+        std::array<uint64_t, 24> sload_cm_under_counts{};
+        ankerl::unordered_dense::map<InfDiagKey, uint64_t, InfDiagKeyHash>
+            counts{};
+        uint64_t pe_ok_cnt{0};
+        uint64_t pe_fail_cnt{0};
+        uint64_t pe_cap_cnt{0};
+        uint64_t pe_ok_ns{0};
+        uint64_t pe_fail_ns{0};
+        uint64_t pe_cap_ns{0};
+        uint64_t pe_build_cnt{0};
+        uint64_t pe_build_ns{0};
+        struct PeFailPcKey
+        {
+            Address addr{};
+            uint32_t sel{0};
+            uint32_t pc{0};
+            uint8_t reason{0};
+            uint8_t wl{0};
+            bool operator==(PeFailPcKey const &) const noexcept = default;
+        };
+        struct PeFailPcKeyHash
+        {
+            using is_avalanching = void;
+            size_t operator()(PeFailPcKey const &k) const noexcept
+            {
+                return static_cast<size_t>(fp_mix64(
+                    hash_account_key(k.addr) ^
+                    (static_cast<uint64_t>(k.sel) << 32) ^
+                    (static_cast<uint64_t>(k.pc) << 8) ^
+                    (static_cast<uint64_t>(k.reason) << 1) ^ k.wl));
+            }
+        };
+        ankerl::unordered_dense::map<PeFailPcKey, uint64_t, PeFailPcKeyHash>
+            pe_fail_pcs{};
+
+        void record_pe_timing(
+            bool const is_cap, bool const ok, uint64_t const ns)
+        {
+            if (MONAD_LIKELY(top_n <= 0)) {
+                return;
+            }
+            std::lock_guard<std::mutex> const lk{mtx};
+            if (is_cap) {
+                ++pe_cap_cnt;
+                pe_cap_ns += ns;
+            }
+            else if (ok) {
+                ++pe_ok_cnt;
+                pe_ok_ns += ns;
+            }
+            else {
+                ++pe_fail_cnt;
+                pe_fail_ns += ns;
+            }
+        }
+
+        void record_pe_build(uint64_t const ns)
+        {
+            if (MONAD_LIKELY(top_n <= 0)) {
+                return;
+            }
+            std::lock_guard<std::mutex> const lk{mtx};
+            ++pe_build_cnt;
+            pe_build_ns += ns;
+        }
+
+        void record_pe_fail_pc(
+            Address const &addr, uint32_t const sel, uint32_t const pc,
+            InfReason const r, bool const wl)
+        {
+            if (MONAD_LIKELY(top_n <= 0)) {
+                return;
+            }
+            std::lock_guard<std::mutex> const lk{mtx};
+            ++pe_fail_pcs[PeFailPcKey{
+                .addr = addr,
+                .sel = sel,
+                .pc = pc,
+                .reason = static_cast<uint8_t>(r),
+                .wl = static_cast<uint8_t>(wl ? 1u : 0u)}];
+        }
+
+        InfDiagCollector()
+        {
+            if (char const *const env = std::getenv("MONAD_DUMP_INF_TOP");
+                env != nullptr && *env != '\0') {
+                top_n = std::atoi(env);
+            }
+        }
+
+        void record(
+            InfDiagKey const &k, bool const is_cache_miss = false,
+            InfReason const underlying_sload_reason = InfReason::None)
+        {
+            if (MONAD_LIKELY(top_n <= 0)) {
+                return;
+            }
+            std::lock_guard<std::mutex> const lk{mtx};
+            if (is_cache_miss) {
+                if (k.reason < cm_reason_counts.size()) {
+                    ++cm_reason_counts[k.reason];
+                }
+                if (static_cast<InfReason>(k.reason) == InfReason::CmSloadFail &&
+                    static_cast<size_t>(underlying_sload_reason) <
+                        sload_cm_under_counts.size()) {
+                    ++sload_cm_under_counts[static_cast<size_t>(
+                        underlying_sload_reason)];
+                }
+                return;
+            }
+            if (k.reason < reason_counts.size()) {
+                ++reason_counts[k.reason];
+            }
+            ++counts[k];
+        }
+
+        void dump_if_enabled()
+        {
+            if (top_n <= 0) {
+                return;
+            }
+            std::lock_guard<std::mutex> const lk{mtx};
+            uint64_t cm_total = 0;
+            for (uint64_t const c : cm_reason_counts) {
+                cm_total += c;
+            }
+            if (cm_total > 0) {
+                LOG_INFO("=== CACHE_MISS_INF BREAKDOWN (total={}) ===", cm_total);
+                for (size_t r = 1; r < cm_reason_counts.size(); ++r) {
+                    if (cm_reason_counts[r] > 0) {
+                        LOG_INFO(
+                            "  cm_reason={:<18} count={:8} ({:5.2f}%)",
+                            inf_reason_name(static_cast<InfReason>(r)),
+                            cm_reason_counts[r],
+                            100.0 * static_cast<double>(cm_reason_counts[r]) /
+                                static_cast<double>(
+                                    std::max<uint64_t>(1u, cm_total)));
+                    }
+                }
+                uint64_t sl_tot = 0;
+                for (uint64_t const c : sload_cm_under_counts) {
+                    sl_tot += c;
+                }
+                if (sl_tot > 0) {
+                    LOG_INFO("  --- cm_sload_fail underlying reasons (total={}) ---", sl_tot);
+                    for (size_t r = 0; r < sload_cm_under_counts.size(); ++r) {
+                        if (sload_cm_under_counts[r] > 0) {
+                            LOG_INFO(
+                                "    under={:<18} count={:8} ({:5.2f}%)",
+                                inf_reason_name(static_cast<InfReason>(r)),
+                                sload_cm_under_counts[r],
+                                100.0 *
+                                    static_cast<double>(
+                                        sload_cm_under_counts[r]) /
+                                    static_cast<double>(
+                                        std::max<uint64_t>(1u, sl_tot)));
+                        }
+                    }
+                }
+            }
+            if (pe_ok_cnt + pe_fail_cnt + pe_cap_cnt + pe_build_cnt > 0u) {
+                LOG_INFO(
+                    "=== PE PROFILE: ok={} ({:.3f}s, {:.1f}us/call), "
+                    "fail={} ({:.3f}s, {:.1f}us/call), cap={} ({:.3f}s), "
+                    "art_build={} ({:.3f}s) ===",
+                    pe_ok_cnt,
+                    static_cast<double>(pe_ok_ns) / 1e9,
+                    static_cast<double>(pe_ok_ns) /
+                        (1e3 * static_cast<double>(std::max<uint64_t>(1u, pe_ok_cnt))),
+                    pe_fail_cnt,
+                    static_cast<double>(pe_fail_ns) / 1e9,
+                    static_cast<double>(pe_fail_ns) /
+                        (1e3 * static_cast<double>(std::max<uint64_t>(1u, pe_fail_cnt))),
+                    pe_cap_cnt,
+                    static_cast<double>(pe_cap_ns) / 1e9,
+                    pe_build_cnt,
+                    static_cast<double>(pe_build_ns) / 1e9);
+                std::vector<std::pair<PeFailPcKey, uint64_t>> pitems(
+                    pe_fail_pcs.begin(), pe_fail_pcs.end());
+                std::sort(
+                    pitems.begin(),
+                    pitems.end(),
+                    [](auto const &a, auto const &b) {
+                        return a.second > b.second;
+                    });
+                size_t const plim = std::min<size_t>(15u, pitems.size());
+                for (size_t i = 0; i < plim; ++i) {
+                    auto const &[pk, pcnt] = pitems[i];
+                    LOG_INFO(
+                        "  PE_FAIL #{:02} cnt={:5} addr={}:0x{:08x} pc=0x{:x} "
+                        "wl={} reason={}",
+                        i + 1,
+                        pcnt,
+                        pk.addr,
+                        pk.sel,
+                        pk.pc,
+                        pk.wl,
+                        inf_reason_name(static_cast<InfReason>(pk.reason)));
+                }
+            }
+            if (counts.empty()) {
+                return;
+            }
+            uint64_t total = 0;
+            for (uint64_t const c : reason_counts) {
+                total += c;
+            }
+            LOG_INFO("=== ANALYSIS_INF CENSUS (total={}) ===", total);
+            for (size_t r = 1; r < reason_counts.size(); ++r) {
+                if (reason_counts[r] > 0) {
+                    LOG_INFO(
+                        "  reason={:<18} count={:8} ({:5.2f}%)",
+                        inf_reason_name(static_cast<InfReason>(r)),
+                        reason_counts[r],
+                        100.0 * static_cast<double>(reason_counts[r]) /
+                            static_cast<double>(std::max<uint64_t>(1u, total)));
+                }
+            }
+            std::vector<std::pair<InfDiagKey, uint64_t>> items(
+                counts.begin(), counts.end());
+            std::sort(
+                items.begin(),
+                items.end(),
+                [](auto const &a, auto const &b) {
+                    return a.second > b.second;
+                });
+            size_t const lim = std::min<size_t>(
+                static_cast<size_t>(top_n), items.size());
+            uint64_t cum = 0;
+            for (size_t i = 0; i < lim; ++i) {
+                auto const &[k, cnt] = items[i];
+                cum += cnt;
+                LOG_INFO(
+                    "  #{:02} cnt={:6} ({:5.2f}% cum={:5.2f}%) top={}:0x{:08x} "
+                    "fail={}:0x{:08x} reason={}",
+                    i + 1,
+                    cnt,
+                    100.0 * static_cast<double>(cnt) /
+                        static_cast<double>(std::max<uint64_t>(1u, total)),
+                    100.0 * static_cast<double>(cum) /
+                        static_cast<double>(std::max<uint64_t>(1u, total)),
+                    k.top_to,
+                    k.top_sel,
+                    k.fail_addr,
+                    k.fail_sel,
+                    inf_reason_name(static_cast<InfReason>(k.reason)));
+            }
+        }
+    };
+
+    InfDiagCollector &inf_diag_collector()
+    {
+        static InfDiagCollector inst{};
+        return inst;
+    }
 
     struct Instantiator
     {
@@ -5076,8 +5909,171 @@ namespace
         bool sload_dirty_or_missed{false};
         bool used_router_spec{false};
         bool used_wildcard_storage{false};
+        bool used_abstract_pe{false};
+        uint32_t pe_steps_remaining{1600u};
+        Address fail_addr{};
+        uint32_t fail_sel{0};
+        InfReason fail_reason{InfReason::None};
+        struct FailedPeEntry
+        {
+            uint64_t key{0};
+            InfReason reason{InfReason::None};
+            Address faddr{};
+            uint32_t fsel{0};
+        };
+        std::vector<FailedPeEntry> failed_pe_calls{};
+        struct ActiveSStoreVal
+        {
+            Address addr{};
+            bytes32_t slot{};
+            AbsVal val{};
+        };
+        std::vector<ActiveSStoreVal> active_sstore_vals{};
         std::vector<std::pair<Address, uint8_t>> &addr_storage_flags{
             scratch.addr_storage_flags};
+
+        void taint_active_sstore_slot(
+            Address const &addr, bytes32_t const &slot) noexcept
+        {
+            for (auto &av : active_sstore_vals) {
+                if (av.addr == addr && av.slot == slot) {
+                    av.val = AbsVal::top();
+                }
+            }
+        }
+
+        void taint_active_sstore_all(
+            Address const &addr, bool const keccak_only = false) noexcept
+        {
+            for (auto &av : active_sstore_vals) {
+                if (av.addr == addr &&
+                    (!keccak_only ||
+                     !BlockDirtyTracker::is_small_flat_slot(av.slot))) {
+                    av.val = AbsVal::top();
+                }
+            }
+        }
+
+        struct FrameRollbackSnap
+        {
+            size_t reads_sz{0};
+            size_t writes_sz{0};
+            size_t guards_sz{0};
+            size_t ws_sz{0};
+            size_t all_w_sz{0};
+            size_t all_kw_sz{0};
+            size_t meta_d_sz{0};
+            size_t deb_sz{0};
+            std::vector<std::pair<Address, uint8_t>> *addr_flags_buf{nullptr};
+            uint32_t subcall_cnt{0};
+            bool used_wcard{false};
+            bool fp_wcard{false};
+            bool touches_fee{false};
+            bool sload_cmiss{false};
+            bool sload_dirty{false};
+            bool used_rspec{false};
+            bool hit_cmiss{false};
+        };
+
+        [[nodiscard]] FrameRollbackSnap take_frame_snap(
+            std::vector<std::pair<Address, uint8_t>> &buf) const
+        {
+            buf = addr_storage_flags;
+            return FrameRollbackSnap{
+                .reads_sz = fp.reads.size(),
+                .writes_sz = fp.writes.size(),
+                .guards_sz = pending_dirty.guards.size(),
+                .ws_sz = pending_dirty.written_slots.size(),
+                .all_w_sz = pending_dirty.all_storage_written_accts.size(),
+                .all_kw_sz = pending_dirty.all_keccak_written_accts.size(),
+                .meta_d_sz = pending_dirty.meta_dirty_accts.size(),
+                .deb_sz = pending_dirty.debited_accts.size(),
+                .addr_flags_buf = &buf,
+                .subcall_cnt = subcall_count,
+                .used_wcard = used_wildcard_storage,
+                .fp_wcard = fp.has_wildcard_storage,
+                .touches_fee = fp.touches_fee_recipient,
+                .sload_cmiss = sload_cache_missed,
+                .sload_dirty = sload_dirty_or_missed,
+                .used_rspec = used_router_spec,
+                .hit_cmiss = hit_cache_miss};
+        }
+
+        void restore_frame_snap(FrameRollbackSnap const &s)
+        {
+            fp.reads.resize(s.reads_sz);
+            fp.writes.resize(s.writes_sz);
+            pending_dirty.guards.resize(s.guards_sz);
+            pending_dirty.written_slots.resize(s.ws_sz);
+            pending_dirty.all_storage_written_accts.resize(s.all_w_sz);
+            pending_dirty.all_keccak_written_accts.resize(s.all_kw_sz);
+            pending_dirty.meta_dirty_accts.resize(s.meta_d_sz);
+            pending_dirty.debited_accts.resize(s.deb_sz);
+            if (s.addr_flags_buf != nullptr) {
+                addr_storage_flags = *s.addr_flags_buf;
+            }
+            subcall_count = s.subcall_cnt;
+            used_wildcard_storage = s.used_wcard;
+            fp.has_wildcard_storage = s.fp_wcard;
+            fp.touches_fee_recipient = s.touches_fee;
+            sload_cache_missed = s.sload_cmiss;
+            sload_dirty_or_missed = s.sload_dirty;
+            used_router_spec = s.used_rspec;
+            hit_cache_miss = s.hit_cmiss;
+            fp.infinite = false;
+            fail_reason = InfReason::None;
+            fail_addr = Address{};
+            fail_sel = 0u;
+        }
+
+        [[nodiscard]] PeCodeArtifact const *
+        get_pe_artifact(bytes32_t const &code_hash) const
+        {
+            struct TlPeEntry
+            {
+                uint64_t store_id{0};
+                bytes32_t code_hash{};
+                std::shared_ptr<PeCodeArtifact const> art{};
+            };
+            thread_local std::array<TlPeEntry, 512> tl_pe{};
+
+            uint64_t w0 = 0;
+            std::memcpy(&w0, code_hash.bytes, sizeof(w0));
+            size_t const cidx =
+                static_cast<size_t>((w0 * 0x9e3779b97f4a7c15ULL) >> 55);
+            auto &ce = tl_pe[cidx];
+            uint64_t const sid = store.store_id();
+            if (sid != 0u && ce.store_id == sid && ce.code_hash == code_hash &&
+                ce.art != nullptr) {
+                return ce.art.get();
+            }
+
+            auto art = store.find_pe_artifact(code_hash);
+            if (art == nullptr) {
+                auto icode = block_state.try_find_intercode_cached(code_hash);
+                if (icode == nullptr) {
+                    return nullptr;
+                }
+                bool const do_prof =
+                    MONAD_UNLIKELY(inf_diag_collector().top_n > 0);
+                auto const t0 = do_prof ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
+                art = store.find_or_build_pe_artifact(
+                    code_hash, {icode->code(), *icode->code_size()});
+                if (do_prof) {
+                    inf_diag_collector().record_pe_build(static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count()));
+                }
+            }
+            if (art != nullptr && sid != 0u) {
+                ce.store_id = sid;
+                ce.code_hash = code_hash;
+                ce.art = art;
+            }
+            return art.get();
+        }
 
         [[nodiscard]] bool is_pure_precompile(Address const &a) const noexcept
         {
@@ -5091,11 +6087,20 @@ namespace
             pending_dirty.guards.push_back(g);
         }
 
-        void mark_inf(bool const cache_miss = false) noexcept
+        void mark_inf(
+            bool const cache_miss = false,
+            InfReason const reason = InfReason::Other,
+            Address const &faddr = Address{},
+            uint32_t const fsel = 0u) noexcept
         {
             fp.infinite = true;
             if (cache_miss) {
                 hit_cache_miss = true;
+            }
+            if (fail_reason == InfReason::None) {
+                fail_reason = reason;
+                fail_addr = faddr;
+                fail_sel = fsel;
             }
         }
 
@@ -5366,6 +6371,9 @@ namespace
             emit_slot_key_only(addr, slot, is_write);
             if (is_write) {
                 pending_dirty.written_slots.push_back(DirtySlotKey{addr, slot});
+                if (!active_sstore_vals.empty()) {
+                    taint_active_sstore_slot(addr, slot);
+                }
             }
         }
 
@@ -5380,6 +6388,23 @@ namespace
                     pending_dirty.all_storage_written_accts.end()) {
                     pending_dirty.all_storage_written_accts.push_back(addr);
                 }
+                if (!active_sstore_vals.empty()) {
+                    taint_active_sstore_all(addr, /*keccak_only=*/false);
+                }
+            }
+        }
+
+        void emit_all_keccak_storage_access(Address const &addr)
+        {
+            emit_all_storage_raw(addr, /*is_write=*/true);
+            if (std::find(
+                    pending_dirty.all_keccak_written_accts.begin(),
+                    pending_dirty.all_keccak_written_accts.end(),
+                    addr) == pending_dirty.all_keccak_written_accts.end()) {
+                pending_dirty.all_keccak_written_accts.push_back(addr);
+            }
+            if (!active_sstore_vals.empty()) {
+                taint_active_sstore_all(addr, /*keccak_only=*/true);
             }
         }
 
@@ -5405,6 +6430,14 @@ namespace
                     pending_dirty.all_storage_written_accts.begin(),
                     pending_dirty.all_storage_written_accts.end(),
                     addr) != pending_dirty.all_storage_written_accts.end()) {
+                sload_dirty_or_missed = true;
+                return std::nullopt;
+            }
+            if (!BlockDirtyTracker::is_small_flat_slot(slot) &&
+                std::find(
+                    pending_dirty.all_keccak_written_accts.begin(),
+                    pending_dirty.all_keccak_written_accts.end(),
+                    addr) != pending_dirty.all_keccak_written_accts.end()) {
                 sload_dirty_or_missed = true;
                 return std::nullopt;
             }
@@ -5901,14 +6934,21 @@ namespace
         void dispatch_subcall(
             FrameCtx const &parent_ctx, StaticSubCallKind const kind,
             Address const &target, std::optional<uint256_t> const &val_opt,
-            SymCallDataView const &sub_cd, bool const repeated_in_loop = false)
+            SymCallDataView const &sub_cd, bool const repeated_in_loop = false,
+            bool const capture_ret = false,
+            std::vector<uint8_t> *const out_ret_v = nullptr,
+            std::vector<uint8_t> *const out_ret_k = nullptr,
+            bool *const out_ret_det = nullptr)
         {
+            if (out_ret_det != nullptr) {
+                *out_ret_det = false;
+            }
             if (fp.infinite) {
                 return;
             }
             if (++subcall_count > MAX_SUBCALLS_PER_TX ||
                 parent_ctx.depth >= MAX_SUBCALL_DEPTH) {
-                mark_inf();
+                mark_inf(false, InfReason::SubDepthOrCount, target, 0u);
                 return;
             }
 
@@ -5933,12 +6973,66 @@ namespace
             // DELEGATECALL (or a reverting nonzero-value CALL inside STATICCALL)
             // avoids touching state.original_[target].
             if (is_pure_precompile(target)) {
+                auto const try_eval_pure_precompile = [&]() {
+                    if (!capture_ret || out_ret_v == nullptr ||
+                        out_ret_k == nullptr || out_ret_det == nullptr) {
+                        return;
+                    }
+                    if (target == Address{4} && sub_cd.has_known_size &&
+                        sub_cd.size <= 4096u &&
+                        (sub_cd.exact_bytes || sub_cd.raw_known != nullptr)) {
+                        out_ret_v->assign(sub_cd.raw.begin(), sub_cd.raw.end());
+                        if (sub_cd.exact_bytes) {
+                            out_ret_k->assign(sub_cd.raw.size(), 1u);
+                        }
+                        else {
+                            out_ret_k->assign(
+                                sub_cd.raw_known,
+                                sub_cd.raw_known + sub_cd.raw.size());
+                        }
+                        *out_ret_det = true;
+                        return;
+                    }
+                    if (!sub_cd.exact_bytes) {
+                        return;
+                    }
+                    byte_string_view const in{
+                        sub_cd.raw.data(), sub_cd.raw.size()};
+                    if (target == Address{1} || target == Address{2} ||
+                        target == Address{3}) {
+                        PrecompileResult const res =
+                            (target == Address{1})
+                                ? ecrecover_execute(in)
+                                : (target == Address{2}
+                                       ? sha256_execute(in)
+                                       : ripemd160_execute(in));
+                        if (res.status_code == MONAD_STATUS_SUCCESS) {
+                            if (res.obuf != nullptr && res.output_size > 0u) {
+                                out_ret_v->assign(
+                                    res.obuf, res.obuf + res.output_size);
+                                out_ret_k->assign(res.output_size, 1u);
+                            }
+                            else {
+                                out_ret_v->clear();
+                                out_ret_k->clear();
+                            }
+                            if (res.obuf != nullptr) {
+                                std::free(res.obuf);
+                            }
+                            *out_ret_det = true;
+                        }
+                        else if (res.obuf != nullptr) {
+                            std::free(res.obuf);
+                        }
+                    }
+                };
                 if (kind == StaticSubCallKind::DelegateCall) {
                     return;
                 }
                 if (kind == StaticSubCallKind::StaticCall) {
                     auto const ra = resolve_account(target);
                     emit_meta_read(target, ra);
+                    try_eval_pure_precompile();
                     return;
                 }
                 // StaticSubCallKind::Call
@@ -5948,17 +7042,19 @@ namespace
                     }
                     auto const ra = resolve_account(target);
                     emit_meta_read(target, ra);
+                    try_eval_pure_precompile();
                     return;
                 }
                 if (is_zero_val) {
                     auto const ra = resolve_account(target);
                     emit_meta_read(target, ra);
+                    try_eval_pure_precompile();
                     return;
                 }
                 // Positive/unknown ETH transfer to precompile:
                 auto const ra = resolve_account(target);
                 if (ra.status == AcctStatus::CacheMiss) {
-                    mark_inf(/*cache_miss=*/true);
+                    mark_inf(/*cache_miss=*/true, InfReason::CmSubAcct, target, 0u);
                     return;
                 }
                 emit_value_transfer(parent_ctx.self_addr, target, ra, eff_val);
@@ -5967,27 +7063,85 @@ namespace
 
             auto const ra = resolve_account(target);
             if (ra.status == AcctStatus::CacheMiss) {
-                mark_inf(/*cache_miss=*/true);
+                mark_inf(/*cache_miss=*/true, InfReason::CmSubAcct, target, 0u);
                 return;
             }
             if (ra.status == AcctStatus::UnknownMaybeCreatedOrDestroyed) {
-                mark_inf();
+                mark_inf(false, InfReason::SubMetaDirty, target, 0u);
                 return;
             }
+
+            auto const dispatch_contract_or_pe = [&](FrameCtx const &child) {
+                if (kind == StaticSubCallKind::StaticCall && capture_ret &&
+                    out_ret_v != nullptr && out_ret_k != nullptr &&
+                    out_ret_det != nullptr && store.abstract_pe_enabled() &&
+                    pe_steps_remaining > 0u &&
+                    child.depth + 1u < MAX_SUBCALL_DEPTH) {
+                    auto const snap = take_frame_snap(
+                        scratch.frames[parent_ctx.depth].ret_addr_flags_snap);
+                    uint32_t const saved_budget = pe_steps_remaining;
+                    bool det = false;
+                    if (execute_abstract_pe(
+                            ra.acct->code_hash,
+                            child,
+                            /*capture_return=*/true,
+                            out_ret_v,
+                            out_ret_k,
+                            &det,
+                            /*local_step_cap=*/320u) &&
+                        det) {
+                        *out_ret_det = true;
+                        used_abstract_pe = true;
+                        return;
+                    }
+                    restore_frame_snap(snap);
+                    pe_steps_remaining = saved_budget;
+                    *out_ret_det = false;
+                }
+                if (ra.contract != nullptr) {
+                    execute_contract_frame(*ra.contract, child);
+                    return;
+                }
+                if (store.abstract_pe_enabled() && pe_steps_remaining > 0u) {
+                    if (!execute_abstract_pe(ra.acct->code_hash, child)) {
+                        if (!fp.infinite) {
+                            mark_inf(
+                                /*cache_miss=*/true,
+                                InfReason::CmPeCode,
+                                target,
+                                0u);
+                        }
+                    }
+                    else {
+                        used_abstract_pe = true;
+                    }
+                    return;
+                }
+                mark_inf(
+                    /*cache_miss=*/true, InfReason::CmStage1Code, target, 0u);
+            };
 
             if (kind == StaticSubCallKind::StaticCall) {
                 emit_meta_read(target, ra);
                 if (ra.status == AcctStatus::KnownDead ||
                     ra.acct->code_hash == NULL_HASH) {
+                    if (capture_ret && out_ret_v != nullptr &&
+                        out_ret_k != nullptr && out_ret_det != nullptr) {
+                        out_ret_v->clear();
+                        out_ret_k->clear();
+                        *out_ret_det = true;
+                    }
                     return;
                 }
-                if (ra.contract == nullptr) {
+                if (ra.contract == nullptr && !store.abstract_pe_enabled()) {
                     mark_inf(/*cache_miss=*/true);
                     return;
                 }
-                if (repeated_in_loop && !ra.contract->is_trivial_empty &&
-                    !ra.contract->is_self_contained) {
-                    mark_inf();
+                if (repeated_in_loop && ra.contract != nullptr &&
+                    !ra.contract->is_trivial_empty &&
+                    !ra.contract->is_self_contained &&
+                    !sub_cd.has_known_selector) {
+                    mark_inf(false, InfReason::SubLoopNonSelf, target, 0u);
                     return;
                 }
                 FrameCtx child{};
@@ -5996,17 +7150,22 @@ namespace
                 child.origin = parent_ctx.origin;
                 child.call_value = uint256_t{0};
                 child.calldata =
-                    repeated_in_loop ? SymCallDataView{.exact_bytes = false, .has_known_size = false}
-                                     : sub_cd;
+                    repeated_in_loop
+                        ? SymCallDataView{
+                              .exact_bytes = false,
+                              .has_known_size = false,
+                              .has_known_selector = sub_cd.has_known_selector,
+                              .selector = sub_cd.selector}
+                        : sub_cd;
                 child.depth = parent_ctx.depth + 1u;
                 child.is_static = true;
-                execute_contract_frame(*ra.contract, child);
+                dispatch_contract_or_pe(child);
                 return;
             }
 
             if (kind == StaticSubCallKind::DelegateCall) {
                 if (repeated_in_loop) {
-                    mark_inf();
+                    mark_inf(false, InfReason::SubLoopDelegate, target, 0u);
                     return;
                 }
                 emit_meta_read(target, ra);
@@ -6014,14 +7173,14 @@ namespace
                     ra.acct->code_hash == NULL_HASH) {
                     return;
                 }
-                if (ra.contract == nullptr) {
+                if (ra.contract == nullptr && !store.abstract_pe_enabled()) {
                     mark_inf(/*cache_miss=*/true);
                     return;
                 }
                 FrameCtx child = parent_ctx;
                 child.calldata = sub_cd;
                 child.depth = parent_ctx.depth + 1u;
-                execute_contract_frame(*ra.contract, child);
+                dispatch_contract_or_pe(child);
                 return;
             }
 
@@ -6056,13 +7215,14 @@ namespace
                 !ra.acct.has_value() || ra.acct->code_hash == NULL_HASH) {
                 return;
             }
-            if (ra.contract == nullptr) {
+            if (ra.contract == nullptr && !store.abstract_pe_enabled()) {
                 mark_inf(/*cache_miss=*/true);
                 return;
             }
-            if (repeated_in_loop && !ra.contract->is_trivial_empty &&
-                !ra.contract->is_self_contained) {
-                mark_inf();
+            if (repeated_in_loop && ra.contract != nullptr &&
+                !ra.contract->is_trivial_empty &&
+                !ra.contract->is_self_contained && !sub_cd.has_known_selector) {
+                mark_inf(false, InfReason::SubLoopNonSelf, target, 0u);
                 return;
             }
 
@@ -6074,11 +7234,15 @@ namespace
                 effective_zero_val ? std::optional<uint256_t>{0} : eff_val;
             child.calldata =
                 repeated_in_loop
-                    ? SymCallDataView{.exact_bytes = false, .has_known_size = false}
+                    ? SymCallDataView{
+                          .exact_bytes = false,
+                          .has_known_size = false,
+                          .has_known_selector = sub_cd.has_known_selector,
+                          .selector = sub_cd.selector}
                     : sub_cd;
             child.depth = parent_ctx.depth + 1u;
             child.is_static = parent_ctx.is_static;
-            execute_contract_frame(*ra.contract, child);
+            dispatch_contract_or_pe(child);
         }
 
         void emit_value_transfer(
@@ -6135,7 +7299,2546 @@ namespace
             }
         }
 
+        bool execute_abstract_pe(
+            bytes32_t const &code_hash, FrameCtx const &fctx,
+            bool const capture_return = false,
+            std::vector<uint8_t> *const out_ret_val = nullptr,
+            std::vector<uint8_t> *const out_ret_known = nullptr,
+            bool *const out_ret_det = nullptr,
+            uint32_t const local_step_cap = 0u)
+        {
+            if (out_ret_det != nullptr) {
+                *out_ret_det = false;
+            }
+            if (fp.infinite || pe_steps_remaining == 0u) {
+                return false;
+            }
+            uint64_t pe_fail_key = 0u;
+            uint64_t pe_health_key = 0u;
+            auto const cur_frame_sel_early = [&]() noexcept -> uint32_t {
+                if (fctx.calldata.exact_bytes &&
+                    fctx.calldata.raw.size() >= 4u) {
+                    return (static_cast<uint32_t>(fctx.calldata.raw[0]) << 24) |
+                           (static_cast<uint32_t>(fctx.calldata.raw[1]) << 16) |
+                           (static_cast<uint32_t>(fctx.calldata.raw[2]) << 8) |
+                           static_cast<uint32_t>(fctx.calldata.raw[3]);
+                }
+                return fctx.calldata.has_known_selector
+                           ? fctx.calldata.selector
+                           : 0u;
+            };
+            if (!capture_return) {
+                uint64_t chw0 = 0u;
+                std::memcpy(&chw0, code_hash.bytes, sizeof(chw0));
+                uint32_t const esel = cur_frame_sel_early();
+                pe_health_key = fp_mix64(
+                    chw0 ^ (static_cast<uint64_t>(esel) << 1) ^
+                    (fctx.calldata.exact_bytes ? 1ULL : 0ULL));
+                if (auto const hit =
+                        block_dirty.pe_sel_health.find(pe_health_key);
+                    hit != block_dirty.pe_sel_health.end() &&
+                    hit->second.fail >= 6u &&
+                    static_cast<uint32_t>(hit->second.ok) * 8u <
+                        hit->second.fail) {
+                    mark_inf(false, InfReason::PeStepLimit, fctx.self_addr, esel);
+                    return false;
+                }
+                pe_fail_key = fp_mix64(
+                    chw0 ^ hash_account_key(fctx.self_addr) ^
+                    fp_mix64(hash_account_key(fctx.caller)) ^
+                    (fctx.is_static ? 0x101u : 0x202u) ^
+                    (fctx.call_value.has_value()
+                         ? (*fctx.call_value == 0u ? 1ULL : 2ULL)
+                         : 3ULL));
+                pe_fail_key = fp_mix64(
+                    pe_fail_key ^
+                    (static_cast<uint64_t>(pending_dirty.written_slots.size())
+                     << 32) ^
+                    (static_cast<uint64_t>(
+                         pending_dirty.all_storage_written_accts.size())
+                     << 16) ^
+                    static_cast<uint64_t>(active_sstore_vals.size()));
+                if (fctx.calldata.exact_bytes) {
+                    pe_fail_key =
+                        fp_mix64(pe_fail_key ^ fctx.calldata.raw.size() ^ 0x55u);
+                    for (uint8_t const b : fctx.calldata.raw) {
+                        pe_fail_key = fp_mix64(pe_fail_key ^ b);
+                    }
+                }
+                else if (fctx.calldata.raw_known != nullptr) {
+                    pe_fail_key =
+                        fp_mix64(pe_fail_key ^ fctx.calldata.raw.size() ^ 0xaau);
+                    for (size_t i = 0; i < fctx.calldata.raw.size(); ++i) {
+                        pe_fail_key = fp_mix64(
+                            pe_fail_key ^
+                            (static_cast<uint64_t>(fctx.calldata.raw[i]) << 8) ^
+                            fctx.calldata.raw_known[i]);
+                    }
+                }
+                else {
+                    pe_fail_key = fp_mix64(
+                        pe_fail_key ^
+                        (fctx.calldata.has_known_size
+                             ? (static_cast<uint64_t>(fctx.calldata.size) << 32)
+                             : 0xdeadbeef00000000ULL) ^
+                        (fctx.calldata.has_known_selector
+                             ? fctx.calldata.selector
+                             : 0u));
+                }
+                for (auto const &fe : failed_pe_calls) {
+                    if (fe.key == pe_fail_key) {
+                        mark_inf(false, fe.reason, fe.faddr, fe.fsel);
+                        return false;
+                    }
+                }
+            }
+            PeCodeArtifact const *const art = get_pe_artifact(code_hash);
+            if (art == nullptr) {
+                if (!capture_return) {
+                    mark_inf(
+                        /*cache_miss=*/true,
+                        InfReason::CmPeCode,
+                        fctx.self_addr,
+                        0u);
+                }
+                return false;
+            }
+            auto const &ir = art->ir;
+            if (ir.blocks().empty()) {
+                if (capture_return && out_ret_val != nullptr &&
+                    out_ret_known != nullptr && out_ret_det != nullptr) {
+                    out_ret_val->clear();
+                    out_ret_known->clear();
+                    *out_ret_det = true;
+                }
+                return true;
+            }
+
+            struct PeProfScope
+            {
+                Instantiator *self;
+                uint64_t fail_key;
+                uint64_t health_key;
+                bool active;
+                bool is_cap;
+                bool ok{false};
+                std::chrono::steady_clock::time_point t0;
+                ~PeProfScope()
+                {
+                    if (!is_cap && !self->hit_cache_miss &&
+                        !self->sload_cache_missed) {
+                        auto &h = self->block_dirty.pe_sel_health[health_key];
+                        if (ok) {
+                            if (h.ok < 65000u) {
+                                ++h.ok;
+                            }
+                        }
+                        else {
+                            if (h.fail < 65000u) {
+                                ++h.fail;
+                            }
+                            if (self->failed_pe_calls.size() < 32u) {
+                                self->failed_pe_calls.push_back(FailedPeEntry{
+                                    .key = fail_key,
+                                    .reason = self->fail_reason,
+                                    .faddr = self->fail_addr,
+                                    .fsel = self->fail_sel});
+                            }
+                        }
+                    }
+                    if (MONAD_UNLIKELY(active)) {
+                        inf_diag_collector().record_pe_timing(
+                            is_cap,
+                            ok,
+                            static_cast<uint64_t>(
+                                std::chrono::duration_cast<
+                                    std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count()));
+                    }
+                }
+            } pe_prof{
+                .self = this,
+                .fail_key = pe_fail_key,
+                .health_key = pe_health_key,
+                .active =
+                    static_cast<bool>(MONAD_UNLIKELY(inf_diag_collector().top_n > 0)),
+                .is_cap = capture_return,
+                .ok = false,
+                .t0 = MONAD_UNLIKELY(inf_diag_collector().top_n > 0)
+                          ? std::chrono::steady_clock::now()
+                          : std::chrono::steady_clock::time_point{}};
+
+            constexpr size_t PE_MAX_MEM = 4096u;
+            constexpr size_t PE_MAX_STATES = 96u;
+            constexpr uint32_t PE_MAX_WL_ENQUEUES = 112u;
+            uint32_t local_steps = 0u;
+            uint32_t wl_enqueues = 0u;
+            uint32_t const eff_local_cap =
+                (local_step_cap > 0u) ? local_step_cap : pe_steps_remaining;
+
+            auto const cur_frame_sel = [&]() noexcept -> uint32_t {
+                if (fctx.calldata.exact_bytes &&
+                    fctx.calldata.raw.size() >= 4u) {
+                    return (static_cast<uint32_t>(fctx.calldata.raw[0]) << 24) |
+                           (static_cast<uint32_t>(fctx.calldata.raw[1]) << 16) |
+                           (static_cast<uint32_t>(fctx.calldata.raw[2]) << 8) |
+                           static_cast<uint32_t>(fctx.calldata.raw[3]);
+                }
+                return fctx.calldata.has_known_selector
+                           ? fctx.calldata.selector
+                           : 0u;
+            };
+
+            struct PeState
+            {
+                std::vector<AbsVal> stack{};
+                std::vector<uint8_t> mem_val{};
+                std::vector<uint8_t> mem_known{};
+                bool mem_wiped_above{false};
+                std::vector<uint8_t> ret_val{};
+                std::vector<uint8_t> ret_known{};
+                uint32_t ret_size{0};
+                bool ret_size_known{true};
+                bool local_dirty_all{false};
+                bool local_dirty_keccak{false};
+                std::vector<std::pair<bytes32_t, AbsVal>> local_written_slots{};
+                std::vector<std::pair<bytes32_t, AbsVal>> local_tstore_slots{};
+                bool local_tstore_dirty_all{false};
+            };
+
+            auto const pe_ensure_mem = [](PeState &st, size_t const end) {
+                if (end > st.mem_val.size()) {
+                    size_t const old = st.mem_val.size();
+                    st.mem_val.resize(end, 0u);
+                    st.mem_known.resize(end, st.mem_wiped_above ? 0u : 1u);
+                    (void)old;
+                }
+            };
+            auto const pe_wipe_all = [](PeState &st) {
+                st.mem_val.clear();
+                st.mem_known.clear();
+                st.mem_wiped_above = true;
+            };
+            auto const pe_wipe_from = [](PeState &st, uint64_t const off) {
+                if (off < st.mem_known.size()) {
+                    std::memset(
+                        st.mem_known.data() + off,
+                        0,
+                        st.mem_known.size() - static_cast<size_t>(off));
+                }
+                st.mem_wiped_above = true;
+            };
+            auto const pe_wipe_range = [&](PeState &st,
+                                           uint64_t const off,
+                                           uint64_t const len) {
+                if (len == 0u) {
+                    return;
+                }
+                if (off >= PE_MAX_MEM) {
+                    st.mem_wiped_above = true;
+                    return;
+                }
+                size_t const clamped_len = static_cast<size_t>(
+                    std::min<uint64_t>(len, PE_MAX_MEM - off));
+                size_t const end = static_cast<size_t>(off) + clamped_len;
+                pe_ensure_mem(st, end);
+                std::memset(st.mem_known.data() + off, 0, clamped_len);
+                if (len > PE_MAX_MEM - off) {
+                    st.mem_wiped_above = true;
+                }
+            };
+            auto const pe_mload = [&](PeState const &st,
+                                      AbsVal const &off_v) -> AbsVal {
+                uint64_t off = 0;
+                if (!off_v.is_exact_u64(off)) {
+                    return AbsVal::top();
+                }
+                if (off >= PE_MAX_MEM) {
+                    return st.mem_wiped_above ? AbsVal::top()
+                                              : AbsVal::exact(0);
+                }
+                uint8_t vbuf[32]{};
+                uint8_t mbuf[32]{};
+                for (uint64_t b = 0; b < 32u; ++b) {
+                    uint64_t const idx = off + b;
+                    if (idx < st.mem_val.size()) {
+                        if (st.mem_known[idx] != 0u) {
+                            vbuf[b] = st.mem_val[idx];
+                            mbuf[b] = 0xffu;
+                        }
+                    }
+                    else if (!st.mem_wiped_above) {
+                        vbuf[b] = 0u;
+                        mbuf[b] = 0xffu;
+                    }
+                }
+                return AbsVal{
+                    .val = load_be<uint256_t>(vbuf),
+                    .mask = load_be<uint256_t>(mbuf)};
+            };
+            auto const pe_mstore = [&](PeState &st,
+                                       AbsVal const &off_v,
+                                       AbsVal const &v) {
+                uint64_t off = 0;
+                if (!off_v.is_exact_u64(off)) {
+                    pe_wipe_all(st);
+                    return;
+                }
+                if (off >= PE_MAX_MEM) {
+                    st.mem_wiped_above = true;
+                    return;
+                }
+                bytes32_t const vb = store_be_as<bytes32_t>(v.val);
+                bytes32_t const mb = store_be_as<bytes32_t>(v.mask);
+                size_t const n = static_cast<size_t>(
+                    std::min<uint64_t>(32u, PE_MAX_MEM - off));
+                pe_ensure_mem(st, static_cast<size_t>(off) + n);
+                for (size_t b = 0; b < n; ++b) {
+                    if (mb.bytes[b] == 0xffu) {
+                        st.mem_val[off + b] = vb.bytes[b];
+                        st.mem_known[off + b] = 1u;
+                    }
+                    else {
+                        st.mem_val[off + b] = 0u;
+                        st.mem_known[off + b] = 0u;
+                    }
+                }
+                if (n < 32u) {
+                    st.mem_wiped_above = true;
+                }
+            };
+            auto const pe_mstore8 = [&](PeState &st,
+                                        AbsVal const &off_v,
+                                        AbsVal const &v) {
+                uint64_t off = 0;
+                if (!off_v.is_exact_u64(off)) {
+                    pe_wipe_all(st);
+                    return;
+                }
+                if (off >= PE_MAX_MEM) {
+                    st.mem_wiped_above = true;
+                    return;
+                }
+                pe_ensure_mem(st, static_cast<size_t>(off) + 1u);
+                if ((v.mask & 0xffu) == 0xffu) {
+                    st.mem_val[off] = static_cast<uint8_t>(v.val & 0xffu);
+                    st.mem_known[off] = 1u;
+                }
+                else {
+                    st.mem_val[off] = 0u;
+                    st.mem_known[off] = 0u;
+                }
+            };
+            auto const pe_read_slice = [&](PeState const &st,
+                                           uint64_t const off,
+                                           size_t const len,
+                                           std::vector<uint8_t> &dv,
+                                           std::vector<uint8_t> &dk) {
+                dv.resize(len);
+                dk.resize(len);
+                for (size_t i = 0; i < len; ++i) {
+                    uint64_t const idx = off + i;
+                    if (idx < st.mem_val.size()) {
+                        dv[i] = st.mem_val[idx];
+                        dk[i] = st.mem_known[idx];
+                    }
+                    else {
+                        dv[i] = 0u;
+                        dk[i] = st.mem_wiped_above ? 0u : 1u;
+                    }
+                }
+            };
+
+            auto const compute_pe_rsig = [&](PeState const &st) noexcept {
+                uint64_t h = 0x9e3779b97f4a7c15ULL ^ st.stack.size();
+                uint32_t found = 0;
+                for (size_t idx = st.stack.size(); idx > 0 && found < 8u;
+                     --idx) {
+                    uint64_t v = 0;
+                    if (st.stack[idx - 1].is_exact_u64(v) &&
+                        art->lookup_jumpdest(v) != PeCodeArtifact::INVALID_BID) {
+                        h = fp_mix64(h ^ ((idx << 32) | v));
+                        ++found;
+                    }
+                }
+                return h;
+            };
+
+            auto const join_pe_state = [](PeState &dst, PeState const &src,
+                                          bool &changed) -> bool {
+                if (dst.stack.size() != src.stack.size()) {
+                    return false;
+                }
+                changed = false;
+                for (size_t i = 0; i < dst.stack.size(); ++i) {
+                    AbsVal const j = AbsVal::join(dst.stack[i], src.stack[i]);
+                    if (!(j == dst.stack[i])) {
+                        dst.stack[i] = j;
+                        changed = true;
+                    }
+                }
+                size_t const msz =
+                    std::max(dst.mem_val.size(), src.mem_val.size());
+                if (dst.mem_val.size() < msz) {
+                    dst.mem_val.resize(msz, 0u);
+                    dst.mem_known.resize(msz, dst.mem_wiped_above ? 0u : 1u);
+                }
+                for (size_t i = 0; i < msz; ++i) {
+                    if (dst.mem_known[i] == 0u) {
+                        continue;
+                    }
+                    uint8_t const sv =
+                        (i < src.mem_val.size()) ? src.mem_val[i] : 0u;
+                    uint8_t const sk = (i < src.mem_known.size())
+                                           ? src.mem_known[i]
+                                           : (src.mem_wiped_above ? 0u : 1u);
+                    if (sk == 0u || sv != dst.mem_val[i]) {
+                        dst.mem_known[i] = 0u;
+                        dst.mem_val[i] = 0u;
+                        changed = true;
+                    }
+                }
+                if (src.mem_wiped_above && !dst.mem_wiped_above) {
+                    dst.mem_wiped_above = true;
+                    changed = true;
+                }
+                if (dst.ret_size_known) {
+                    if (!src.ret_size_known || dst.ret_size != src.ret_size) {
+                        dst.ret_size_known = false;
+                        dst.ret_val.clear();
+                        dst.ret_known.clear();
+                        changed = true;
+                    }
+                    else {
+                        for (size_t i = 0; i < dst.ret_known.size(); ++i) {
+                            if (dst.ret_known[i] != 0u &&
+                                (i >= src.ret_known.size() ||
+                                 src.ret_known[i] == 0u ||
+                                 src.ret_val[i] != dst.ret_val[i])) {
+                                dst.ret_known[i] = 0u;
+                                dst.ret_val[i] = 0u;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if (src.local_dirty_keccak && !dst.local_dirty_keccak) {
+                    dst.local_dirty_keccak = true;
+                    changed = true;
+                }
+                if (src.local_dirty_all && !dst.local_dirty_all) {
+                    dst.local_dirty_all = true;
+                    dst.local_written_slots.clear();
+                    changed = true;
+                }
+                else if (!dst.local_dirty_all) {
+                    for (auto &[dsk, dv] : dst.local_written_slots) {
+                        bool found_in_src = false;
+                        for (auto const &[ssk, sv] : src.local_written_slots) {
+                            if (ssk == dsk) {
+                                AbsVal const j = AbsVal::join(dv, sv);
+                                if (!(j == dv)) {
+                                    dv = j;
+                                    changed = true;
+                                }
+                                found_in_src = true;
+                                break;
+                            }
+                        }
+                        if (!found_in_src && !dv.is_top()) {
+                            dv = AbsVal::top();
+                            changed = true;
+                        }
+                    }
+                    for (auto const &[ssk, sv] : src.local_written_slots) {
+                        (void)sv;
+                        bool found = false;
+                        for (auto const &[dsk, _] : dst.local_written_slots) {
+                            if (dsk == ssk) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            if (dst.local_written_slots.size() >= 64u) {
+                                dst.local_dirty_all = true;
+                                dst.local_written_slots.clear();
+                                changed = true;
+                                break;
+                            }
+                            dst.local_written_slots.emplace_back(
+                                ssk, AbsVal::top());
+                            changed = true;
+                        }
+                    }
+                }
+                if (src.local_tstore_dirty_all && !dst.local_tstore_dirty_all) {
+                    dst.local_tstore_dirty_all = true;
+                    dst.local_tstore_slots.clear();
+                    changed = true;
+                }
+                else if (!dst.local_tstore_dirty_all) {
+                    for (auto &[dsk, dv] : dst.local_tstore_slots) {
+                        bool found_in_src = false;
+                        for (auto const &[ssk, sv] : src.local_tstore_slots) {
+                            if (ssk == dsk) {
+                                AbsVal const j = AbsVal::join(dv, sv);
+                                if (!(j == dv)) {
+                                    dv = j;
+                                    changed = true;
+                                }
+                                found_in_src = true;
+                                break;
+                            }
+                        }
+                        if (!found_in_src && !dv.is_top()) {
+                            dv = AbsVal::top();
+                            changed = true;
+                        }
+                    }
+                    for (auto const &[ssk, sv] : src.local_tstore_slots) {
+                        (void)sv;
+                        bool found = false;
+                        for (auto const &[dsk, _] : dst.local_tstore_slots) {
+                            if (dsk == ssk) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            if (dst.local_tstore_slots.size() >= 32u) {
+                                dst.local_tstore_dirty_all = true;
+                                dst.local_tstore_slots.clear();
+                                changed = true;
+                                break;
+                            }
+                            dst.local_tstore_slots.emplace_back(
+                                ssk, AbsVal::top());
+                            changed = true;
+                        }
+                    }
+                }
+                return true;
+            };
+
+            struct PeKey
+            {
+                uint32_t bid;
+                uint64_t rsig;
+                bool operator==(PeKey const &) const noexcept = default;
+            };
+            struct PeKeyHash
+            {
+                size_t operator()(PeKey const &k) const noexcept
+                {
+                    return fp_mix64(
+                        k.rsig ^ (static_cast<uint64_t>(k.bid) << 32));
+                }
+            };
+            struct PePqItem
+            {
+                uint32_t rpo;
+                uint32_t seq;
+                PeKey key;
+                bool operator>(PePqItem const &o) const noexcept
+                {
+                    return rpo != o.rpo ? (rpo > o.rpo) : (seq > o.seq);
+                }
+            };
+
+            bool worklist_mode = false;
+            ankerl::unordered_dense::map<PeKey, PeState, PeKeyHash> states{};
+            ankerl::unordered_dense::map<uint32_t, std::vector<uint64_t>>
+                bid_rsigs{};
+            std::priority_queue<
+                PePqItem, std::vector<PePqItem>, std::greater<PePqItem>>
+                pq{};
+            ankerl::unordered_dense::set<PeKey, PeKeyHash> in_pq{};
+            uint32_t pq_seq = 0;
+
+            auto const enqueue_pe = [&](uint32_t const bid,
+                                        PeState const &st_in) -> bool {
+                if (bid >= ir.blocks().size() ||
+                    ++wl_enqueues > PE_MAX_WL_ENQUEUES) {
+                    return false;
+                }
+                uint64_t const rsig = compute_pe_rsig(st_in);
+                PeKey const k{bid, rsig};
+                if (auto it = states.find(k); it != states.end()) {
+                    bool chg = false;
+                    if (!join_pe_state(it->second, st_in, chg)) {
+                        return false;
+                    }
+                    if (chg && !in_pq.contains(k)) {
+                        in_pq.insert(k);
+                        pq.push(PePqItem{art->rpo_ranks[bid], pq_seq++, k});
+                    }
+                    return true;
+                }
+                auto &rs_list = bid_rsigs[bid];
+                if (rs_list.size() < 8u && states.size() < PE_MAX_STATES) {
+                    rs_list.push_back(rsig);
+                    states.emplace(k, st_in);
+                    in_pq.insert(k);
+                    pq.push(PePqItem{art->rpo_ranks[bid], pq_seq++, k});
+                    return true;
+                }
+                for (uint64_t const ers : rs_list) {
+                    PeKey const ek{bid, ers};
+                    auto &dst = states.at(ek);
+                    if (dst.stack.size() == st_in.stack.size()) {
+                        bool chg = false;
+                        if (!join_pe_state(dst, st_in, chg)) {
+                            return false;
+                        }
+                        if (chg && !in_pq.contains(ek)) {
+                            in_pq.insert(ek);
+                            pq.push(
+                                PePqItem{art->rpo_ranks[bid], pq_seq++, ek});
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            // Stack-aware pure-revert lookahead: proves that a JumpI arm
+            // unconditionally reverts with zero state reads/writes/calls even
+            // when it calls shared Solidity `--via-ir` ABI-encoding helpers.
+            auto const is_pure_revert_probe =
+                [&](uint32_t const start_bid,
+                    std::vector<AbsVal> const &init_stack) -> bool {
+                struct ProbeFrame
+                {
+                    uint32_t bid;
+                    std::vector<AbsVal> stk;
+                };
+                std::vector<ProbeFrame> work{};
+                work.reserve(4);
+                work.push_back(ProbeFrame{start_bid, init_stack});
+                uint32_t psteps = 0u;
+                while (!work.empty()) {
+                    ProbeFrame pf = std::move(work.back());
+                    work.pop_back();
+                    for (;;) {
+                        if (++psteps > 40u || pf.bid >= ir.blocks().size()) {
+                            return false;
+                        }
+                        if (pf.bid < art->pure_revert_blks.size() &&
+                            art->pure_revert_blks[pf.bid] != 0u) {
+                            break; // guaranteed pure revert
+                        }
+                        auto const &pblk = ir.blocks()[pf.bid];
+                        bool underflow = false;
+                        for (Instruction const &ins : pblk.instrs) {
+                            if (pf.stk.size() < ins.stack_args()) {
+                                underflow = true;
+                                break;
+                            }
+                            switch (ins.opcode()) {
+                            case OpCode::Push:
+                                pf.stk.push_back(
+                                    AbsVal::exact(ins.immediate_value()));
+                                break;
+                            case OpCode::Pop:
+                                pf.stk.pop_back();
+                                break;
+                            case OpCode::Dup:
+                            case OpCode::DupN: {
+                                uint8_t const n = ins.index();
+                                pf.stk.push_back(pf.stk[pf.stk.size() - n]);
+                                break;
+                            }
+                            case OpCode::Swap:
+                            case OpCode::SwapN: {
+                                uint8_t const n = ins.index();
+                                std::swap(
+                                    pf.stk.back(),
+                                    pf.stk[pf.stk.size() - 1u - n]);
+                                break;
+                            }
+                            case OpCode::Exchange: {
+                                auto const [n, m] = ins.exchange_indices();
+                                std::swap(
+                                    pf.stk[pf.stk.size() - 1u - n],
+                                    pf.stk[pf.stk.size() - 1u - m]);
+                                break;
+                            }
+                            case OpCode::MStore:
+                            case OpCode::MStore8:
+                            case OpCode::MCopy:
+                            case OpCode::CallDataCopy:
+                            case OpCode::CodeCopy:
+                            case OpCode::ReturnDataCopy:
+                            case OpCode::TStore:
+                            case OpCode::Log:
+                                for (uint8_t k = 0; k < ins.stack_args(); ++k) {
+                                    pf.stk.pop_back();
+                                }
+                                break;
+                            case OpCode::Add: {
+                                auto const a = pf.stk.back();
+                                pf.stk.pop_back();
+                                auto const b = pf.stk.back();
+                                pf.stk.pop_back();
+                                pf.stk.push_back(
+                                    (a.is_exact() && b.is_exact())
+                                        ? AbsVal::exact(a.val + b.val)
+                                        : AbsVal::top());
+                                break;
+                            }
+                            case OpCode::Sub: {
+                                auto const a = pf.stk.back();
+                                pf.stk.pop_back();
+                                auto const b = pf.stk.back();
+                                pf.stk.pop_back();
+                                pf.stk.push_back(
+                                    (a.is_exact() && b.is_exact())
+                                        ? AbsVal::exact(a.val - b.val)
+                                        : AbsVal::top());
+                                break;
+                            }
+                            case OpCode::Eq: {
+                                auto const a = pf.stk.back();
+                                pf.stk.pop_back();
+                                auto const b = pf.stk.back();
+                                pf.stk.pop_back();
+                                pf.stk.push_back(abs_eq(a, b));
+                                break;
+                            }
+                            case OpCode::IsZero: {
+                                auto const a = pf.stk.back();
+                                pf.stk.pop_back();
+                                pf.stk.push_back(abs_iszero(a));
+                                break;
+                            }
+                            case OpCode::And: {
+                                auto const a = pf.stk.back();
+                                pf.stk.pop_back();
+                                auto const b = pf.stk.back();
+                                pf.stk.pop_back();
+                                pf.stk.push_back(abs_and(a, b));
+                                break;
+                            }
+                            case OpCode::Or: {
+                                auto const a = pf.stk.back();
+                                pf.stk.pop_back();
+                                auto const b = pf.stk.back();
+                                pf.stk.pop_back();
+                                pf.stk.push_back(abs_or(a, b));
+                                break;
+                            }
+                            case OpCode::Mul:
+                            case OpCode::Div:
+                            case OpCode::SDiv:
+                            case OpCode::Mod:
+                            case OpCode::SMod:
+                            case OpCode::AddMod:
+                            case OpCode::MulMod:
+                            case OpCode::Exp:
+                            case OpCode::SignExtend:
+                            case OpCode::Lt:
+                            case OpCode::Gt:
+                            case OpCode::SLt:
+                            case OpCode::SGt:
+                            case OpCode::XOr:
+                            case OpCode::Not:
+                            case OpCode::Byte:
+                            case OpCode::Shl:
+                            case OpCode::Shr:
+                            case OpCode::Sar:
+                            case OpCode::Clz:
+                            case OpCode::Sha3:
+                            case OpCode::Address:
+                            case OpCode::Origin:
+                            case OpCode::Caller:
+                            case OpCode::CallValue:
+                            case OpCode::CallDataLoad:
+                            case OpCode::CallDataSize:
+                            case OpCode::CodeSize:
+                            case OpCode::Coinbase:
+                            case OpCode::Timestamp:
+                            case OpCode::Number:
+                            case OpCode::Difficulty:
+                            case OpCode::GasLimit:
+                            case OpCode::ChainId:
+                            case OpCode::BaseFee:
+                            case OpCode::Pc:
+                            case OpCode::ReturnDataSize:
+                            case OpCode::GasPrice:
+                            case OpCode::MSize:
+                            case OpCode::Gas:
+                            case OpCode::BlobBaseFee:
+                            case OpCode::SlotNum:
+                            case OpCode::BlobHash:
+                            case OpCode::TLoad:
+                            case OpCode::MLoad:
+                                for (uint8_t k = 0; k < ins.stack_args(); ++k) {
+                                    pf.stk.pop_back();
+                                }
+                                pf.stk.push_back(AbsVal::top());
+                                break;
+                            default:
+                                // State-touching or unknown opcode: cannot prune
+                                return false;
+                            }
+                        }
+                        if (underflow) {
+                            break; // stack underflow reverts immediately
+                        }
+                        bool done_branch = false;
+                        switch (pblk.terminator) {
+                        case Terminator::Revert:
+                        case Terminator::InvalidInstruction:
+                            done_branch = true;
+                            break;
+                        case Terminator::FallThrough:
+                            pf.bid = static_cast<uint32_t>(
+                                pblk.fallthrough_dest);
+                            break;
+                        case Terminator::Jump: {
+                            if (pf.stk.empty()) {
+                                done_branch = true;
+                                break;
+                            }
+                            AbsVal const dv = pf.stk.back();
+                            pf.stk.pop_back();
+                            uint64_t jpc = 0;
+                            if (!dv.is_exact_u64(jpc)) {
+                                return false;
+                            }
+                            uint32_t const nb = art->lookup_jumpdest(jpc);
+                            if (nb == PeCodeArtifact::INVALID_BID) {
+                                done_branch = true;
+                            }
+                            else {
+                                pf.bid = nb;
+                            }
+                            break;
+                        }
+                        case Terminator::JumpI: {
+                            if (pf.stk.size() < 2u) {
+                                done_branch = true;
+                                break;
+                            }
+                            AbsVal const dv = pf.stk.back();
+                            pf.stk.pop_back();
+                            AbsVal const cv = pf.stk.back();
+                            pf.stk.pop_back();
+                            bool const ct = !(cv.is_exact() && cv.val == 0u);
+                            bool const cf = ((cv.mask & cv.val) == 0u);
+                            uint64_t jpc = 0;
+                            bool const dex = dv.is_exact_u64(jpc);
+                            uint32_t const tb =
+                                dex ? art->lookup_jumpdest(jpc)
+                                    : PeCodeArtifact::INVALID_BID;
+                            uint32_t const fb = static_cast<uint32_t>(
+                                pblk.fallthrough_dest);
+                            if (ct && !cf) {
+                                if (!dex) {
+                                    return false;
+                                }
+                                if (tb == PeCodeArtifact::INVALID_BID) {
+                                    done_branch = true;
+                                }
+                                else {
+                                    pf.bid = tb;
+                                }
+                            }
+                            else if (cf && !ct) {
+                                pf.bid = fb;
+                            }
+                            else if (ct && cf) {
+                                if (!dex) {
+                                    return false;
+                                }
+                                if (tb != PeCodeArtifact::INVALID_BID) {
+                                    if (work.size() >= 4u) {
+                                        return false;
+                                    }
+                                    work.push_back(ProbeFrame{tb, pf.stk});
+                                }
+                                pf.bid = fb;
+                            }
+                            else {
+                                done_branch = true;
+                            }
+                            break;
+                        }
+                        default:
+                            return false;
+                        }
+                        if (done_branch) {
+                            break;
+                        }
+                    }
+                }
+                return true;
+            };
+
+            ankerl::unordered_dense::map<uint32_t, uint8_t> inline_be_cnt{};
+
+            struct SeenPeCall
+            {
+                uint64_t hash;
+                size_t ws_sz;
+                size_t all_w_sz;
+                size_t all_kw_sz;
+            };
+            std::vector<SeenPeCall> seen_calls{};
+
+            PeState cur_st{};
+            cur_st.stack.reserve(32);
+            uint32_t cur_bid = 0u;
+            bool has_cur = true;
+
+            while (has_cur) {
+                if (fp.infinite) {
+                    return false;
+                }
+                if (pe_steps_remaining == 0u || ++local_steps > eff_local_cap) {
+                    if (!capture_return) {
+                        mark_inf(
+                            false,
+                            InfReason::PeStepLimit,
+                            fctx.self_addr,
+                            cur_frame_sel());
+                    }
+                    return false;
+                }
+                --pe_steps_remaining;
+
+                auto const &blk = ir.blocks()[cur_bid];
+                bool aborted_path = false;
+                bool fatal_inf = false;
+
+                auto const pop1 = [&]() -> AbsVal {
+                    if (cur_st.stack.empty()) {
+                        aborted_path = true;
+                        return AbsVal::top();
+                    }
+                    AbsVal const v = cur_st.stack.back();
+                    cur_st.stack.pop_back();
+                    return v;
+                };
+
+                for (Instruction const &ins : blk.instrs) {
+                    if (aborted_path || fatal_inf) {
+                        break;
+                    }
+                    if (cur_st.stack.size() < ins.stack_args()) {
+                        aborted_path = true;
+                        break;
+                    }
+
+                    switch (ins.opcode()) {
+                    case OpCode::Push:
+                        cur_st.stack.push_back(
+                            AbsVal::exact(ins.immediate_value()));
+                        break;
+                    case OpCode::Pop:
+                        (void)pop1();
+                        break;
+                    case OpCode::Dup:
+                    case OpCode::DupN: {
+                        uint8_t const n = ins.index();
+                        cur_st.stack.push_back(
+                            cur_st.stack[cur_st.stack.size() - n]);
+                        break;
+                    }
+                    case OpCode::Swap:
+                    case OpCode::SwapN: {
+                        uint8_t const n = ins.index();
+                        std::swap(
+                            cur_st.stack.back(),
+                            cur_st.stack[cur_st.stack.size() - 1u - n]);
+                        break;
+                    }
+                    case OpCode::Exchange: {
+                        auto const [n, m] = ins.exchange_indices();
+                        std::swap(
+                            cur_st.stack[cur_st.stack.size() - 1u - n],
+                            cur_st.stack[cur_st.stack.size() - 1u - m]);
+                        break;
+                    }
+                    case OpCode::Add: {
+                        auto const a = pop1(), b = pop1();
+                        if (a.is_exact() && b.is_exact()) {
+                            cur_st.stack.push_back(AbsVal::exact(a.val + b.val));
+                        }
+                        else if (a.is_exact() && a.val == 0u) {
+                            cur_st.stack.push_back(b);
+                        }
+                        else if (b.is_exact() && b.val == 0u) {
+                            cur_st.stack.push_back(a);
+                        }
+                        else if (
+                            (a.is_keccak_top && b.is_exact() &&
+                             b.val < 65536u) ||
+                            (b.is_keccak_top && a.is_exact() &&
+                             a.val < 65536u)) {
+                            cur_st.stack.push_back(AbsVal::top_keccak());
+                        }
+                        else {
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        break;
+                    }
+                    case OpCode::Sub: {
+                        auto const a = pop1(), b = pop1();
+                        if (a.is_exact() && b.is_exact()) {
+                            cur_st.stack.push_back(AbsVal::exact(a.val - b.val));
+                        }
+                        else if (b.is_exact() && b.val == 0u) {
+                            cur_st.stack.push_back(a);
+                        }
+                        else {
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        break;
+                    }
+                    case OpCode::Mul: {
+                        auto const a = pop1(), b = pop1();
+                        if (a.is_exact() && b.is_exact()) {
+                            cur_st.stack.push_back(AbsVal::exact(a.val * b.val));
+                        }
+                        else if (
+                            (a.is_exact() && a.val == 0u) ||
+                            (b.is_exact() && b.val == 0u)) {
+                            cur_st.stack.push_back(AbsVal::exact(0u));
+                        }
+                        else if (a.is_exact() && a.val == 1u) {
+                            cur_st.stack.push_back(b);
+                        }
+                        else if (b.is_exact() && b.val == 1u) {
+                            cur_st.stack.push_back(a);
+                        }
+                        else {
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        break;
+                    }
+                    case OpCode::Div:
+                    case OpCode::SDiv:
+                    case OpCode::Mod:
+                    case OpCode::SMod: {
+                        auto const a = pop1(), b = pop1();
+                        if (b.is_exact() && b.val == 0u) {
+                            cur_st.stack.push_back(AbsVal::exact(0u));
+                        }
+                        else if (a.is_exact() && b.is_exact()) {
+                            StaticExprOp const sop =
+                                (ins.opcode() == OpCode::Div)
+                                    ? StaticExprOp::Div
+                                    : (ins.opcode() == OpCode::SDiv
+                                           ? StaticExprOp::SDiv
+                                           : (ins.opcode() == OpCode::Mod
+                                                  ? StaticExprOp::Mod
+                                                  : StaticExprOp::SMod));
+                            cur_st.stack.push_back(AbsVal::exact(
+                                eval_binary_u256(sop, a.val, b.val)));
+                        }
+                        else {
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        break;
+                    }
+                    case OpCode::AddMod:
+                    case OpCode::MulMod: {
+                        auto const a = pop1(), b = pop1(), m = pop1();
+                        if (m.is_exact() && m.val == 0u) {
+                            cur_st.stack.push_back(AbsVal::exact(0u));
+                        }
+                        else if (a.is_exact() && b.is_exact() && m.is_exact()) {
+                            cur_st.stack.push_back(AbsVal::exact(
+                                ins.opcode() == OpCode::AddMod
+                                    ? addmod(a.val, b.val, m.val)
+                                    : mulmod(a.val, b.val, m.val)));
+                        }
+                        else {
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        break;
+                    }
+                    case OpCode::Exp: {
+                        auto const a = pop1(), b = pop1();
+                        if (a.is_exact() && b.is_exact()) {
+                            cur_st.stack.push_back(
+                                AbsVal::exact(exp(a.val, b.val)));
+                        }
+                        else {
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        break;
+                    }
+                    case OpCode::SignExtend: {
+                        auto const b = pop1(), x = pop1();
+                        if (b.is_exact() && x.is_exact()) {
+                            cur_st.stack.push_back(
+                                AbsVal::exact(signextend(b.val, x.val)));
+                        }
+                        else if (b.is_exact() && b.val >= 31u) {
+                            cur_st.stack.push_back(x);
+                        }
+                        else {
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        break;
+                    }
+                    case OpCode::Lt:
+                    case OpCode::Gt:
+                    case OpCode::SLt:
+                    case OpCode::SGt: {
+                        auto const a = pop1(), b = pop1();
+                        if (a.is_exact() && b.is_exact()) {
+                            StaticExprOp const sop =
+                                (ins.opcode() == OpCode::Lt)
+                                    ? StaticExprOp::Lt
+                                    : (ins.opcode() == OpCode::Gt
+                                           ? StaticExprOp::Gt
+                                           : (ins.opcode() == OpCode::SLt
+                                                  ? StaticExprOp::SLt
+                                                  : StaticExprOp::SGt));
+                            cur_st.stack.push_back(AbsVal::exact(
+                                eval_binary_u256(sop, a.val, b.val)));
+                        }
+                        else {
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        break;
+                    }
+                    case OpCode::Eq: {
+                        auto const a = pop1(), b = pop1();
+                        cur_st.stack.push_back(abs_eq(a, b));
+                        break;
+                    }
+                    case OpCode::IsZero: {
+                        cur_st.stack.push_back(abs_iszero(pop1()));
+                        break;
+                    }
+                    case OpCode::And: {
+                        auto const a = pop1(), b = pop1();
+                        cur_st.stack.push_back(abs_and(a, b));
+                        break;
+                    }
+                    case OpCode::Or: {
+                        auto const a = pop1(), b = pop1();
+                        cur_st.stack.push_back(abs_or(a, b));
+                        break;
+                    }
+                    case OpCode::XOr: {
+                        auto const a = pop1(), b = pop1();
+                        cur_st.stack.push_back(abs_xor(a, b));
+                        break;
+                    }
+                    case OpCode::Not: {
+                        cur_st.stack.push_back(abs_not(pop1()));
+                        break;
+                    }
+                    case OpCode::Byte: {
+                        auto const idx = pop1(), x = pop1();
+                        cur_st.stack.push_back(abs_byte(idx, x));
+                        break;
+                    }
+                    case OpCode::Shl: {
+                        auto const sh = pop1(), x = pop1();
+                        cur_st.stack.push_back(abs_shl(sh, x));
+                        break;
+                    }
+                    case OpCode::Shr: {
+                        auto const sh = pop1(), x = pop1();
+                        cur_st.stack.push_back(abs_shr(sh, x));
+                        break;
+                    }
+                    case OpCode::Sar: {
+                        auto const sh = pop1(), x = pop1();
+                        cur_st.stack.push_back(abs_sar(sh, x));
+                        break;
+                    }
+                    case OpCode::Clz: {
+                        auto const a = pop1();
+                        cur_st.stack.push_back(
+                            a.is_exact() ? AbsVal::exact(countl_zero(a.val))
+                                         : AbsVal::top());
+                        break;
+                    }
+                    case OpCode::Sha3: {
+                        auto const off_v = pop1(), len_v = pop1();
+                        uint64_t off = 0, len = 0;
+                        if (len_v.is_exact_u64(len) && len == 0u) {
+                            auto const h = keccak256({});
+                            cur_st.stack.push_back(
+                                AbsVal::exact(load_be<uint256_t>(h.bytes)));
+                        }
+                        else if (
+                            off_v.is_exact_u64(off) &&
+                            len_v.is_exact_u64(len) && len <= 1024u &&
+                            off <= PE_MAX_MEM && len <= PE_MAX_MEM - off) {
+                            std::array<uint8_t, 1024> kbuf{};
+                            bool all_ok = true;
+                            for (uint64_t i = 0; i < len; ++i) {
+                                uint64_t const idx = off + i;
+                                if (idx < cur_st.mem_val.size()) {
+                                    if (cur_st.mem_known[idx] == 0u) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    kbuf[i] = cur_st.mem_val[idx];
+                                }
+                                else if (cur_st.mem_wiped_above) {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            if (all_ok) {
+                                auto const h = keccak256(
+                                    {kbuf.data(), static_cast<size_t>(len)});
+                                cur_st.stack.push_back(
+                                    AbsVal::exact(load_be<uint256_t>(h.bytes)));
+                            }
+                            else {
+                                cur_st.stack.push_back(AbsVal::top_keccak());
+                            }
+                        }
+                        else {
+                            cur_st.stack.push_back(AbsVal::top_keccak());
+                        }
+                        break;
+                    }
+                    case OpCode::Address:
+                        cur_st.stack.push_back(
+                            AbsVal::exact(address_to_u256(fctx.self_addr)));
+                        break;
+                    case OpCode::Origin:
+                        cur_st.stack.push_back(
+                            AbsVal::exact(address_to_u256(fctx.origin)));
+                        break;
+                    case OpCode::Caller:
+                        cur_st.stack.push_back(
+                            AbsVal::exact(address_to_u256(fctx.caller)));
+                        break;
+                    case OpCode::CallValue:
+                        cur_st.stack.push_back(
+                            fctx.call_value.has_value()
+                                ? AbsVal::exact(*fctx.call_value)
+                                : AbsVal::top());
+                        break;
+                    case OpCode::CallDataLoad: {
+                        auto const off_v = pop1();
+                        uint64_t off = 0;
+                        if (off_v.is_exact_u64(off)) {
+                            cur_st.stack.push_back(
+                                fctx.calldata.load_abs_word(off));
+                        }
+                        else {
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        break;
+                    }
+                    case OpCode::CallDataSize:
+                        cur_st.stack.push_back(
+                            fctx.calldata.has_known_size
+                                ? AbsVal::exact(fctx.calldata.size)
+                                : AbsVal::top());
+                        break;
+                    case OpCode::CodeSize:
+                        cur_st.stack.push_back(
+                            AbsVal::exact(art->bytecode.size()));
+                        break;
+                    case OpCode::Coinbase:
+                        cur_st.stack.push_back(
+                            AbsVal::exact(address_to_u256(header.beneficiary)));
+                        break;
+                    case OpCode::Timestamp:
+                        cur_st.stack.push_back(AbsVal::exact(header.timestamp));
+                        break;
+                    case OpCode::Number:
+                        cur_st.stack.push_back(AbsVal::exact(header.number));
+                        break;
+                    case OpCode::Difficulty:
+                        cur_st.stack.push_back(AbsVal::exact(
+                            header.difficulty
+                                ? header.difficulty
+                                : load_be<uint256_t>(header.prev_randao)));
+                        break;
+                    case OpCode::GasLimit:
+                        cur_st.stack.push_back(AbsVal::exact(header.gas_limit));
+                        break;
+                    case OpCode::ChainId:
+                        cur_st.stack.push_back(AbsVal::exact(env.chain_id));
+                        break;
+                    case OpCode::BaseFee:
+                        cur_st.stack.push_back(
+                            AbsVal::exact(header.base_fee_per_gas.value_or(0)));
+                        break;
+                    case OpCode::Pc:
+                        cur_st.stack.push_back(AbsVal::exact(ins.pc()));
+                        break;
+                    case OpCode::ReturnDataSize:
+                        cur_st.stack.push_back(
+                            cur_st.ret_size_known
+                                ? AbsVal::exact(cur_st.ret_size)
+                                : AbsVal::top());
+                        break;
+                    case OpCode::GasPrice:
+                    case OpCode::MSize:
+                    case OpCode::Gas:
+                    case OpCode::BlobBaseFee:
+                    case OpCode::SlotNum:
+                        cur_st.stack.push_back(AbsVal::top());
+                        break;
+                    case OpCode::BlobHash:
+                        (void)pop1();
+                        cur_st.stack.push_back(AbsVal::top());
+                        break;
+                    case OpCode::TLoad: {
+                        auto const slot_v = pop1();
+                        if (!slot_v.is_exact()) {
+                            cur_st.stack.push_back(AbsVal::top());
+                            break;
+                        }
+                        bytes32_t const sk = store_be_as<bytes32_t>(slot_v.val);
+                        bool found = false;
+                        for (auto const &[tsk, tv] : cur_st.local_tstore_slots) {
+                            if (tsk == sk) {
+                                cur_st.stack.push_back(tv);
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            if (!cur_st.local_tstore_dirty_all &&
+                                fctx.depth == 0u) {
+                                cur_st.stack.push_back(AbsVal::exact(0u));
+                            }
+                            else {
+                                cur_st.stack.push_back(AbsVal::top());
+                            }
+                        }
+                        break;
+                    }
+                    case OpCode::TStore: {
+                        auto const slot_v = pop1();
+                        auto const val_v = pop1();
+                        if (fctx.is_static) {
+                            aborted_path = true;
+                            break;
+                        }
+                        if (!slot_v.is_exact()) {
+                            cur_st.local_tstore_dirty_all = true;
+                            cur_st.local_tstore_slots.clear();
+                        }
+                        else if (!cur_st.local_tstore_dirty_all) {
+                            bytes32_t const sk =
+                                store_be_as<bytes32_t>(slot_v.val);
+                            bool updated = false;
+                            for (auto &[tsk, tv] : cur_st.local_tstore_slots) {
+                                if (tsk == sk) {
+                                    tv = val_v;
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            if (!updated) {
+                                if (cur_st.local_tstore_slots.size() >= 32u) {
+                                    cur_st.local_tstore_dirty_all = true;
+                                    cur_st.local_tstore_slots.clear();
+                                }
+                                else {
+                                    cur_st.local_tstore_slots.emplace_back(
+                                        sk, val_v);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case OpCode::Log: {
+                        for (uint8_t k = 0; k < ins.stack_args(); ++k) {
+                            (void)pop1();
+                        }
+                        if (fctx.is_static) {
+                            aborted_path = true;
+                        }
+                        break;
+                    }
+                    case OpCode::Balance: {
+                        auto const av = pop1();
+                        if (!av.has_exact_address()) {
+                            fatal_inf = true;
+                            if (!capture_return) {
+                                mark_inf(
+                                    false,
+                                    InfReason::AcctEffUnk,
+                                    fctx.self_addr,
+                                    cur_frame_sel());
+                            }
+                            break;
+                        }
+                        emit_exact_balance_read(u256_to_address(av.val));
+                        cur_st.stack.push_back(AbsVal::top());
+                        break;
+                    }
+                    case OpCode::SelfBalance:
+                        emit_exact_balance_read(fctx.self_addr);
+                        cur_st.stack.push_back(AbsVal::top());
+                        break;
+                    case OpCode::ExtCodeSize:
+                    case OpCode::ExtCodeHash: {
+                        auto const av = pop1();
+                        if (!av.has_exact_address()) {
+                            fatal_inf = true;
+                            if (!capture_return) {
+                                mark_inf(
+                                    false,
+                                    InfReason::AcctEffUnk,
+                                    fctx.self_addr,
+                                    cur_frame_sel());
+                            }
+                            break;
+                        }
+                        Address const target = u256_to_address(av.val);
+                        auto const ra = resolve_account(target);
+                        emit_meta_read(target, ra);
+                        if (ra.status == AcctStatus::KnownDead) {
+                            cur_st.stack.push_back(AbsVal::exact(0u));
+                        }
+                        else if (
+                            ra.status == AcctStatus::KnownAliveImmutableMeta ||
+                            ra.status == AcctStatus::KnownAliveMutableMeta) {
+                            if (ins.opcode() == OpCode::ExtCodeHash) {
+                                cur_st.stack.push_back(AbsVal::exact(
+                                    load_be<uint256_t>(
+                                        ra.acct->code_hash.bytes)));
+                            }
+                            else if (ra.acct->code_hash == NULL_HASH) {
+                                cur_st.stack.push_back(AbsVal::exact(0u));
+                            }
+                            else if (ra.contract != nullptr) {
+                                cur_st.stack.push_back(
+                                    AbsVal::exact(ra.contract->code_size));
+                            }
+                            else if (
+                                auto ic = block_state.try_find_intercode_cached(
+                                    ra.acct->code_hash);
+                                ic != nullptr) {
+                                cur_st.stack.push_back(
+                                    AbsVal::exact(*ic->code_size()));
+                            }
+                            else {
+                                cur_st.stack.push_back(AbsVal::top());
+                            }
+                        }
+                        else {
+                            if (ra.status == AcctStatus::CacheMiss) {
+                                sload_cache_missed = true;
+                            }
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        break;
+                    }
+                    case OpCode::ExtCodeCopy: {
+                        auto const av = pop1();
+                        auto const dst_v = pop1();
+                        auto const src_v = pop1();
+                        auto const len_v = pop1();
+                        if (!av.has_exact_address()) {
+                            fatal_inf = true;
+                            if (!capture_return) {
+                                mark_inf(
+                                    false,
+                                    InfReason::AcctEffUnk,
+                                    fctx.self_addr,
+                                    cur_frame_sel());
+                            }
+                            break;
+                        }
+                        Address const target = u256_to_address(av.val);
+                        auto const ra = resolve_account(target);
+                        emit_meta_read(target, ra);
+                        uint64_t dst = 0, src = 0, len = 0;
+                        if (len_v.is_exact_u64(len) && len == 0u) {
+                            break;
+                        }
+                        if (dst_v.is_exact_u64(dst) &&
+                            src_v.is_exact_u64(src) &&
+                            len_v.is_exact_u64(len) &&
+                            (ra.status == AcctStatus::KnownDead ||
+                             ra.status == AcctStatus::KnownAliveImmutableMeta ||
+                             ra.status == AcctStatus::KnownAliveMutableMeta)) {
+                            std::span<uint8_t const> ecode{};
+                            vm::SharedIntercode ic_hold{};
+                            bool have_code = false;
+                            if (ra.status == AcctStatus::KnownDead ||
+                                ra.acct->code_hash == NULL_HASH) {
+                                have_code = true;
+                            }
+                            else if (
+                                ic_hold = block_state.try_find_intercode_cached(
+                                    ra.acct->code_hash);
+                                ic_hold != nullptr) {
+                                ecode = {ic_hold->code(), *ic_hold->code_size()};
+                                have_code = true;
+                            }
+                            if (have_code && dst < PE_MAX_MEM) {
+                                size_t const n = static_cast<size_t>(
+                                    std::min<uint64_t>(len, PE_MAX_MEM - dst));
+                                pe_ensure_mem(
+                                    cur_st, static_cast<size_t>(dst) + n);
+                                for (size_t i = 0; i < n; ++i) {
+                                    uint64_t const si = src + i;
+                                    cur_st.mem_val[dst + i] =
+                                        (si < ecode.size()) ? ecode[si] : 0u;
+                                    cur_st.mem_known[dst + i] = 1u;
+                                }
+                                if (len > PE_MAX_MEM - dst) {
+                                    cur_st.mem_wiped_above = true;
+                                }
+                                break;
+                            }
+                        }
+                        if (dst_v.is_exact_u64(dst) &&
+                            len_v.is_exact_u64(len)) {
+                            pe_wipe_range(cur_st, dst, len);
+                        }
+                        else if (dst_v.is_exact_u64(dst)) {
+                            pe_wipe_from(cur_st, dst);
+                        }
+                        else {
+                            pe_wipe_all(cur_st);
+                        }
+                        break;
+                    }
+                    case OpCode::BlockHash: {
+                        auto const bn_v = pop1();
+                        handle_blockhash_effect(
+                            bn_v.is_exact() ? std::optional<uint256_t>{bn_v.val}
+                                            : std::nullopt);
+                        cur_st.stack.push_back(AbsVal::top());
+                        break;
+                    }
+                    case OpCode::MLoad: {
+                        auto const off_v = pop1();
+                        cur_st.stack.push_back(pe_mload(cur_st, off_v));
+                        break;
+                    }
+                    case OpCode::MStore: {
+                        auto const off_v = pop1(), val_v = pop1();
+                        pe_mstore(cur_st, off_v, val_v);
+                        break;
+                    }
+                    case OpCode::MStore8: {
+                        auto const off_v = pop1(), val_v = pop1();
+                        pe_mstore8(cur_st, off_v, val_v);
+                        break;
+                    }
+                    case OpCode::MCopy: {
+                        auto const dst_v = pop1(), src_v = pop1(),
+                                   len_v = pop1();
+                        uint64_t dst = 0, src = 0, len = 0;
+                        if (len_v.is_exact_u64(len) && len == 0u) {
+                            break;
+                        }
+                        if (dst_v.is_exact_u64(dst) &&
+                            src_v.is_exact_u64(src) &&
+                            len_v.is_exact_u64(len) && dst < PE_MAX_MEM) {
+                            size_t const n = static_cast<size_t>(
+                                std::min<uint64_t>(len, PE_MAX_MEM - dst));
+                            std::vector<uint8_t> tv, tk;
+                            pe_read_slice(cur_st, src, n, tv, tk);
+                            pe_ensure_mem(cur_st, static_cast<size_t>(dst) + n);
+                            std::memcpy(cur_st.mem_val.data() + dst, tv.data(), n);
+                            std::memcpy(
+                                cur_st.mem_known.data() + dst, tk.data(), n);
+                            if (len > PE_MAX_MEM - dst) {
+                                cur_st.mem_wiped_above = true;
+                            }
+                        }
+                        else if (
+                            dst_v.is_exact_u64(dst) &&
+                            len_v.is_exact_u64(len)) {
+                            pe_wipe_range(cur_st, dst, len);
+                        }
+                        else if (dst_v.is_exact_u64(dst)) {
+                            pe_wipe_from(cur_st, dst);
+                        }
+                        else {
+                            pe_wipe_all(cur_st);
+                        }
+                        break;
+                    }
+                    case OpCode::CallDataCopy: {
+                        auto const dst_v = pop1(), src_v = pop1(),
+                                   len_v = pop1();
+                        uint64_t dst = 0, src = 0, len = 0;
+                        if (len_v.is_exact_u64(len) && len == 0u) {
+                            break;
+                        }
+                        if (dst_v.is_exact_u64(dst) &&
+                            src_v.is_exact_u64(src) &&
+                            len_v.is_exact_u64(len) &&
+                            (fctx.calldata.exact_bytes ||
+                             fctx.calldata.raw_known != nullptr) &&
+                            dst < PE_MAX_MEM) {
+                            size_t const n = static_cast<size_t>(
+                                std::min<uint64_t>(len, PE_MAX_MEM - dst));
+                            pe_ensure_mem(cur_st, static_cast<size_t>(dst) + n);
+                            for (size_t i = 0; i < n; ++i) {
+                                uint64_t const si = src + i;
+                                if (si >= fctx.calldata.size) {
+                                    cur_st.mem_val[dst + i] = 0u;
+                                    cur_st.mem_known[dst + i] = 1u;
+                                }
+                                else if (
+                                    fctx.calldata.raw_known == nullptr ||
+                                    fctx.calldata.raw_known[si] != 0u) {
+                                    cur_st.mem_val[dst + i] =
+                                        fctx.calldata.raw[si];
+                                    cur_st.mem_known[dst + i] = 1u;
+                                }
+                                else {
+                                    cur_st.mem_val[dst + i] = 0u;
+                                    cur_st.mem_known[dst + i] = 0u;
+                                }
+                            }
+                            if (len > PE_MAX_MEM - dst) {
+                                cur_st.mem_wiped_above = true;
+                            }
+                        }
+                        else if (
+                            dst_v.is_exact_u64(dst) &&
+                            len_v.is_exact_u64(len)) {
+                            pe_wipe_range(cur_st, dst, len);
+                        }
+                        else if (dst_v.is_exact_u64(dst)) {
+                            pe_wipe_from(cur_st, dst);
+                        }
+                        else {
+                            pe_wipe_all(cur_st);
+                        }
+                        break;
+                    }
+                    case OpCode::CodeCopy: {
+                        auto const dst_v = pop1(), src_v = pop1(),
+                                   len_v = pop1();
+                        uint64_t dst = 0, src = 0, len = 0;
+                        if (len_v.is_exact_u64(len) && len == 0u) {
+                            break;
+                        }
+                        if (dst_v.is_exact_u64(dst) &&
+                            src_v.is_exact_u64(src) &&
+                            len_v.is_exact_u64(len) && dst < PE_MAX_MEM) {
+                            size_t const n = static_cast<size_t>(
+                                std::min<uint64_t>(len, PE_MAX_MEM - dst));
+                            pe_ensure_mem(cur_st, static_cast<size_t>(dst) + n);
+                            for (size_t i = 0; i < n; ++i) {
+                                uint64_t const si = src + i;
+                                cur_st.mem_val[dst + i] =
+                                    (si < art->bytecode.size())
+                                        ? art->bytecode[si]
+                                        : 0u;
+                                cur_st.mem_known[dst + i] = 1u;
+                            }
+                            if (len > PE_MAX_MEM - dst) {
+                                cur_st.mem_wiped_above = true;
+                            }
+                        }
+                        else if (
+                            dst_v.is_exact_u64(dst) &&
+                            len_v.is_exact_u64(len)) {
+                            pe_wipe_range(cur_st, dst, len);
+                        }
+                        else if (dst_v.is_exact_u64(dst)) {
+                            pe_wipe_from(cur_st, dst);
+                        }
+                        else {
+                            pe_wipe_all(cur_st);
+                        }
+                        break;
+                    }
+                    case OpCode::ReturnDataCopy: {
+                        auto const dst_v = pop1(), src_v = pop1(),
+                                   len_v = pop1();
+                        uint64_t dst = 0, src = 0, len = 0;
+                        if (len_v.is_exact_u64(len) && len == 0u) {
+                            break;
+                        }
+                        if (dst_v.is_exact_u64(dst) &&
+                            src_v.is_exact_u64(src) &&
+                            len_v.is_exact_u64(len) && cur_st.ret_size_known) {
+                            if (src > cur_st.ret_size ||
+                                len > cur_st.ret_size - src) {
+                                aborted_path = true;
+                                break;
+                            }
+                            if (dst < PE_MAX_MEM) {
+                                size_t const n = static_cast<size_t>(
+                                    std::min<uint64_t>(len, PE_MAX_MEM - dst));
+                                pe_ensure_mem(
+                                    cur_st, static_cast<size_t>(dst) + n);
+                                for (size_t i = 0; i < n; ++i) {
+                                    uint64_t const si = src + i;
+                                    cur_st.mem_val[dst + i] =
+                                        (si < cur_st.ret_val.size())
+                                            ? cur_st.ret_val[si]
+                                            : 0u;
+                                    cur_st.mem_known[dst + i] =
+                                        (si < cur_st.ret_known.size())
+                                            ? cur_st.ret_known[si]
+                                            : 0u;
+                                }
+                                if (len > PE_MAX_MEM - dst) {
+                                    cur_st.mem_wiped_above = true;
+                                }
+                            }
+                            else {
+                                cur_st.mem_wiped_above = true;
+                            }
+                        }
+                        else if (
+                            dst_v.is_exact_u64(dst) &&
+                            len_v.is_exact_u64(len)) {
+                            pe_wipe_range(cur_st, dst, len);
+                        }
+                        else if (dst_v.is_exact_u64(dst)) {
+                            pe_wipe_from(cur_st, dst);
+                        }
+                        else {
+                            pe_wipe_all(cur_st);
+                        }
+                        break;
+                    }
+                    case OpCode::SLoad: {
+                        auto const slot_v = pop1();
+                        if (!slot_v.is_exact()) {
+                            emit_all_storage_access(
+                                fctx.self_addr, /*is_write=*/false);
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        else {
+                            bytes32_t const sk =
+                                store_be_as<bytes32_t>(slot_v.val);
+                            emit_slot_key_only(
+                                fctx.self_addr, sk, /*is_write=*/false);
+                            bool found_local = false;
+                            for (auto const &[lsk, lv] :
+                                 cur_st.local_written_slots) {
+                                if (lsk == sk) {
+                                    cur_st.stack.push_back(lv);
+                                    found_local = true;
+                                    break;
+                                }
+                            }
+                            if (found_local) {
+                                break;
+                            }
+                            if (cur_st.local_dirty_all ||
+                                (cur_st.local_dirty_keccak &&
+                                 !BlockDirtyTracker::is_small_flat_slot(sk))) {
+                                cur_st.stack.push_back(AbsVal::top());
+                                break;
+                            }
+                            bool found_active = false;
+                            for (size_t ai = active_sstore_vals.size(); ai > 0;
+                                 --ai) {
+                                auto const &av = active_sstore_vals[ai - 1u];
+                                if (av.addr == fctx.self_addr &&
+                                    av.slot == sk) {
+                                    cur_st.stack.push_back(av.val);
+                                    found_active = true;
+                                    break;
+                                }
+                            }
+                            if (found_active) {
+                                break;
+                            }
+                            if (auto const sv =
+                                    try_read_clean_sload(fctx.self_addr, sk);
+                                sv.has_value()) {
+                                cur_st.stack.push_back(AbsVal::exact(*sv));
+                            }
+                            else {
+                                cur_st.stack.push_back(AbsVal::top());
+                            }
+                        }
+                        break;
+                    }
+                    case OpCode::SStore: {
+                        auto const slot_v = pop1();
+                        auto const val_v = pop1();
+                        if (fctx.is_static) {
+                            aborted_path = true;
+                            break;
+                        }
+                        if (!slot_v.is_exact()) {
+                            if (slot_v.is_non_flat_slot()) {
+                                emit_all_keccak_storage_access(fctx.self_addr);
+                                cur_st.local_dirty_keccak = true;
+                                for (auto &[lsk, lv] :
+                                     cur_st.local_written_slots) {
+                                    if (!BlockDirtyTracker::is_small_flat_slot(
+                                            lsk)) {
+                                        lv = AbsVal::top();
+                                    }
+                                }
+                            }
+                            else {
+                                emit_all_storage_access(
+                                    fctx.self_addr, /*is_write=*/true);
+                                cur_st.local_dirty_all = true;
+                                cur_st.local_written_slots.clear();
+                            }
+                        }
+                        else {
+                            bytes32_t const sk =
+                                store_be_as<bytes32_t>(slot_v.val);
+                            emit_slot_access(
+                                fctx.self_addr, sk, /*is_write=*/true);
+                            if (!cur_st.local_dirty_all) {
+                                bool updated = false;
+                                for (auto &[lsk, lv] :
+                                     cur_st.local_written_slots) {
+                                    if (lsk == sk) {
+                                        lv = val_v;
+                                        updated = true;
+                                        break;
+                                    }
+                                }
+                                if (!updated) {
+                                    if (cur_st.local_written_slots.size() >=
+                                        64u) {
+                                        cur_st.local_dirty_all = true;
+                                        cur_st.local_written_slots.clear();
+                                    }
+                                    else {
+                                        cur_st.local_written_slots.emplace_back(
+                                            sk, val_v);
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case OpCode::Create:
+                    case OpCode::Create2:
+                    case OpCode::CallCode: {
+                        for (uint8_t k = 0; k < ins.stack_args(); ++k) {
+                            (void)pop1();
+                        }
+                        if (fctx.is_static &&
+                            ins.opcode() != OpCode::CallCode) {
+                            aborted_path = true;
+                            break;
+                        }
+                        fatal_inf = true;
+                        if (!capture_return) {
+                            mark_inf(
+                                false,
+                                InfReason::PeCreateOrDestruct,
+                                fctx.self_addr,
+                                cur_frame_sel());
+                        }
+                        break;
+                    }
+                    case OpCode::Call:
+                    case OpCode::StaticCall:
+                    case OpCode::DelegateCall: {
+                        (void)pop1(); // gas
+                        auto const addr_v = pop1();
+                        AbsVal const val_v = (ins.opcode() == OpCode::Call)
+                                                 ? pop1()
+                                                 : AbsVal::exact(0u);
+                        auto const in_off_v = pop1();
+                        auto const in_len_v = pop1();
+                        auto const ret_off_v = pop1();
+                        auto const ret_len_v = pop1();
+
+                        if (!addr_v.has_exact_address()) {
+                            fatal_inf = true;
+                            if (!capture_return) {
+                                inf_diag_collector().record_pe_fail_pc(
+                                    fctx.self_addr,
+                                    cur_frame_sel(),
+                                    static_cast<uint32_t>(ins.pc()),
+                                    InfReason::SubTargetUnk,
+                                    worklist_mode);
+                                mark_inf(
+                                    false,
+                                    InfReason::SubTargetUnk,
+                                    fctx.self_addr,
+                                    cur_frame_sel());
+                            }
+                            break;
+                        }
+                        StaticSubCallKind const sc_kind =
+                            (ins.opcode() == OpCode::Call)
+                                ? StaticSubCallKind::Call
+                                : (ins.opcode() == OpCode::StaticCall
+                                       ? StaticSubCallKind::StaticCall
+                                       : StaticSubCallKind::DelegateCall);
+                        Address const target = u256_to_address(addr_v.val);
+                        std::optional<uint256_t> const val_opt =
+                            (sc_kind == StaticSubCallKind::Call)
+                                ? (val_v.is_exact()
+                                       ? std::optional<uint256_t>{val_v.val}
+                                       : std::nullopt)
+                                : std::optional<uint256_t>{0u};
+
+                        std::vector<uint8_t> sub_v{};
+                        std::vector<uint8_t> sub_k{};
+                        SymCallDataView sub_cd{};
+                        uint64_t ioff = 0, ilen = 0;
+                        if (in_len_v.is_exact_u64(ilen) && ilen == 0u) {
+                            sub_cd = SymCallDataView::from_raw({});
+                        }
+                        else if (
+                            in_off_v.is_exact_u64(ioff) &&
+                            in_len_v.is_exact_u64(ilen) && ilen <= PE_MAX_MEM) {
+                            pe_read_slice(
+                                cur_st,
+                                ioff,
+                                static_cast<size_t>(ilen),
+                                sub_v,
+                                sub_k);
+                            sub_cd = SymCallDataView::from_masked(
+                                sub_v, sub_k.data());
+                        }
+                        else {
+                            sub_cd.exact_bytes = false;
+                            sub_cd.has_known_size = in_len_v.is_exact_u64(ilen);
+                            sub_cd.size = static_cast<uint32_t>(ilen);
+                        }
+
+                        uint64_t roff = 0, rlen = 0;
+                        bool const is_pure_pre = is_pure_precompile(target);
+                        bool const want_det_ret =
+                            ((sc_kind == StaticSubCallKind::StaticCall) ||
+                             (sc_kind == StaticSubCallKind::Call &&
+                              is_pure_pre && val_opt.has_value() &&
+                              *val_opt == 0u)) &&
+                            (!ret_len_v.is_exact_u64(rlen) || rlen <= 256u) &&
+                            (!capture_return || fctx.depth < 3u);
+
+                        uint64_t ch =
+                            fp_mix64(hash_account_key(target) ^
+                                     (static_cast<uint64_t>(ins.pc()) << 16) ^
+                                     static_cast<uint64_t>(sc_kind));
+                        ch = fp_mix64(
+                            ch ^ (val_opt.has_value()
+                                      ? (*val_opt == 0u ? 1ULL : 2ULL)
+                                      : 3ULL));
+                        if (sub_cd.has_known_size) {
+                            ch = fp_mix64(ch ^ sub_cd.size);
+                            for (size_t bi = 0; bi < sub_v.size(); ++bi) {
+                                ch = fp_mix64(
+                                    ch ^
+                                    (static_cast<uint64_t>(sub_v[bi]) << 8) ^
+                                    sub_k[bi]);
+                            }
+                        }
+                        size_t const cur_ws =
+                            pending_dirty.written_slots.size();
+                        size_t const cur_allw =
+                            pending_dirty.all_storage_written_accts.size();
+                        size_t const cur_allkw =
+                            pending_dirty.all_keccak_written_accts.size();
+                        bool already_seen = false;
+                        if (!want_det_ret && !capture_return) {
+                            for (auto const &sc_seen : seen_calls) {
+                                if (sc_seen.hash == ch &&
+                                    sc_seen.ws_sz == cur_ws &&
+                                    sc_seen.all_w_sz == cur_allw &&
+                                    sc_seen.all_kw_sz == cur_allkw) {
+                                    already_seen = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        std::vector<uint8_t> det_v{};
+                        std::vector<uint8_t> det_k{};
+                        bool det_ok = false;
+
+                        if (!already_seen) {
+                            auto saved_active = active_sstore_vals;
+                            if (cur_st.local_dirty_all) {
+                                taint_active_sstore_all(
+                                    fctx.self_addr, /*keccak_only=*/false);
+                            }
+                            else {
+                                if (cur_st.local_dirty_keccak) {
+                                    taint_active_sstore_all(
+                                        fctx.self_addr, /*keccak_only=*/true);
+                                }
+                                for (auto const &[lsk, lv] :
+                                     cur_st.local_written_slots) {
+                                    active_sstore_vals.push_back(
+                                        ActiveSStoreVal{
+                                            .addr = fctx.self_addr,
+                                            .slot = lsk,
+                                            .val = lv});
+                                }
+                            }
+                            dispatch_subcall(
+                                fctx,
+                                sc_kind,
+                                target,
+                                val_opt,
+                                sub_cd,
+                                /*repeated_in_loop=*/false,
+                                want_det_ret,
+                                &det_v,
+                                &det_k,
+                                &det_ok);
+                            active_sstore_vals = std::move(saved_active);
+                            if (!active_sstore_vals.empty()) {
+                                for (size_t wi = cur_ws;
+                                     wi < pending_dirty.written_slots.size();
+                                     ++wi) {
+                                    taint_active_sstore_slot(
+                                        pending_dirty.written_slots[wi].addr,
+                                        pending_dirty.written_slots[wi].slot);
+                                }
+                                for (size_t ai = cur_allw;
+                                     ai <
+                                     pending_dirty.all_storage_written_accts
+                                         .size();
+                                     ++ai) {
+                                    taint_active_sstore_all(
+                                        pending_dirty
+                                            .all_storage_written_accts[ai],
+                                        false);
+                                }
+                                for (size_t ai = cur_allkw;
+                                     ai <
+                                     pending_dirty.all_keccak_written_accts
+                                         .size();
+                                     ++ai) {
+                                    taint_active_sstore_all(
+                                        pending_dirty
+                                            .all_keccak_written_accts[ai],
+                                        true);
+                                }
+                            }
+                            if (fp.infinite) {
+                                return false;
+                            }
+                            if (seen_calls.size() < 64u) {
+                                seen_calls.push_back(SeenPeCall{
+                                    .hash = ch,
+                                    .ws_sz = cur_ws,
+                                    .all_w_sz = cur_allw,
+                                    .all_kw_sz = cur_allkw});
+                            }
+                        }
+
+                        if (sc_kind == StaticSubCallKind::Call &&
+                            fctx.is_static && val_opt.has_value() &&
+                            *val_opt > 0u) {
+                            aborted_path = true;
+                            break;
+                        }
+
+                        if (sc_kind == StaticSubCallKind::DelegateCall) {
+                            cur_st.local_dirty_all = true;
+                            cur_st.local_written_slots.clear();
+                            cur_st.local_tstore_dirty_all = true;
+                            cur_st.local_tstore_slots.clear();
+                        }
+                        else if (sc_kind == StaticSubCallKind::Call) {
+                            cur_st.local_tstore_dirty_all = true;
+                            cur_st.local_tstore_slots.clear();
+                            for (size_t wi = cur_ws;
+                                 wi < pending_dirty.written_slots.size();
+                                 ++wi) {
+                                if (pending_dirty.written_slots[wi].addr ==
+                                    fctx.self_addr) {
+                                    cur_st.local_dirty_all = true;
+                                    cur_st.local_written_slots.clear();
+                                    break;
+                                }
+                            }
+                            if (!cur_st.local_dirty_all) {
+                                for (size_t ai = cur_allw;
+                                     ai <
+                                     pending_dirty.all_storage_written_accts
+                                         .size();
+                                     ++ai) {
+                                    if (pending_dirty
+                                            .all_storage_written_accts[ai] ==
+                                        fctx.self_addr) {
+                                        cur_st.local_dirty_all = true;
+                                        cur_st.local_written_slots.clear();
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!cur_st.local_dirty_all &&
+                                !cur_st.local_dirty_keccak) {
+                                for (size_t ai = cur_allkw;
+                                     ai <
+                                     pending_dirty.all_keccak_written_accts
+                                         .size();
+                                     ++ai) {
+                                    if (pending_dirty
+                                            .all_keccak_written_accts[ai] ==
+                                        fctx.self_addr) {
+                                        cur_st.local_dirty_keccak = true;
+                                        for (auto &[lsk, lv] :
+                                             cur_st.local_written_slots) {
+                                            if (!BlockDirtyTracker::
+                                                    is_small_flat_slot(lsk)) {
+                                                lv = AbsVal::top();
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (det_ok) {
+                            cur_st.ret_val = std::move(det_v);
+                            cur_st.ret_known = std::move(det_k);
+                            cur_st.ret_size =
+                                static_cast<uint32_t>(cur_st.ret_val.size());
+                            cur_st.ret_size_known = true;
+                            if (ret_off_v.is_exact_u64(roff) &&
+                                ret_len_v.is_exact_u64(rlen)) {
+                                size_t const copy_n = static_cast<size_t>(
+                                    std::min<uint64_t>(rlen, cur_st.ret_size));
+                                if (copy_n > 0u && roff < PE_MAX_MEM) {
+                                    size_t const cn = std::min<size_t>(
+                                        copy_n,
+                                        static_cast<size_t>(PE_MAX_MEM - roff));
+                                    pe_ensure_mem(
+                                        cur_st, static_cast<size_t>(roff) + cn);
+                                    std::memcpy(
+                                        cur_st.mem_val.data() + roff,
+                                        cur_st.ret_val.data(),
+                                        cn);
+                                    std::memcpy(
+                                        cur_st.mem_known.data() + roff,
+                                        cur_st.ret_known.data(),
+                                        cn);
+                                    if (cn < copy_n) {
+                                        cur_st.mem_wiped_above = true;
+                                    }
+                                }
+                            }
+                            else if (ret_off_v.is_exact_u64(roff)) {
+                                pe_wipe_from(cur_st, roff);
+                            }
+                            else {
+                                pe_wipe_all(cur_st);
+                            }
+                            cur_st.stack.push_back(AbsVal::exact(1u));
+                        }
+                        else {
+                            cur_st.ret_val.clear();
+                            cur_st.ret_known.clear();
+                            cur_st.ret_size = 0u;
+                            cur_st.ret_size_known = false;
+                            if (ret_len_v.is_exact_u64(rlen) && rlen == 0u) {
+                                // no memory written
+                            }
+                            else if (
+                                ret_off_v.is_exact_u64(roff) &&
+                                ret_len_v.is_exact_u64(rlen)) {
+                                pe_wipe_range(cur_st, roff, rlen);
+                            }
+                            else if (ret_off_v.is_exact_u64(roff)) {
+                                pe_wipe_from(cur_st, roff);
+                            }
+                            else {
+                                pe_wipe_all(cur_st);
+                            }
+                            cur_st.stack.push_back(AbsVal::top());
+                        }
+                        break;
+                    }
+                    default:
+                        fatal_inf = true;
+                        if (!capture_return) {
+                            mark_inf(
+                                false,
+                                InfReason::PeOpcode,
+                                fctx.self_addr,
+                                cur_frame_sel());
+                        }
+                        break;
+                    }
+                }
+
+                if (fatal_inf) {
+                    if (!capture_return && !fp.infinite) {
+                        mark_inf(
+                            false,
+                            InfReason::PeOpcode,
+                            fctx.self_addr,
+                            cur_frame_sel());
+                    }
+                    return false;
+                }
+
+                bool took_inline_next = false;
+                auto const step_to = [&](uint32_t const nxt) -> bool {
+                    if (nxt >= ir.blocks().size()) {
+                        return false;
+                    }
+                    if (!worklist_mode) {
+                        cur_bid = nxt;
+                        took_inline_next = true;
+                        return true;
+                    }
+                    if (pq.empty() && !bid_rsigs.contains(nxt)) {
+                        if (art->rpo_ranks[nxt] > art->rpo_ranks[cur_bid]) {
+                            cur_bid = nxt;
+                            took_inline_next = true;
+                            return true;
+                        }
+                        uint8_t &bc = inline_be_cnt[nxt];
+                        if (bc < 6u) {
+                            ++bc;
+                            cur_bid = nxt;
+                            took_inline_next = true;
+                            return true;
+                        }
+                    }
+                    return enqueue_pe(nxt, cur_st);
+                };
+                if (!aborted_path) {
+                    switch (blk.terminator) {
+                    case Terminator::Stop:
+                    case Terminator::Revert:
+                    case Terminator::InvalidInstruction:
+                        if (capture_return) {
+                            return false;
+                        }
+                        break;
+                    case Terminator::Return:
+                        if (capture_return) {
+                            if (worklist_mode || cur_st.stack.size() < 2u) {
+                                return false;
+                            }
+                            AbsVal const off_v = cur_st.stack.back();
+                            AbsVal const len_v =
+                                cur_st.stack[cur_st.stack.size() - 2u];
+                            uint64_t roff = 0, rlen = 0;
+                            if (!off_v.is_exact_u64(roff) ||
+                                !len_v.is_exact_u64(rlen) || rlen > 256u) {
+                                return false;
+                            }
+                            if (out_ret_val != nullptr &&
+                                out_ret_known != nullptr &&
+                                out_ret_det != nullptr) {
+                                pe_read_slice(
+                                    cur_st,
+                                    roff,
+                                    static_cast<size_t>(rlen),
+                                    *out_ret_val,
+                                    *out_ret_known);
+                                *out_ret_det = true;
+                            }
+                            return true;
+                        }
+                        break;
+                    case Terminator::SelfDestruct:
+                        if (fctx.is_static) {
+                            break;
+                        }
+                        if (!capture_return) {
+                            mark_inf(
+                                false,
+                                InfReason::PeCreateOrDestruct,
+                                fctx.self_addr,
+                                cur_frame_sel());
+                        }
+                        return false;
+                    case Terminator::FallThrough: {
+                        uint32_t const nxt =
+                            static_cast<uint32_t>(blk.fallthrough_dest);
+                        if (!step_to(nxt)) {
+                            if (!capture_return) {
+                                mark_inf(
+                                    false,
+                                    InfReason::PeStateLimit,
+                                    fctx.self_addr,
+                                    cur_frame_sel());
+                            }
+                            return false;
+                        }
+                        break;
+                    }
+                    case Terminator::Jump: {
+                        if (cur_st.stack.empty()) {
+                            if (capture_return) {
+                                return false;
+                            }
+                            break;
+                        }
+                        AbsVal const dst_v = cur_st.stack.back();
+                        cur_st.stack.pop_back();
+                        uint64_t pc = 0;
+                        if (!dst_v.is_exact_u64(pc)) {
+                            if (!capture_return) {
+                                mark_inf(
+                                    false,
+                                    InfReason::PeDynJump,
+                                    fctx.self_addr,
+                                    cur_frame_sel());
+                            }
+                            return false;
+                        }
+                        uint32_t const nxt = art->lookup_jumpdest(pc);
+                        if (nxt != PeCodeArtifact::INVALID_BID) {
+                            if (!step_to(nxt)) {
+                                if (!capture_return) {
+                                    mark_inf(
+                                        false,
+                                        InfReason::PeStateLimit,
+                                        fctx.self_addr,
+                                        cur_frame_sel());
+                                }
+                                return false;
+                            }
+                        }
+                        else if (capture_return) {
+                            return false;
+                        }
+                        break;
+                    }
+                    case Terminator::JumpI: {
+                        if (cur_st.stack.size() < 2u) {
+                            if (capture_return) {
+                                return false;
+                            }
+                            break;
+                        }
+                        AbsVal const dst_v = cur_st.stack.back();
+                        cur_st.stack.pop_back();
+                        AbsVal const cond_v = cur_st.stack.back();
+                        cur_st.stack.pop_back();
+
+                        bool can_true =
+                            !(cond_v.is_exact() && cond_v.val == 0u);
+                        bool can_false = ((cond_v.mask & cond_v.val) == 0u);
+
+                        uint64_t pc = 0;
+                        bool const dst_exact = dst_v.is_exact_u64(pc);
+                        uint32_t const true_bid =
+                            dst_exact ? art->lookup_jumpdest(pc)
+                                      : PeCodeArtifact::INVALID_BID;
+                        uint32_t const false_bid =
+                            static_cast<uint32_t>(blk.fallthrough_dest);
+
+                        if (!capture_return && can_true && can_false &&
+                            dst_exact) {
+                            bool false_rev =
+                                false_bid < art->pure_revert_blks.size() &&
+                                art->pure_revert_blks[false_bid] != 0u;
+                            bool true_rev =
+                                (true_bid == PeCodeArtifact::INVALID_BID) ||
+                                (true_bid < art->pure_revert_blks.size() &&
+                                 art->pure_revert_blks[true_bid] != 0u);
+                            if (!true_rev && !false_rev) {
+                                true_rev = is_pure_revert_probe(
+                                    true_bid, cur_st.stack);
+                                if (!true_rev) {
+                                    false_rev = is_pure_revert_probe(
+                                        false_bid, cur_st.stack);
+                                }
+                            }
+                            if (true_rev && !false_rev) {
+                                can_true = false;
+                            }
+                            else if (false_rev && !true_rev) {
+                                can_false = false;
+                            }
+                            else if (false_rev && true_rev) {
+                                can_true = false;
+                                can_false = false;
+                            }
+                        }
+
+                        if (can_true && !can_false) {
+                            if (!dst_exact) {
+                                if (!capture_return) {
+                                    mark_inf(
+                                        false,
+                                        InfReason::PeDynJump,
+                                        fctx.self_addr,
+                                        cur_frame_sel());
+                                }
+                                return false;
+                            }
+                            if (true_bid != PeCodeArtifact::INVALID_BID) {
+                                if (!step_to(true_bid)) {
+                                    if (!capture_return) {
+                                        mark_inf(
+                                            false,
+                                            InfReason::PeStateLimit,
+                                            fctx.self_addr,
+                                            cur_frame_sel());
+                                    }
+                                    return false;
+                                }
+                            }
+                            else if (capture_return) {
+                                return false;
+                            }
+                        }
+                        else if (can_false && !can_true) {
+                            if (!step_to(false_bid)) {
+                                if (!capture_return) {
+                                    mark_inf(
+                                        false,
+                                        InfReason::PeStateLimit,
+                                        fctx.self_addr,
+                                        cur_frame_sel());
+                                }
+                                return false;
+                            }
+                        }
+                        else if (can_true && can_false) {
+                            if (capture_return) {
+                                return false;
+                            }
+                            if (!dst_exact) {
+                                mark_inf(
+                                    false,
+                                    InfReason::PeDynJump,
+                                    fctx.self_addr,
+                                    cur_frame_sel());
+                                return false;
+                            }
+                            worklist_mode = true;
+                            if (!enqueue_pe(false_bid, cur_st)) {
+                                mark_inf(
+                                    false,
+                                    InfReason::PeStateLimit,
+                                    fctx.self_addr,
+                                    cur_frame_sel());
+                                return false;
+                            }
+                            if (true_bid != PeCodeArtifact::INVALID_BID &&
+                                !enqueue_pe(true_bid, cur_st)) {
+                                mark_inf(
+                                    false,
+                                    InfReason::PeStateLimit,
+                                    fctx.self_addr,
+                                    cur_frame_sel());
+                                return false;
+                            }
+                        }
+                        else if (capture_return) {
+                            return false;
+                        }
+                        break;
+                    }
+                    }
+                }
+
+                if (took_inline_next) {
+                    continue;
+                }
+                if (!worklist_mode || pq.empty()) {
+                    has_cur = false;
+                }
+                else {
+                    PeKey const nk = pq.top().key;
+                    pq.pop();
+                    in_pq.erase(nk);
+                    cur_bid = nk.bid;
+                    cur_st = states.at(nk);
+                }
+            }
+            if (!capture_return) {
+                pe_prof.ok = true;
+            }
+            return !capture_return;
+        }
+
         void execute_contract_frame(
+            StaticContractSummary const &contract, FrameCtx const &fctx)
+        {
+            if (fp.infinite || contract.is_trivial_empty) {
+                return;
+            }
+            bool const can_try_pe =
+                store.abstract_pe_enabled() && pe_steps_remaining > 0u;
+            uint32_t const pe_cap =
+                (fctx.calldata.has_known_size ||
+                 fctx.calldata.has_known_selector)
+                    ? 0u
+                    : 256u;
+
+            // Fast zero-snapshot bypass: if Stage-1 will immediately bail on
+            // `sel_sum == nullptr || sel_sum->is_infinite` without mutating
+            // state (no spec, no self-multicall, not self-contained), go
+            // straight to AbstractPE without copying `addr_storage_flags`.
+            if (can_try_pe && !contract.is_self_contained) {
+                StaticSelectorSummary const *fast_sel = nullptr;
+                if (fctx.calldata.exact_bytes) {
+                    if (!(fctx.calldata.raw.size() >= 1u &&
+                          fctx.calldata.raw.size() < 4u)) {
+                        fast_sel = &contract.summaries[contract.lookup_calldata_idx(
+                            fctx.calldata.raw)];
+                    }
+                }
+                else if (fctx.calldata.has_known_size && fctx.calldata.size == 0) {
+                    fast_sel = &contract.summaries[contract.empty_calldata_idx];
+                }
+                else if (fctx.calldata.has_known_selector) {
+                    fast_sel = &contract.summaries[contract.lookup_selector_idx(
+                        fctx.calldata.selector)];
+                }
+                else if (
+                    fctx.calldata.has_known_size && fctx.calldata.size >= 4u &&
+                    contract.selectors.empty()) {
+                    fast_sel =
+                        &contract.summaries[contract.unmatched_selector_idx];
+                }
+                if (fast_sel == nullptr ||
+                    (fast_sel->is_infinite && fast_sel->spec_count == 0u &&
+                     fast_sel->self_multicall_arg_idx < 0)) {
+                    if (execute_abstract_pe(
+                            contract.code_hash,
+                            fctx,
+                            /*capture_return=*/false,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            pe_cap)) {
+                        used_abstract_pe = true;
+                    }
+                    return;
+                }
+            }
+
+            FrameRollbackSnap pe_snap{};
+            if (can_try_pe) {
+                pe_snap = take_frame_snap(
+                    scratch.frames[fctx.depth].addr_flags_snap);
+            }
+            execute_contract_frame_stage1(contract, fctx);
+            if (fp.infinite && can_try_pe && !hit_cache_miss &&
+                pe_steps_remaining > 0u) {
+                restore_frame_snap(pe_snap);
+                if (execute_abstract_pe(
+                        contract.code_hash,
+                        fctx,
+                        /*capture_return=*/false,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        pe_cap)) {
+                    used_abstract_pe = true;
+                }
+            }
+        }
+
+        void execute_contract_frame_stage1(
             StaticContractSummary const &contract, FrameCtx const &fctx)
         {
             if (fp.infinite || contract.is_trivial_empty) {
@@ -6179,6 +9882,11 @@ namespace
                 uint32_t const sel_idx =
                     contract.lookup_selector_idx(fctx.calldata.selector);
                 sel_sum = &contract.summaries[sel_idx];
+            }
+            else if (
+                fctx.calldata.has_known_size && fctx.calldata.size >= 4u &&
+                contract.selectors.empty()) {
+                sel_sum = &contract.summaries[contract.unmatched_selector_idx];
             }
 
             if (sel_sum != nullptr) {
@@ -6262,21 +9970,21 @@ namespace
                                 }
                                 if (ok) {
                                     used_router_spec = true;
-                                    emit_meta_read(
-                                        fctx.self_addr,
-                                        resolve_account(fctx.self_addr));
+                                    // `address(this).delegatecall(slices[j])`
+                                    // dispatches to `fctx.self_addr`'s live
+                                    // code (NOT `contract`), which is critical
+                                    // when a Diamond/routed proxy delegates
+                                    // `multicall` to a MulticallFacet whose
+                                    // sub-selectors live on other facets!
                                     for (size_t j = 0; j < cnt; ++j) {
-                                        if (++subcall_count >
-                                            MAX_SUBCALLS_PER_TX) {
-                                            mark_inf();
-                                            return;
-                                        }
-                                        FrameCtx child = fctx;
-                                        child.calldata =
+                                        dispatch_subcall(
+                                            fctx,
+                                            StaticSubCallKind::DelegateCall,
+                                            fctx.self_addr,
+                                            uint256_t{0},
                                             SymCallDataView::from_raw(
-                                                slices[j]);
-                                        child.depth = fctx.depth + 1u;
-                                        execute_contract_frame(contract, child);
+                                                slices[j]),
+                                            /*repeated_in_loop=*/false);
                                         if (fp.infinite) {
                                             return;
                                         }
@@ -6289,9 +9997,27 @@ namespace
                 }
             }
 
+            auto const cur_frame_sel = [&]() noexcept -> uint32_t {
+                if (fctx.calldata.exact_bytes &&
+                    fctx.calldata.raw.size() >= 4u) {
+                    return (static_cast<uint32_t>(fctx.calldata.raw[0]) << 24) |
+                           (static_cast<uint32_t>(fctx.calldata.raw[1]) << 16) |
+                           (static_cast<uint32_t>(fctx.calldata.raw[2]) << 8) |
+                           static_cast<uint32_t>(fctx.calldata.raw[3]);
+                }
+                return fctx.calldata.has_known_selector
+                           ? fctx.calldata.selector
+                           : 0u;
+            };
+
             if (sel_sum == nullptr || sel_sum->is_infinite) {
                 if (!apply_self_contained_fallback()) {
-                    mark_inf();
+                    mark_inf(
+                        false,
+                        sel_sum == nullptr ? InfReason::SelSumNull
+                                           : InfReason::SelSumInf,
+                        fctx.self_addr,
+                        cur_frame_sel());
                 }
                 return;
             }
@@ -6321,7 +10047,11 @@ namespace
                     *sel_sum, fctx, ae.addr_expr, memo, memo_vis);
                 if (!addr_set.ok || addr_set.count == 0u) {
                     if (!apply_self_contained_fallback()) {
-                        mark_inf(sload_cache_missed);
+                        mark_inf(
+                            sload_cache_missed,
+                            InfReason::AcctEffUnk,
+                            fctx.self_addr,
+                            cur_frame_sel());
                     }
                     return;
                 }
@@ -6338,6 +10068,7 @@ namespace
 
             bool frame_all_write =
                 !fctx.is_static && sel_sum->writes_all_self_storage;
+            bool frame_keccak_all_write = false;
             bool frame_all_read =
                 sel_sum->reads_all_self_storage ||
                 (fctx.is_static && sel_sum->writes_all_self_storage);
@@ -6352,7 +10083,17 @@ namespace
                     *sel_sum, fctx, se.slot_expr, memo, memo_vis);
                 if (!slot_set.ok || slot_set.count == 0u) {
                     if (eff_write) {
-                        frame_all_write = true;
+                        bool const is_keccak_slot =
+                            se.slot_expr != STATIC_EXPR_INVALID &&
+                            se.slot_expr < sel_sum->exprs.size() &&
+                            sel_sum->exprs[se.slot_expr].op ==
+                                StaticExprOp::Keccak256;
+                        if (is_keccak_slot) {
+                            frame_keccak_all_write = true;
+                        }
+                        else {
+                            frame_all_write = true;
+                        }
                     }
                     else {
                         frame_all_read = true;
@@ -6418,7 +10159,12 @@ namespace
                         bool const blame_cm =
                             !(sc.pad == 0xFFu && guard_definitely_true) &&
                             sload_cache_missed;
-                        mark_inf(blame_cm);
+                        mark_inf(
+                            blame_cm,
+                            sc.pad == 0xFFu ? InfReason::SubTargetPoison
+                                            : InfReason::SubTargetUnk,
+                            fctx.self_addr,
+                            cur_frame_sel());
                     }
                     return;
                 }
@@ -6432,6 +10178,8 @@ namespace
                 if (sc.repeated_in_loop) {
                     sub_cd.exact_bytes = false;
                     sub_cd.has_known_size = false;
+                    sub_cd.has_known_selector = sc.has_known_selector;
+                    sub_cd.selector = sc.sub_selector;
                 }
                 else if (sc.forwards_parent_calldata) {
                     if (sc.forward_len_expr != STATIC_EXPR_INVALID) {
@@ -6516,9 +10264,15 @@ namespace
             // written slots as dirty)!
             for (auto const &ws : frame_written_slots) {
                 pending_dirty.written_slots.push_back(ws);
+                if (!active_sstore_vals.empty()) {
+                    taint_active_sstore_slot(ws.addr, ws.slot);
+                }
             }
             if (frame_all_write) {
                 emit_all_storage_access(fctx.self_addr, /*is_write=*/true);
+            }
+            else if (frame_keccak_all_write) {
+                emit_all_keccak_storage_access(fctx.self_addr);
             }
             else if (frame_all_read) {
                 emit_all_storage_access(fctx.self_addr, /*is_write=*/false);
@@ -7505,7 +11259,7 @@ StaticContractSummary analyze_contract_bytecode(
         }
     }
 
-    bool const enable_routers = (mode == StaticAnalysisMode::Phase1Routers);
+    bool const enable_routers = (mode != StaticAnalysisMode::Phase1Base);
     std::vector<uint32_t> const rpo_ranks =
         enable_routers ? compute_rpo_ranks(ir, bytecode.size())
                        : std::vector<uint32_t>{};
@@ -7919,6 +11673,30 @@ StaticContractSummary const *StaticSummaryStore::find_or_analyze(
     return it->second.get();
 }
 
+std::shared_ptr<PeCodeArtifact const>
+StaticSummaryStore::find_pe_artifact(bytes32_t const &code_hash) const
+{
+    std::shared_lock<std::shared_mutex> const rlock{pe_ir_mutex_};
+    if (auto const it = pe_ir_cache_.find(code_hash);
+        it != pe_ir_cache_.end()) {
+        return it->second;
+    }
+    return nullptr;
+}
+
+std::shared_ptr<PeCodeArtifact const>
+StaticSummaryStore::find_or_build_pe_artifact(
+    bytes32_t const &code_hash, std::span<uint8_t const> const bytecode) const
+{
+    if (auto existing = find_pe_artifact(code_hash); existing != nullptr) {
+        return existing;
+    }
+    auto built = std::make_shared<PeCodeArtifact const>(bytecode);
+    std::unique_lock<std::shared_mutex> const wlock{pe_ir_mutex_};
+    auto const [it, _] = pe_ir_cache_.emplace(code_hash, std::move(built));
+    return it->second;
+}
+
 void StaticSummaryStore::save_to_file(std::filesystem::path const &path) const
 {
     int const fd =
@@ -8104,8 +11882,10 @@ void StaticSummaryStore::load_from_file(std::filesystem::path const &path)
         "invalid static summary magic");
     off += 8;
     uint8_t const m_byte = read_pod_buf<uint8_t>(base, file_sz, off);
-    mode_ = (m_byte == 0u) ? StaticAnalysisMode::Phase1Base
-                           : StaticAnalysisMode::Phase1Routers;
+    mode_ = (m_byte == 0u)
+                ? StaticAnalysisMode::Phase1Base
+                : ((m_byte == 2u) ? StaticAnalysisMode::V7
+                                  : StaticAnalysisMode::Phase1Routers);
     uint64_t const count = read_pod_buf<uint64_t>(base, file_sz, off);
     size_t const index_end = off + count * sizeof(SummaryIndexEntry);
     MONAD_ASSERT_THROW(index_end <= file_sz, "truncated summary index table");
@@ -8200,7 +11980,9 @@ size_t build_static_summary_file(
         "Analyzing {} contract bytecodes across {} threads (mode={})...",
         total,
         workers,
-        mode == StaticAnalysisMode::Phase1Base ? "phase1" : "phase1-routers");
+        mode == StaticAnalysisMode::Phase1Base
+            ? "phase1"
+            : (mode == StaticAnalysisMode::V7 ? "v7" : "phase1-routers"));
     std::vector<std::thread> pool{};
     pool.reserve(workers);
     std::atomic<size_t> done_cnt{0};
@@ -8350,6 +12132,7 @@ namespace
         uint64_t cnt_tmpl = 0;
         uint64_t cnt_rspec = 0;
         uint64_t cnt_wcard = 0;
+        uint64_t cnt_pe = 0;
         uint64_t cnt_cmiss = 0;
         uint64_t cnt_ainf = 0;
 
@@ -8375,6 +12158,13 @@ namespace
                     slot_fp.writes.clear();
                     block_dirty.has_prior_inf = true;
                     ++cnt_ainf;
+                    inf_diag_collector().record(InfDiagKey{
+                        .top_to = tx.to.value_or(Address{}),
+                        .top_sel = 0u,
+                        .fail_addr = tx.to.value_or(Address{}),
+                        .fail_sel = 0u,
+                        .reason =
+                            static_cast<uint8_t>(InfReason::NoToOrAuth)});
                     continue;
                 }
 
@@ -8430,7 +12220,8 @@ namespace
                         inst.emit_meta_read(to, to_ra);
                     }
                     else if (to_ra.status == Instantiator::AcctStatus::CacheMiss) {
-                        inst.mark_inf(/*cache_miss=*/true);
+                        inst.mark_inf(
+                            /*cache_miss=*/true, InfReason::CmTopAcct, to, 0u);
                     }
                     else {
                         inst.emit_value_transfer(sender, to, to_ra, tx.value);
@@ -8439,12 +12230,14 @@ namespace
                 else {
                     auto const to_ra = inst.resolve_account(to);
                     if (to_ra.status == Instantiator::AcctStatus::CacheMiss) {
-                        inst.mark_inf(/*cache_miss=*/true);
+                        inst.mark_inf(
+                            /*cache_miss=*/true, InfReason::CmTopAcct, to, 0u);
                     }
                     else if (
                         to_ra.status == Instantiator::AcctStatus::
                                             UnknownMaybeCreatedOrDestroyed) {
-                        inst.mark_inf();
+                        inst.mark_inf(
+                            false, InfReason::TopMetaDirty, to, 0u);
                     }
                     else {
                         // Account touch / value transfer on `to`
@@ -8484,7 +12277,37 @@ namespace
                             is_plain_eoa = true;
                         }
                         else if (to_ra.contract == nullptr) {
-                            inst.mark_inf(/*cache_miss=*/true);
+                            if (store.abstract_pe_enabled() &&
+                                to_ra.acct.has_value() &&
+                                to_ra.acct->code_hash != NULL_HASH) {
+                                FrameCtx root_ctx{};
+                                root_ctx.self_addr = to;
+                                root_ctx.caller = sender;
+                                root_ctx.origin = sender;
+                                root_ctx.call_value = tx.value;
+                                root_ctx.calldata = SymCallDataView::from_raw(
+                                    {tx.data.data(), tx.data.size()});
+                                root_ctx.depth = 0u;
+                                root_ctx.is_static = false;
+                                if (inst.execute_abstract_pe(
+                                        to_ra.acct->code_hash, root_ctx)) {
+                                    inst.used_abstract_pe = true;
+                                }
+                                else if (!inst.fp.infinite) {
+                                    inst.mark_inf(
+                                        /*cache_miss=*/true,
+                                        InfReason::CmPeCode,
+                                        to,
+                                        0u);
+                                }
+                            }
+                            else {
+                                inst.mark_inf(
+                                    /*cache_miss=*/true,
+                                    InfReason::CmStage1Code,
+                                    to,
+                                    0u);
+                            }
                         }
                         else {
                             FrameCtx root_ctx{};
@@ -8500,14 +12323,13 @@ namespace
                                 *to_ra.contract, root_ctx);
                         }
                     }
-                    if (inst.fp.infinite &&
-                        (inst.sload_cache_missed || inst.hit_cache_miss)) {
-                        inst.hit_cache_miss = true;
-                    }
                 }
 
                 if (slot_fp.infinite) {
-                    if (inst.sload_cache_missed) {
+                    InfReason under_r = InfReason::None;
+                    if (inst.sload_cache_missed && !inst.hit_cache_miss) {
+                        under_r = inst.fail_reason;
+                        inst.fail_reason = InfReason::CmSloadFail;
                         inst.hit_cache_miss = true;
                     }
                     slot_fp.touches_fee_recipient = false;
@@ -8517,9 +12339,33 @@ namespace
                     block_dirty.has_prior_inf = true;
                     if (inst.hit_cache_miss) {
                         ++cnt_cmiss;
+                        inf_diag_collector().record(
+                            InfDiagKey{
+                                .top_to = to,
+                                .top_sel = 0u,
+                                .fail_addr = inst.fail_addr,
+                                .fail_sel = inst.fail_sel,
+                                .reason =
+                                    static_cast<uint8_t>(inst.fail_reason)},
+                            /*is_cache_miss=*/true,
+                            under_r);
                     }
                     else {
                         ++cnt_ainf;
+                        uint32_t top_sel = 0u;
+                        if (tx.data.size() >= 4u) {
+                            top_sel =
+                                (static_cast<uint32_t>(tx.data[0]) << 24) |
+                                (static_cast<uint32_t>(tx.data[1]) << 16) |
+                                (static_cast<uint32_t>(tx.data[2]) << 8) |
+                                static_cast<uint32_t>(tx.data[3]);
+                        }
+                        inf_diag_collector().record(InfDiagKey{
+                            .top_to = to,
+                            .top_sel = top_sel,
+                            .fail_addr = inst.fail_addr,
+                            .fail_sel = inst.fail_sel,
+                            .reason = static_cast<uint8_t>(inst.fail_reason)});
                     }
                 }
                 else {
@@ -8577,6 +12423,10 @@ namespace
                          inst.pending_dirty.all_storage_written_accts) {
                         block_dirty.all_storage_dirty_accts.insert(wa);
                     }
+                    for (auto const &kwa :
+                         inst.pending_dirty.all_keccak_written_accts) {
+                        block_dirty.all_keccak_dirty_accts.insert(kwa);
+                    }
                     for (auto const &ma : inst.pending_dirty.meta_dirty_accts) {
                         block_dirty.created_or_meta_dirty_accts.insert(ma);
                     }
@@ -8589,6 +12439,9 @@ namespace
                     ++cnt_pred;
                     if (is_plain_eoa) {
                         ++cnt_eoa;
+                    }
+                    else if (inst.used_abstract_pe) {
+                        ++cnt_pe;
                     }
                     else if (inst.used_router_spec) {
                         ++cnt_rspec;
@@ -8656,6 +12509,7 @@ namespace
             stats->template_txs.fetch_add(cnt_tmpl, std::memory_order_relaxed);
             stats->router_spec_txs.fetch_add(
                 cnt_rspec, std::memory_order_relaxed);
+            stats->pe_txs.fetch_add(cnt_pe, std::memory_order_relaxed);
             stats->wildcard_txs.fetch_add(cnt_wcard, std::memory_order_relaxed);
             stats->cache_miss_inf_txs.fetch_add(
                 cnt_cmiss, std::memory_order_relaxed);
@@ -8902,6 +12756,7 @@ std::string StaticFootprintStats::format() const
     uint64_t const eoa = eoa_txs.load(std::memory_order_relaxed);
     uint64_t const tmpl = template_txs.load(std::memory_order_relaxed);
     uint64_t const rspec = router_spec_txs.load(std::memory_order_relaxed);
+    uint64_t const pe = pe_txs.load(std::memory_order_relaxed);
     uint64_t const wcard = wildcard_txs.load(std::memory_order_relaxed);
     uint64_t const cmiss = cache_miss_inf_txs.load(std::memory_order_relaxed);
     uint64_t const ainf = analysis_inf_txs.load(std::memory_order_relaxed);
@@ -8912,14 +12767,15 @@ std::string StaticFootprintStats::format() const
     double const pct = 100.0 * static_cast<double>(pred) /
                        static_cast<double>(std::max<uint64_t>(1u, tot));
     std::string out = std::format(
-        ",static_fp=[predicted={}/{} ({:.2f}%),eoa={},tmpl={},rspec={},wcard={},"
-        "cache_miss_inf={},analysis_inf={},inst_time={:.3f}s",
+        ",static_fp=[predicted={}/{} ({:.2f}%),eoa={},tmpl={},rspec={},pe={},"
+        "wcard={},cache_miss_inf={},analysis_inf={},inst_time={:.3f}s",
         pred,
         tot,
         pct,
         eoa,
         tmpl,
         rspec,
+        pe,
         wcard,
         cmiss,
         ainf,
@@ -8929,6 +12785,7 @@ std::string StaticFootprintStats::format() const
             ",verified_blks={},soundness_violations={}", vblks, viol);
     }
     out += "]";
+    inf_diag_collector().dump_if_enabled();
     return out;
 }
 
